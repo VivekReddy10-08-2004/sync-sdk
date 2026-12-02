@@ -27,6 +27,7 @@ A pending mutation is sent only when all of these hold:
 | `queued_behind` | An earlier mutation for the same record is not eligible. |
 | `quarantined` | Held by the application; never sent until released. Holds later mutations for its record. |
 | `stalled` | Pending, and cannot be sent until someone acts (also counted as `blocked` or `queued_behind`). |
+| `dependency_failed` | Pending and transitively held by a terminal prerequisite failure. |
 | `dispatched_unacknowledged` | Sent at least once with no result; it may have committed. |
 
 Among eligible mutations of different records, the next one sent has the
@@ -35,8 +36,8 @@ highest effective priority, then the earliest enqueue position.
 ## Declare prerequisites
 
 Mutations of different records are independent unless you say otherwise.
-For ordinary scalar foreign keys, register the relationship once and the
-SQLite outbox adds a dependency when it finds an earlier pending create:
+For ordinary foreign keys, register the relationship once and the SQLite
+outbox adds a dependency when it finds an earlier pending create or update:
 
 ```python
 sdk.register_entity(
@@ -49,10 +50,35 @@ order = sdk.enqueue(entity="order", entity_id="50", operation="create",
 ```
 
 Here `customer.id` means the customer's SDK `entity_id`. Registration is
-in-memory application configuration; call it when constructing each client.
+persisted in the local database and restored after restart. Repeating the same
+registration is a no-op; changing it requires a higher schema `version`.
 Inference and enqueue are one SQLite transaction. If the customer is already
-in local records, or no pending customer create is found, no dependency is
-inferred because the customer may already exist remotely.
+in local records, or no matching pending parent write is found, no dependency
+is inferred because the customer may already exist remotely.
+
+Composite keys use `ForeignKey` and compare every field without stringifying
+their values:
+
+```python
+from sync_sdk import ForeignKey
+
+sdk.register_entity(
+    name="order",
+    foreign_keys=[ForeignKey(
+        fields=("tenant_id", "customer_id"),
+        entity="customer",
+        target_fields=("tenant_id", "customer_id"),
+    )],
+    version=2,
+)
+```
+
+For the default `on_delete="restrict"`, a pending parent deletion is made
+dependent on already-enqueued child deletes or updates that remove a locally
+known reference. `cascade` and `set_null` rely on the configured database
+action. The SDK never invents destructive child writes, and the gateway still
+validates relationships not visible in local records. Enqueueing a new
+reference to a parent with a pending deletion is rejected atomically.
 
 When one write needs another to commit first, for example an order that
 references a customer through an application rule, declare it explicitly:
@@ -78,6 +104,13 @@ depends on a failed mutation or waits behind a quarantined one. A prerequisite
 that is only waiting for its `not_before` time does not set it. The SDK never
 guesses: resolve the conflict, then cancel the dependent and enqueue a
 replacement if needed.
+
+`BlockedMutation.state` becomes `dependency_failed`, and
+`BlockedMutation.dependency_failures` reports terminal root prerequisites and
+their available failure messages. `SQLiteStore.diagnostics()` returns
+payload-free details for every mutation: scheduling state, original/effective
+priority, explicit/inferred dependencies, unresolved prerequisites, retry and
+dispatch counts, delays, waiting time, last error, and schema version.
 
 > Without `depends_on`, priorities, `not_before`, `defer()`, and
 > `max_per_scope` may reorder mutations of different records. Register or
@@ -106,7 +139,10 @@ sdk.enqueue(entity="alert", entity_id="a1", operation="create",
 - `scope` (default: the entity name) and `max_per_scope`: at most that many
   mutations from one scope per batch, so one producer cannot fill every batch.
 
-Priority never overrides record order or dependencies.
+Priority never overrides record order or dependencies. A blocked high-priority
+mutation temporarily lends its effective priority to unresolved prerequisites,
+transitively, and to earlier writes for the same record. The assigned priority
+is not changed; inheritance is recalculated after every queue state change.
 
 ## Delay and per-mutation retry
 

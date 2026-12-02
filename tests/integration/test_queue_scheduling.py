@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from sync_sdk import (
+    ForeignKey,
     Mutation,
     MutationResult,
     QueueFull,
@@ -65,7 +66,7 @@ async def test_legacy_outbox_is_migrated_in_place(tmp_path):
     db.close()
 
     with SQLiteStore(path, client_id="a") as store:
-        assert store._get("outbox_schema") == "2"
+        assert store._get("outbox_schema") == "3"
         assert store.cursor == 7
         assert ids(store.pending(10)) == [legacy.mutation_id]
         row = store.db.execute("SELECT entity, entity_id, scope FROM outbox").fetchone()
@@ -181,6 +182,137 @@ async def test_inferred_dependency_survives_restart(tmp_path):
         assert ids(store.pending(10)) == [order.mutation_id]
 
 
+async def test_schema_registry_survives_restart_and_requires_versioned_migration(
+    tmp_path,
+):
+    path = tmp_path / "local.db"
+    with SQLiteStore(path, client_id="a") as store:
+        store.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.id"}
+        )
+
+    with SQLiteStore(path, client_id="a") as store:
+        customer = mutation("10", entity="customer")
+        order = mutation("50", entity="order", payload={"customer_id": "10"})
+        store.enqueue(customer)
+        store.enqueue(order, priority=100)
+        assert ids(store.pending(10)) == [customer.mutation_id]
+        with pytest.raises(ValueError, match="higher version"):
+            store.register_entity(name="order", foreign_keys={})
+        store.register_entity(name="order", foreign_keys={}, version=2)
+
+    with SQLiteStore(path, client_id="a") as store:
+        assert store._schema_versions["order"] == 2
+        assert store._foreign_keys["order"] == ()
+
+
+async def test_composite_foreign_key_is_tenant_safe_and_handles_updates(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        store.register_entity(
+            name="order",
+            foreign_keys=[
+                ForeignKey(
+                    fields=("tenant_id", "customer_id"),
+                    entity="customer",
+                    target_fields=("tenant_id", "customer_id"),
+                )
+            ],
+        )
+        wrong_tenant = mutation(
+            "customer-6",
+            entity="customer",
+            payload={"tenant_id": 6, "customer_id": 10},
+        )
+        matching = mutation(
+            "customer-5",
+            entity="customer",
+            payload={"tenant_id": 5, "customer_id": 10},
+        )
+        order_update = mutation(
+            "order-50",
+            entity="order",
+            operation="update",
+            payload={"tenant_id": 5, "customer_id": 10},
+        )
+        store.enqueue(wrong_tenant)
+        store.enqueue(matching)
+        store.enqueue(order_update, priority=100)
+
+        diagnostic = {item.mutation_id: item for item in store.diagnostics()}[
+            order_update.mutation_id
+        ]
+        assert diagnostic.inferred_dependencies == frozenset(
+            {matching.mutation_id}
+        )
+        assert wrong_tenant.mutation_id not in diagnostic.inferred_dependencies
+        assert ids(store.pending(10)) == [matching.mutation_id, wrong_tenant.mutation_id]
+
+
+@pytest.mark.parametrize("operation", ["delete", "update"])
+async def test_parent_delete_waits_for_local_child_cleanup(tmp_path, operation):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        store.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.id"}
+        )
+        with store.db:
+            store.db.execute(
+                "INSERT INTO records VALUES (?, ?, ?, ?)",
+                ("order", "50", '{"customer_id":"10"}', 1),
+            )
+        child_cleanup = mutation(
+            "50",
+            entity="order",
+            operation=operation,
+            payload={"customer_id": None} if operation == "update" else {},
+        )
+        parent_delete = mutation("10", entity="customer", operation="delete")
+        store.enqueue(child_cleanup)
+        store.enqueue(parent_delete, priority=100)
+
+        assert ids(store.pending(10)) == [child_cleanup.mutation_id]
+        diagnostic = {item.mutation_id: item for item in store.diagnostics()}[
+            parent_delete.mutation_id
+        ]
+        assert diagnostic.inferred_dependencies == frozenset(
+            {child_cleanup.mutation_id}
+        )
+        store.acknowledge([result(child_cleanup)])
+        assert ids(store.pending(10)) == [parent_delete.mutation_id]
+
+
+async def test_explicit_dependency_wins_when_inference_finds_the_same_edge(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        store.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.id"}
+        )
+        customer = mutation("10", entity="customer")
+        order = mutation("50", entity="order", payload={"customer_id": "10"})
+        store.enqueue(customer)
+        store.enqueue(order, depends_on=[customer.mutation_id])
+
+        diagnostic = {item.mutation_id: item for item in store.diagnostics()}[
+            order.mutation_id
+        ]
+        assert diagnostic.explicit_dependencies == frozenset(
+            {customer.mutation_id}
+        )
+        assert diagnostic.inferred_dependencies == frozenset()
+
+
+async def test_reference_to_pending_parent_delete_is_rejected_atomically(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        store.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.id"}
+        )
+        parent_delete = mutation("10", entity="customer", operation="delete")
+        store.enqueue(parent_delete)
+        with pytest.raises(ValueError, match="pending deletion"):
+            store.enqueue(
+                mutation("50", entity="order", payload={"customer_id": "10"})
+            )
+        assert store.pending_count() == 1
+
+
 async def test_indirect_dependency_cycle_is_rejected(tmp_path):
     with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
         first, second = mutation("first"), mutation("second")
@@ -256,8 +388,11 @@ async def test_failed_prerequisite_blocks_until_resolved(tmp_path, status):
         assert blocked.mutation_id == order.mutation_id
         assert blocked.prerequisites == {customer.mutation_id: status}
         assert blocked.needs_resolution
+        assert blocked.state == "dependency_failed"
+        assert blocked.dependency_failures == {customer.mutation_id: None}
         summary = store.summary()
         assert (summary.blocked, summary.queued_behind, summary.pending) == (1, 1, 2)
+        assert summary.dependency_failed == 2
 
         with pytest.raises(ValueError, match="will never be applied"):
             store.enqueue(mutation("x"), depends_on=[customer.mutation_id])
@@ -478,6 +613,10 @@ async def test_needs_resolution_is_transitive(tmp_path):
             behind.mutation_id: "pending"
         }
         assert blocked[child.mutation_id].needs_resolution
+        assert blocked[child.mutation_id].state == "dependency_failed"
+        assert blocked[child.mutation_id].dependency_failures == {
+            root.mutation_id: None
+        }
         assert store.summary().stalled == 4
 
     with SQLiteStore(tmp_path / "healthy.db", client_id="a") as store:

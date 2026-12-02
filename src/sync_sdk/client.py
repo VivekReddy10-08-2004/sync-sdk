@@ -3,7 +3,7 @@
 import asyncio
 import random
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -57,12 +57,21 @@ class SyncClient:
         self.telemetry = safe_telemetry(telemetry)
         self._lock = asyncio.Lock()
 
-    def register_entity(self, *, name: str, foreign_keys: Mapping[str, str]) -> None:
+    def register_entity(
+        self,
+        *,
+        name: str,
+        foreign_keys: Mapping[str, str] | Sequence[Any],
+        version: int = 1,
+    ) -> None:
         """Register foreign keys for automatic local dependency inference."""
         register = getattr(self.store, "register_entity", None)
         if register is None:
             raise TypeError("This local store does not support entity registration")
-        register(name=name, foreign_keys=foreign_keys)
+        options: dict[str, Any] = {"name": name, "foreign_keys": foreign_keys}
+        if version != 1:
+            options["version"] = version
+        register(**options)
 
     def enqueue(
         self,

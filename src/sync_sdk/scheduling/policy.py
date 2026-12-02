@@ -153,6 +153,7 @@ def select_batch(
         raise ValueError("limit must be at least 1")
     policy = policy or SchedulingPolicy()
     states = classify(items, now=now, applied=applied)
+    priorities = effective_priorities(items, now=now, policy=policy)
 
     lanes: dict[tuple[str, str], list[QueueItem]] = {}
     for item in sorted(items, key=lambda item: item.position):
@@ -167,7 +168,7 @@ def select_batch(
             item = lane[index]
             heapq.heappush(
                 heap,
-                (-policy.effective_priority(item, now), item.position, domain, index),
+                (-priorities[item.mutation_id], item.position, domain, index),
             )
 
     for domain in lanes:
@@ -188,6 +189,44 @@ def select_batch(
     return selected
 
 
+def effective_priorities(
+    items: Sequence[QueueItem],
+    *,
+    now: float,
+    policy: SchedulingPolicy | None = None,
+) -> dict[UUID, int]:
+    """Return aged priorities after inheritance through queue ordering.
+
+    A prerequisite, and an earlier mutation for the same record, temporarily
+    inherits the highest priority of work it holds. Values are recalculated
+    from the unresolved queue, so inheritance disappears when the dependent
+    is settled.
+    """
+    policy = policy or SchedulingPolicy()
+    ordered = sorted(items, key=lambda item: item.position)
+    priorities = {
+        item.mutation_id: policy.effective_priority(item, now) for item in ordered
+    }
+    by_id = {item.mutation_id: item for item in ordered}
+    previous: dict[tuple[str, str], UUID] = {}
+    predecessors: dict[UUID, set[UUID]] = {}
+    for item in ordered:
+        predecessors[item.mutation_id] = {
+            prerequisite
+            for prerequisite in item.depends_on
+            if prerequisite in by_id
+        }
+        if item.domain in previous:
+            predecessors[item.mutation_id].add(previous[item.domain])
+        previous[item.domain] = item.mutation_id
+    for item in reversed(ordered):
+        for prerequisite in predecessors[item.mutation_id]:
+            priorities[prerequisite] = max(
+                priorities[prerequisite], priorities[item.mutation_id]
+            )
+    return priorities
+
+
 @dataclass(frozen=True)
 class QueueSummary:
     """Counts of outbox items by scheduling state at one point in time."""
@@ -202,6 +241,8 @@ class QueueSummary:
 
     They are also counted in ``blocked`` or ``queued_behind``.
     """
+    dependency_failed: int = 0
+    """Pending items transitively held by a terminal prerequisite failure."""
     dispatched_unacknowledged: int = 0
     """Pending items sent at least once without a result: possibly committed."""
 
@@ -221,3 +262,31 @@ class BlockedMutation:
     needs_resolution: bool
     """True when the mutation is stalled: a prerequisite, directly or through
     its own prerequisites or record order, cannot be applied without action."""
+    dependency_failures: dict[UUID, str | None] = field(default_factory=dict)
+    """Terminal prerequisite IDs and their gateway or local failure reason."""
+
+    @property
+    def state(self) -> Literal["blocked", "dependency_failed"]:
+        return "dependency_failed" if self.dependency_failures else "blocked"
+
+
+@dataclass(frozen=True)
+class MutationDiagnostic:
+    """Payload-free scheduling details for one durable mutation."""
+
+    mutation_id: UUID
+    status: str
+    scheduling_state: str
+    original_priority: int
+    effective_priority: int
+    explicit_dependencies: frozenset[UUID]
+    inferred_dependencies: frozenset[UUID]
+    unresolved_prerequisites: dict[UUID, str]
+    dependency_failures: dict[UUID, str | None]
+    attempts: int
+    dispatch_count: int
+    not_before: float
+    enqueued_at: float
+    waited_seconds: float
+    last_error: str | None
+    schema_version: int | None

@@ -12,8 +12,13 @@ from .ports import (
     SyncTransport,
 )
 from .registry import Entity, EntityRegistry
-from .scheduling import BlockedMutation, QueueSummary, SchedulingPolicy
-from .store import SQLiteStore
+from .scheduling import (
+    BlockedMutation,
+    MutationDiagnostic,
+    QueueSummary,
+    SchedulingPolicy,
+)
+from .store import ForeignKey, SQLiteStore
 from .telemetry import NoOpTelemetry, PipelineTelemetry
 
 __all__ = [
@@ -23,10 +28,12 @@ __all__ = [
     "DispatchTracking",
     "Entity",
     "EntityRegistry",
+    "ForeignKey",
     "GatewayStore",
     "GatewayTransaction",
     "LocalStore",
     "Mutation",
+    "MutationDiagnostic",
     "MutationRejected",
     "MutationResult",
     "NoOpTelemetry",

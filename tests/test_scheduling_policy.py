@@ -6,6 +6,7 @@ from sync_sdk.scheduling import (
     QueueItem,
     SchedulingPolicy,
     classify,
+    effective_priorities,
     select_batch,
     stalled,
 )
@@ -39,8 +40,36 @@ def test_limit_bounds_the_batch():
 
 def test_priority_reorders_domains_but_never_within_a_domain():
     items = [item(1, "a"), item(2, "b", priority=1), item(3, "a", priority=5)]
-    # Position 3 outranks everything but must follow position 1, its record's head.
-    assert positions(select_batch(items, now=0, limit=10, applied=())) == [2, 1, 3]
+    # Position 3 boosts its same-record predecessor, but cannot overtake it.
+    assert positions(select_batch(items, now=0, limit=10, applied=())) == [1, 3, 2]
+
+
+def test_priority_is_inherited_transitively_and_through_record_order():
+    root = item(1, "root", priority=1)
+    middle = item(
+        2, "middle", priority=2, depends_on=frozenset({root.mutation_id})
+    )
+    urgent = item(
+        3, "urgent", priority=50, depends_on=frozenset({middle.mutation_id})
+    )
+    earlier_same_record = item(4, "same", priority=0)
+    later_same_record = item(5, "same", priority=40)
+    unrelated = item(6, "other", priority=10)
+    priorities = effective_priorities(
+        [root, middle, urgent, earlier_same_record, later_same_record, unrelated],
+        now=0,
+    )
+    assert priorities[root.mutation_id] == priorities[middle.mutation_id] == 50
+    assert priorities[earlier_same_record.mutation_id] == 40
+    assert effective_priorities([root], now=0)[root.mutation_id] == 1
+    assert positions(
+        select_batch(
+            [root, middle, urgent, earlier_same_record, later_same_record, unrelated],
+            now=0,
+            limit=3,
+            applied=(),
+        )
+    ) == [1, 4, 5]
 
 
 def test_deferred_item_holds_later_items_for_the_same_record():

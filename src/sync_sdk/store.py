@@ -5,22 +5,26 @@ import math
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from .models import ChangeBatch, Mutation, MutationResult
 from .ports import QueueFull
 from .scheduling import (
     BlockedMutation,
+    MutationDiagnostic,
     QueueItem,
     QueueSummary,
     SchedulingPolicy,
     classify,
+    effective_priorities,
     select_batch,
     stalled,
 )
 
-OUTBOX_SCHEMA_VERSION = 2
+OUTBOX_SCHEMA_VERSION = 3
 
 # Outbox statuses from which a mutation can never become applied.
 _UNSATISFIABLE = frozenset({"conflict", "rejected", "cancelled"})
@@ -38,6 +42,29 @@ _V2_COLUMNS = {
     "last_dispatched_at": "REAL",
     "last_error": "TEXT",
 }
+
+
+@dataclass(frozen=True)
+class ForeignKey:
+    """A registered relationship used for local dependency inference."""
+
+    fields: tuple[str, ...]
+    entity: str
+    target_fields: tuple[str, ...] = ("id",)
+    on_delete: Literal["restrict", "cascade", "set_null"] = "restrict"
+
+    def __post_init__(self) -> None:
+        if (
+            not self.fields
+            or len(self.fields) != len(self.target_fields)
+            or not self.entity
+            or any(not field for field in (*self.fields, *self.target_fields))
+        ):
+            raise ValueError(
+                "Foreign keys require equally sized, nonempty source and target fields"
+            )
+        if self.on_delete not in {"restrict", "cascade", "set_null"}:
+            raise ValueError("on_delete must be restrict, cascade, or set_null")
 
 
 class SQLiteStore:
@@ -88,9 +115,11 @@ class SQLiteStore:
         self.policy = policy or SchedulingPolicy()
         self.max_pending = max_pending
         self.clock = clock
-        self._foreign_keys: dict[str, dict[str, str]] = {}
+        self._foreign_keys: dict[str, tuple[ForeignKey, ...]] = {}
+        self._schema_versions: dict[str, int] = {}
         try:
             self._migrate()
+            self._load_schemas()
         except BaseException:
             self.db.close()
             raise
@@ -107,10 +136,9 @@ class SQLiteStore:
                 "Database outbox was created by a newer SDK "
                 f"(schema {version}; this SDK supports {OUTBOX_SCHEMA_VERSION})"
             )
-        if version == OUTBOX_SCHEMA_VERSION and (
-            self.db.execute("SELECT 1 FROM outbox WHERE entity IS NULL").fetchone()
-            is None
-        ):
+        if version == OUTBOX_SCHEMA_VERSION and self.db.execute(
+            "SELECT 1 FROM outbox WHERE entity IS NULL"
+        ).fetchone() is None:
             return
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -124,7 +152,23 @@ class SQLiteStore:
                 CREATE TABLE IF NOT EXISTS outbox_dependencies (
                     mutation_id TEXT NOT NULL,
                     depends_on TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'explicit',
                     PRIMARY KEY (mutation_id, depends_on)
+                )
+            """)
+            dependency_columns = {
+                row[1] for row in self.db.execute("PRAGMA table_info(outbox_dependencies)")
+            }
+            if "kind" not in dependency_columns:
+                self.db.execute(
+                    "ALTER TABLE outbox_dependencies "
+                    "ADD COLUMN kind TEXT NOT NULL DEFAULT 'explicit'"
+                )
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS entity_schemas (
+                    name TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    foreign_keys TEXT NOT NULL
                 )
             """)
             self.db.execute(
@@ -182,48 +226,242 @@ class SQLiteStore:
             self._set("attempts", str(attempts))
             self._set("retry_at", str(retry_at))
 
-    def register_entity(self, *, name: str, foreign_keys: Mapping[str, str]) -> None:
-        """Register scalar payload fields that reference another entity's ID."""
+    def _load_schemas(self) -> None:
+        for name, version, encoded in self.db.execute(
+            "SELECT name, version, foreign_keys FROM entity_schemas"
+        ):
+            self._foreign_keys[name] = tuple(
+                ForeignKey(
+                    fields=tuple(item["fields"]),
+                    entity=item["entity"],
+                    target_fields=tuple(item["target_fields"]),
+                    on_delete=item["on_delete"],
+                )
+                for item in json.loads(encoded)
+            )
+            self._schema_versions[name] = version
+
+    def register_entity(
+        self,
+        *,
+        name: str,
+        foreign_keys: Mapping[str, str] | Sequence[ForeignKey],
+        version: int = 1,
+    ) -> None:
+        """Persist relationships; a higher version explicitly replaces a schema."""
         if not name:
             raise ValueError("Entity name must be nonempty")
-        normalized: dict[str, str] = {}
-        for field, target in foreign_keys.items():
-            entity, separator, target_field = target.rpartition(".")
-            if not field or not entity or not separator or target_field not in {
-                "id",
-                "entity_id",
-            }:
-                raise ValueError(
-                    "Foreign keys must map a payload field to '<entity>.id'"
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise ValueError("Schema version must be a positive integer")
+        if isinstance(foreign_keys, Mapping):
+            parsed: list[ForeignKey] = []
+            for field, target in foreign_keys.items():
+                entity, separator, target_field = target.rpartition(".")
+                if not field or not entity or not separator or target_field not in {
+                    "id",
+                    "entity_id",
+                }:
+                    raise ValueError(
+                        "Foreign keys must map a payload field to '<entity>.id'"
+                    )
+                parsed.append(ForeignKey((field,), entity, (target_field,)))
+            normalized = tuple(parsed)
+        else:
+            normalized = tuple(foreign_keys)
+            if not all(isinstance(item, ForeignKey) for item in normalized):
+                raise TypeError("foreign_keys must contain ForeignKey values")
+        if len({item.fields for item in normalized}) != len(normalized):
+            raise ValueError("An entity cannot register the same foreign-key fields twice")
+        encoded = json.dumps(
+            [asdict(item) for item in normalized], sort_keys=True, separators=(",", ":")
+        )
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT version, foreign_keys FROM entity_schemas WHERE name=?",
+                (name,),
+            ).fetchone()
+            if row is not None:
+                existing = tuple(
+                    ForeignKey(
+                        fields=tuple(item["fields"]),
+                        entity=item["entity"],
+                        target_fields=tuple(item["target_fields"]),
+                        on_delete=item["on_delete"],
+                    )
+                    for item in json.loads(row[1])
                 )
-            normalized[field] = entity
-        existing = self._foreign_keys.get(name)
-        if existing is not None and existing != normalized:
-            raise ValueError(f"Entity {name!r} is already registered differently")
+                if existing == normalized and row[0] == version:
+                    self._foreign_keys[name] = normalized
+                    self._schema_versions[name] = version
+                    return
+                if version <= row[0]:
+                    raise ValueError(
+                        f"Entity {name!r} has schema version {row[0]}; "
+                        "use a higher version for a migration"
+                    )
+            self.db.execute(
+                "INSERT OR REPLACE INTO entity_schemas VALUES (?, ?, ?)",
+                (name, version, encoded),
+            )
         self._foreign_keys[name] = normalized
+        self._schema_versions[name] = version
+
+    @staticmethod
+    def _values(payload: Mapping, fields: Sequence[str]) -> tuple | None:
+        values = tuple(payload.get(field) for field in fields)
+        return None if any(value is None for value in values) else values
+
+    @staticmethod
+    def _target_values(mutation: Mutation, fields: Sequence[str]) -> tuple | None:
+        if len(fields) == 1 and fields[0] in {"id", "entity_id"}:
+            return (mutation.entity_id,)
+        return SQLiteStore._values(mutation.payload, fields)
+
+    @staticmethod
+    def _reference_values(payload: Mapping, relation: ForeignKey) -> tuple | None:
+        values = SQLiteStore._values(payload, relation.fields)
+        if values is not None and len(relation.target_fields) == 1 and relation.target_fields[
+            0
+        ] in {"id", "entity_id"}:
+            return (str(values[0]),)
+        return values
+
+    def _record_with_key(
+        self, entity: str, fields: Sequence[str], values: tuple
+    ) -> tuple[str, dict] | None:
+        if len(fields) == 1 and fields[0] in {"id", "entity_id"}:
+            row = self.db.execute(
+                "SELECT entity_id, payload FROM records WHERE entity=? AND entity_id=?",
+                (entity, str(values[0])),
+            ).fetchone()
+            return (row[0], json.loads(row[1])) if row else None
+        for entity_id, payload in self.db.execute(
+            "SELECT entity_id, payload FROM records WHERE entity=?", (entity,)
+        ):
+            decoded = json.loads(payload)
+            if self._values(decoded, fields) == values:
+                return entity_id, decoded
+        return None
+
+    def _pending_for_record(self, entity: str, entity_id: str):
+        return self.db.execute(
+            "SELECT mutation_id, body FROM outbox WHERE entity=? AND entity_id=? "
+            "AND status IN ('pending', 'quarantined') ORDER BY position",
+            (entity, entity_id),
+        ).fetchall()
+
+    def _forward_dependencies(self, mutation: Mutation) -> set[str]:
+        inferred: set[str] = set()
+        for relation in self._foreign_keys.get(mutation.entity, ()):
+            values = self._reference_values(mutation.payload, relation)
+            if values is None:
+                continue
+            local = self._record_with_key(
+                relation.entity, relation.target_fields, values
+            )
+            candidates = self.db.execute(
+                "SELECT mutation_id, body FROM outbox WHERE entity=? "
+                "AND status IN ('pending', 'quarantined') ORDER BY position",
+                (relation.entity,),
+            )
+            for mutation_id, body in candidates:
+                target = Mutation.model_validate_json(body)
+                target_values = self._target_values(target, relation.target_fields)
+                same_record = local is not None and target.entity_id == local[0]
+                if target.operation == "update" and not (
+                    len(relation.target_fields) == 1
+                    and relation.target_fields[0] in {"id", "entity_id"}
+                ):
+                    current = self.get_record(relation.entity, target.entity_id)
+                    if current is not None:
+                        target_values = self._values(
+                            {**current["payload"], **target.payload},
+                            relation.target_fields,
+                        )
+                if target.operation == "delete" and (
+                    target_values == values or same_record
+                ):
+                    raise ValueError(
+                        f"{mutation.entity} references {relation.entity} "
+                        f"{target.entity_id}, which has a pending deletion"
+                    )
+                if target.operation in {"create", "update"} and target_values == values:
+                    if local is None:
+                        inferred.add(mutation_id)
+                    break
+                if (
+                    same_record
+                    and target.operation == "update"
+                    and target_values != values
+                ):
+                    raise ValueError(
+                        f"{mutation.entity} references a key being changed by "
+                        f"pending mutation {mutation_id}"
+                    )
+        return inferred
+
+    def _reverse_delete_dependencies(self, mutation: Mutation) -> set[str]:
+        if mutation.operation != "delete":
+            return set()
+        inferred: set[str] = set()
+        local = self.get_record(mutation.entity, mutation.entity_id)
+        parent_payload = {**(local or {}).get("payload", {}), **mutation.payload}
+        for child_entity, relations in self._foreign_keys.items():
+            for relation in relations:
+                if relation.entity != mutation.entity or relation.on_delete != "restrict":
+                    continue
+                parent_values = self._target_values(mutation, relation.target_fields)
+                if parent_values is None:
+                    parent_values = self._values(parent_payload, relation.target_fields)
+                if parent_values is None:
+                    continue
+                child_ids = {
+                    row[0]
+                    for row in self.db.execute(
+                        "SELECT entity_id FROM records WHERE entity=?", (child_entity,)
+                    )
+                }
+                child_ids.update(
+                    row[0]
+                    for row in self.db.execute(
+                        "SELECT DISTINCT entity_id FROM outbox WHERE entity=? "
+                        "AND status IN ('pending', 'quarantined')",
+                        (child_entity,),
+                    )
+                )
+                for child_id in child_ids:
+                    record = self.get_record(child_entity, child_id)
+                    payload = (record or {}).get("payload")
+                    cleanup: str | None = None
+                    for mutation_id, body in self._pending_for_record(
+                        child_entity, child_id
+                    ):
+                        child = Mutation.model_validate_json(body)
+                        before = (
+                            payload is not None
+                            and self._reference_values(payload, relation) == parent_values
+                        )
+                        if child.operation == "delete":
+                            payload = None
+                        elif child.operation == "create":
+                            payload = child.payload
+                        else:
+                            payload = {**(payload or {}), **child.payload}
+                        after = (
+                            payload is not None
+                            and self._reference_values(payload, relation) == parent_values
+                        )
+                        if before and not after:
+                            cleanup = mutation_id
+                    if cleanup is not None:
+                        inferred.add(cleanup)
+        return inferred
 
     def _infer_dependencies(self, mutation: Mutation) -> set[str]:
-        inferred: set[str] = set()
-        for field, entity in self._foreign_keys.get(mutation.entity, {}).items():
-            value = mutation.payload.get(field)
-            if value is None:
-                continue
-            entity_id = str(value)
-            if self.db.execute(
-                "SELECT 1 FROM records WHERE entity=? AND entity_id=?",
-                (entity, entity_id),
-            ).fetchone():
-                continue
-            rows = self.db.execute(
-                "SELECT mutation_id, body FROM outbox WHERE entity=? AND entity_id=? "
-                "AND status IN ('pending', 'quarantined') ORDER BY position",
-                (entity, entity_id),
-            )
-            for mutation_id, body in rows:
-                if Mutation.model_validate_json(body).operation == "create":
-                    inferred.add(mutation_id)
-                    break
-        return inferred
+        return self._forward_dependencies(mutation) | self._reverse_delete_dependencies(
+            mutation
+        )
 
     def enqueue(
         self,
@@ -248,7 +486,8 @@ class SQLiteStore:
         """
         if mutation.client_id != self.client_id:
             raise ValueError("Mutation client_id does not match database")
-        prerequisites = sorted({str(item) for item in depends_on})
+        explicit = sorted({str(item) for item in depends_on})
+        prerequisites = explicit
         if str(mutation.mutation_id) in prerequisites:
             raise ValueError("A mutation cannot depend on itself")
         if isinstance(priority, bool) or not isinstance(priority, int):
@@ -274,10 +513,11 @@ class SQLiteStore:
                     raise ValueError(
                         "Cannot reuse a mutation_id with different content"
                     )
-                stored = sorted(
+                stored_explicit = sorted(
                     item[0]
                     for item in self.db.execute(
-                        "SELECT depends_on FROM outbox_dependencies WHERE mutation_id=?",
+                        "SELECT depends_on FROM outbox_dependencies "
+                        "WHERE mutation_id=? AND kind='explicit'",
                         (mutation_id,),
                     )
                 )
@@ -285,18 +525,14 @@ class SQLiteStore:
                     scope,
                     priority,
                     not_before,
-                ) or (
-                    mutation.entity not in self._foreign_keys
-                    and stored != prerequisites
-                ) or not set(prerequisites).issubset(stored):
+                ) or stored_explicit != explicit:
                     raise ValueError(
                         "Cannot reuse a mutation_id with different scheduling options"
                     )
                 return
 
-            prerequisites = sorted(
-                set(prerequisites) | self._infer_dependencies(mutation)
-            )
+            inferred = self._infer_dependencies(mutation) - set(explicit)
+            prerequisites = sorted(set(explicit) | inferred)
 
             for prerequisite in prerequisites:
                 status = self.db.execute(
@@ -336,8 +572,16 @@ class SQLiteStore:
                 ),
             )
             self.db.executemany(
-                "INSERT INTO outbox_dependencies VALUES (?, ?)",
-                [(mutation_id, prerequisite) for prerequisite in prerequisites],
+                "INSERT INTO outbox_dependencies (mutation_id, depends_on, kind) "
+                "VALUES (?, ?, ?)",
+                [
+                    (mutation_id, prerequisite, "explicit")
+                    for prerequisite in explicit
+                ]
+                + [
+                    (mutation_id, prerequisite, "inferred")
+                    for prerequisite in sorted(inferred)
+                ],
             )
 
     def _load_pending(self) -> tuple[list[QueueItem], dict[UUID, str], set[UUID]]:
@@ -411,6 +655,7 @@ class SQLiteStore:
         for state in states.values():
             counts[state] += 1
         held = stalled(items, applied=applied)
+        failures = self._failure_roots(items)
         dispatched = self.db.execute(
             "SELECT COUNT(*) FROM outbox WHERE status='pending' AND dispatch_count > 0"
         ).fetchone()[0]
@@ -419,13 +664,57 @@ class SQLiteStore:
             stalled=sum(
                 item.mutation_id in held for item in items if not item.quarantined
             ),
+            dependency_failed=sum(
+                bool(failures.get(item.mutation_id))
+                for item in items
+                if not item.quarantined
+            ),
             dispatched_unacknowledged=int(dispatched),
         )
+
+    def _failure_roots(
+        self, items: Sequence[QueueItem]
+    ) -> dict[UUID, dict[UUID, str | None]]:
+        rows = self.db.execute(
+            "SELECT mutation_id, status, result, last_error FROM outbox"
+        ).fetchall()
+        statuses = {UUID(row[0]): row[1] for row in rows}
+        reasons: dict[UUID, str | None] = {}
+        for row in rows:
+            mutation_id = UUID(row[0])
+            if row[2]:
+                reasons[mutation_id] = MutationResult.model_validate_json(row[2]).message
+            else:
+                reasons[mutation_id] = row[3]
+        predecessors = {item.mutation_id: set(item.depends_on) for item in items}
+        previous: dict[tuple[str, str], UUID] = {}
+        for item in sorted(items, key=lambda entry: entry.position):
+            if item.domain in previous:
+                predecessors[item.mutation_id].add(previous[item.domain])
+            previous[item.domain] = item.mutation_id
+        memo: dict[UUID, dict[UUID, str | None]] = {}
+
+        def roots(mutation_id: UUID) -> dict[UUID, str | None]:
+            if mutation_id in memo:
+                return memo[mutation_id]
+            found: dict[UUID, str | None] = {}
+            for prerequisite in predecessors.get(mutation_id, ()):
+                if statuses.get(prerequisite) in _UNSATISFIABLE:
+                    found[prerequisite] = reasons.get(prerequisite)
+                else:
+                    found.update(roots(prerequisite))
+            memo[mutation_id] = found
+            return found
+
+        for item in items:
+            roots(item.mutation_id)
+        return memo
 
     def blocked(self) -> list[BlockedMutation]:
         """List pending mutations whose prerequisites are not applied."""
         items, _, applied = self._load_pending()
         held = stalled(items, applied=applied)
+        failures = self._failure_roots(items)
         blocked: dict[UUID, dict[UUID, str]] = {}
         for row in self.db.execute(
             "SELECT d.mutation_id, d.depends_on, p.status FROM outbox_dependencies d "
@@ -436,9 +725,71 @@ class SQLiteStore:
         ):
             blocked.setdefault(UUID(row[0]), {})[UUID(row[1])] = row[2]
         return [
-            BlockedMutation(mutation_id, prerequisites, mutation_id in held)
+            BlockedMutation(
+                mutation_id,
+                prerequisites,
+                mutation_id in held,
+                failures.get(mutation_id, {}),
+            )
             for mutation_id, prerequisites in blocked.items()
         ]
+
+    def diagnostics(self) -> list[MutationDiagnostic]:
+        """Return payload-free scheduling and failure details for the outbox."""
+        now = self.clock()
+        items, _, applied = self._load_pending()
+        states = classify(items, now=now, applied=applied)
+        priorities = effective_priorities(items, now=now, policy=self.policy)
+        failures = self._failure_roots(items)
+        dependencies: dict[UUID, dict[str, set[UUID]]] = {}
+        prerequisite_statuses: dict[UUID, dict[UUID, str]] = {}
+        for row in self.db.execute(
+            "SELECT d.mutation_id, d.depends_on, d.kind, p.status "
+            "FROM outbox_dependencies d "
+            "JOIN outbox p ON p.mutation_id=d.depends_on"
+        ):
+            mutation_id, prerequisite = UUID(row[0]), UUID(row[1])
+            dependencies.setdefault(
+                mutation_id, {"explicit": set(), "inferred": set()}
+            )[row[2]].add(prerequisite)
+            if row[3] != "applied":
+                prerequisite_statuses.setdefault(mutation_id, {})[prerequisite] = row[3]
+        result = []
+        for row in self.db.execute(
+            "SELECT mutation_id, entity, status, priority, attempts, dispatch_count, "
+            "not_before, enqueued_at, last_error FROM outbox ORDER BY position"
+        ):
+            mutation_id = UUID(row[0])
+            kinds = dependencies.get(
+                mutation_id, {"explicit": set(), "inferred": set()}
+            )
+            result.append(
+                MutationDiagnostic(
+                    mutation_id=mutation_id,
+                    status=row[2],
+                    scheduling_state=(
+                        "dependency_failed"
+                        if failures.get(mutation_id)
+                        else states.get(mutation_id, row[2])
+                    ),
+                    original_priority=row[3],
+                    effective_priority=priorities.get(mutation_id, row[3]),
+                    explicit_dependencies=frozenset(kinds["explicit"]),
+                    inferred_dependencies=frozenset(kinds["inferred"]),
+                    unresolved_prerequisites=prerequisite_statuses.get(
+                        mutation_id, {}
+                    ),
+                    dependency_failures=failures.get(mutation_id, {}),
+                    attempts=row[4],
+                    dispatch_count=row[5],
+                    not_before=row[6],
+                    enqueued_at=row[7],
+                    waited_seconds=max(0.0, now - row[7]),
+                    last_error=row[8],
+                    schema_version=self._schema_versions.get(row[1]),
+                )
+            )
+        return result
 
     def mark_dispatched(self, mutation_ids: Sequence[UUID]) -> None:
         """Record that these mutations are about to be sent (see DispatchTracking)."""

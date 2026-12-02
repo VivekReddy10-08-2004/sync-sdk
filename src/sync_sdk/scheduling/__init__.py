@@ -3,10 +3,12 @@
 from .policy import (
     BlockedMutation,
     ItemState,
+    MutationDiagnostic,
     QueueItem,
     QueueSummary,
     SchedulingPolicy,
     classify,
+    effective_priorities,
     select_batch,
     stalled,
 )
@@ -14,10 +16,12 @@ from .policy import (
 __all__ = [
     "BlockedMutation",
     "ItemState",
+    "MutationDiagnostic",
     "QueueItem",
     "QueueSummary",
     "SchedulingPolicy",
     "classify",
+    "effective_priorities",
     "select_batch",
     "stalled",
 ]

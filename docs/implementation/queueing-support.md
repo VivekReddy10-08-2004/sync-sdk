@@ -17,24 +17,24 @@ The user guide is [`docs/scheduling.md`](../scheduling.md).
 
 | File | Change |
 | --- | --- |
-| `src/sync_sdk/scheduling/policy.py` | New, pure, stdlib-only scheduling rules: `QueueItem`, `SchedulingPolicy` (aging, per-scope cap), `classify()`, `select_batch()`, `stalled()`, and the `QueueSummary` and `BlockedMutation` reports. |
-| `src/sync_sdk/store.py` | Outbox schema version 2 with an in-place, transactional upgrade; atomic scalar foreign-key inference; `enqueue()` options (`depends_on`, `priority`, `scope`, `not_before`); scheduled `pending()`; `summary()`, `blocked()`, `mark_dispatched()`, `defer()`, `quarantine()`, `release()`, `cancel()`; `max_pending` admission; injectable `clock`. |
+| `src/sync_sdk/scheduling/policy.py` | Pure scheduling rules, including transitive priority inheritance, classification, selection, stall detection, and payload-free diagnostic records. |
+| `src/sync_sdk/store.py` | Outbox schema version 3; durable versioned entity schemas; atomic scalar/composite forward and reverse-delete inference; explicit/inferred dependency provenance; scheduling, failure, and diagnostic controls. |
 | `src/sync_sdk/ports.py` | `QueueFull` exception; optional `DispatchTracking` protocol. `LocalStore` is unchanged. |
-| `src/sync_sdk/client.py` | `register_entity()` configures scalar foreign-key inference; `enqueue()` forwards scheduling options only when given; `sync_once()` calls `mark_dispatched()` before each push when the store supports it. |
-| `src/sync_sdk/__init__.py` | Exports `BlockedMutation`, `DispatchTracking`, `QueueFull`, `QueueSummary`, `SchedulingPolicy`. |
+| `src/sync_sdk/client.py` | `register_entity()` configures durable scalar or composite foreign-key inference; `enqueue()` forwards scheduling options only when given; `sync_once()` calls `mark_dispatched()` before each push when the store supports it. |
+| `src/sync_sdk/__init__.py` | Exports the scheduling reports and policy plus `ForeignKey`. |
 | `docs/scheduling.md` | New user guide. |
 | `docs/contracts.md` | Device contracts, retry policy, and F8 updated for scheduling. |
-| `tests/test_scheduling_policy.py` | 14 unit tests for the pure rules. |
-| `tests/integration/test_queue_scheduling.py` | 19 store, restart, concurrency, and end-to-end tests against the reference gateway. |
+| `tests/test_scheduling_policy.py` | Unit tests for the pure rules, including priority inheritance and restoration. |
+| `tests/integration/test_queue_scheduling.py` | Store, migration, restart, concurrency, relational inference, failure, and end-to-end tests against the reference gateway. |
 
-### Outbox schema version 2
+### Outbox schema version 3
 
 Added `outbox` columns: `entity`, `entity_id`, `scope`, `priority`,
 `not_before`, `enqueued_at`, `attempts`, `dispatch_count`,
 `last_dispatched_at`, `last_error`. Added the table
-`outbox_dependencies (mutation_id, depends_on)` and indexes on prerequisites
-and on `(status, position)`. The version is stored in `metadata` as
-`outbox_schema`.
+`outbox_dependencies (mutation_id, depends_on, kind)` and indexes on
+prerequisites and on `(status, position)`. `entity_schemas` persists versioned
+relationship definitions. The outbox version is stored in `metadata`.
 
 Statuses: `pending`, `applied`, `conflict`, `rejected` (unchanged), plus
 `quarantined` and `cancelled`.
@@ -68,6 +68,11 @@ conflicted. One `sync_once()` still sends both, in consecutive batches.
 the outbox, and a mutation cannot depend on itself. Prerequisites that are
 already `conflict`, `rejected`, or `cancelled` are refused at enqueue.
 
+**The gateway remains authoritative.** Local inference only orders registered
+relationships visible in records or pending mutations. It never treats absent
+local state as proof of an absent remote row and never invents cascade or
+set-null writes.
+
 **No new required `LocalStore` methods.** Custom stores keep working:
 scheduling options are forwarded only when given, and dispatch tracking is an
 optional, runtime-checked protocol.
@@ -96,7 +101,7 @@ sync or be resolved.
 ## Verification
 
 ```sh
-uv run pytest -q                                   # 91 passed, 3 skipped
+uv run pytest -q                                   # 98 passed, 3 skipped
 uv run ruff check src tests benchmarks             # passed
 MYPYPATH=src uv run mypy src benchmarks/sync_throughput.py   # passed
 ```
