@@ -25,7 +25,7 @@ The user guide is [`docs/scheduling.md`](../scheduling.md).
 | `docs/scheduling.md` | New user guide. |
 | `docs/contracts.md` | Device contracts, retry policy, and F8 updated for scheduling. |
 | `tests/test_scheduling_policy.py` | 14 unit tests for the pure rules. |
-| `tests/integration/test_queue_scheduling.py` | 14 store and end-to-end tests against the reference gateway. |
+| `tests/integration/test_queue_scheduling.py` | 19 store, restart, concurrency, and end-to-end tests against the reference gateway. |
 
 ### Outbox schema version 2
 
@@ -96,7 +96,7 @@ sync or be resolved.
 ## Verification
 
 ```sh
-uv run pytest -q                                   # 86 passed, 3 skipped
+uv run pytest -q                                   # 91 passed, 3 skipped
 uv run ruff check src tests benchmarks             # passed
 MYPYPATH=src uv run mypy src benchmarks/sync_throughput.py   # passed
 ```
@@ -107,7 +107,9 @@ upgrade, rows written by 0.2.0 code into an upgraded file, refusal of a newer
 schema, dependency blocking and resolution, admission and replay, delay and
 deferral with an injected clock, quarantine (including holding its record),
 release, cancel rules, transitive stall detection, and end-to-end ordering and
-dispatch tracking through the HTTP gateway.
+dispatch tracking through the HTTP gateway. Inferred dependencies are also
+checked across restart, attempted indirect cycles are rejected, and four
+concurrent producers are scheduled while enqueuing 400 related mutations.
 
 ### Scenario testing
 

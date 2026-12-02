@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -161,6 +162,80 @@ async def test_registered_foreign_key_does_not_assume_remote_record_is_missing(
         )
 
         assert ids(store.pending(10)) == [order.mutation_id]
+
+
+async def test_inferred_dependency_survives_restart(tmp_path):
+    path = tmp_path / "local.db"
+    with SQLiteStore(path, client_id="a") as store:
+        store.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.id"}
+        )
+        customer = mutation("10", entity="customer")
+        order = mutation("50", entity="order", payload={"customer_id": 10})
+        store.enqueue(customer)
+        store.enqueue(order, priority=100)
+
+    with SQLiteStore(path, client_id="a") as store:
+        assert ids(store.pending(10)) == [customer.mutation_id]
+        store.acknowledge([result(customer)])
+        assert ids(store.pending(10)) == [order.mutation_id]
+
+
+async def test_indirect_dependency_cycle_is_rejected(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        first, second = mutation("first"), mutation("second")
+        store.enqueue(first)
+        store.enqueue(second, depends_on=[first.mutation_id])
+
+        with pytest.raises(ValueError, match="scheduling options"):
+            store.enqueue(first, depends_on=[second.mutation_id])
+
+
+async def test_concurrent_enqueue_and_scheduling_stress(tmp_path):
+    path = tmp_path / "local.db"
+    with SQLiteStore(path, client_id="a"):
+        pass
+
+    def produce(producer: int):
+        dependencies = {}
+        with SQLiteStore(path, client_id="a") as store:
+            store.register_entity(
+                name="order", foreign_keys={"customer_id": "customer.id"}
+            )
+            for item in range(50):
+                entity_id = f"{producer}-{item}"
+                customer = mutation(entity_id, entity="customer")
+                order = mutation(
+                    entity_id,
+                    entity="order",
+                    payload={"customer_id": entity_id},
+                )
+                store.enqueue(customer)
+                store.enqueue(order, priority=100)
+                dependencies[order.mutation_id] = customer.mutation_id
+        return dependencies
+
+    producers = [
+        asyncio.create_task(asyncio.to_thread(produce, producer))
+        for producer in range(4)
+    ]
+    applied = []
+    with SQLiteStore(path, client_id="a") as scheduler:
+        while not all(producer.done() for producer in producers) or scheduler.pending_count():
+            batch = scheduler.pending(25)
+            if not batch:
+                await asyncio.sleep(0)
+                continue
+            scheduler.acknowledge([result(item) for item in batch])
+            applied.extend(item.mutation_id for item in batch)
+
+    dependencies = {}
+    for produced in await asyncio.gather(*producers):
+        dependencies.update(produced)
+    positions = {mutation_id: position for position, mutation_id in enumerate(applied)}
+    assert len(applied) == 400
+    assert len(positions) == 400
+    assert all(positions[parent] < positions[child] for child, parent in dependencies.items())
 
 
 @pytest.mark.parametrize("status", ["conflict", "rejected"])
