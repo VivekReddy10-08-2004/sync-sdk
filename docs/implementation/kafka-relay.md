@@ -1,6 +1,6 @@
 # kafka-relay: Post-commit event relay with a Kafka publisher
 
-**Branch:** `kafka-relay` · **Base:** `baseline/contracts` · **Roadmap phase:** 5
+**Branch:** `kafka-relay` · **Base:** `diagnostics-mvp` · **Roadmap phase:** 5
 
 ## Summary
 
@@ -123,8 +123,8 @@ unrelated to this branch; the new table matches its migration exactly.
 
 ## Merge notes
 
-- `src/sync_sdk/adapters/sqlalchemy.py` and `mongodb.py`: only additions. No
-  other roadmap branch edits these files yet.
+- `src/sync_sdk/adapters/sqlalchemy.py` and `mongodb.py`: the relay additions
+  are rebased cleanly on the earlier queue and diagnostics work.
 - Alembic: `9b3e7d4a2c15` revises `6f0d71d96d1a`. Any later revision on
   another branch must revise `9b3e7d4a2c15` once this merges.
 - Add a CHANGELOG `[Unreleased]` entry when merging.
