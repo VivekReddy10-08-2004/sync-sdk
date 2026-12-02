@@ -1,6 +1,6 @@
 # diagnostics-mvp: Advisory diagnostics with bring-your-own-model
 
-**Branch:** `diagnostics-mvp` · **Base:** `baseline/contracts` · **Roadmap phase:** 3
+**Branch:** `diagnostics-mvp` · **Base:** `queueing-support` · **Roadmap phase:** 3
 
 ## Summary
 
@@ -128,7 +128,7 @@ The run found two problems, now fixed:
 
 ## Merge notes
 
-- Adds only new files, so it merges cleanly in any order.
-- After `queueing-support` merges, consider adding `store.summary()` counts to
-  `capture_incidents()` when the store provides it.
+- Adds only new files on top of `queueing-support`.
+- Consider adding `store.summary()` counts to `capture_incidents()` when the
+  store provides it.
 - Add a CHANGELOG `[Unreleased]` entry when merging.
