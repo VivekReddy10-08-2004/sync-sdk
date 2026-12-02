@@ -26,7 +26,7 @@ The user guide is [`docs/diagnostics.md`](../diagnostics.md).
 | `src/sync_sdk/diagnostics/dispatcher.py` | `DiagnosticDispatcher` (bounded queue, fingerprint coalescing, isolated callbacks) and the `capture_incidents()` context manager. |
 | `src/sync_sdk/diagnostics/config.py` | `DiagnosticsConfig`, opt-in (`enabled=False` by default). |
 | `docs/diagnostics.md` | User guide. |
-| `tests/test_diagnostics.py` | 28 tests. |
+| `tests/test_diagnostics.py` | 35 tests. |
 
 ## Design decisions
 
@@ -80,7 +80,7 @@ not proof.
 ## Verification
 
 ```sh
-uv run pytest -q                                   # 86 passed, 3 skipped
+uv run pytest -q                                   # 93 passed, 3 skipped
 uv run ruff check src tests benchmarks             # passed
 MYPYPATH=src uv run mypy src benchmarks/sync_throughput.py   # passed
 ```
@@ -95,6 +95,36 @@ queue bounds and coalescing, callback isolation, and pass-through of
 cancellation. `import sync_sdk.diagnostics` was checked not to import httpx.
 
 No real model endpoint was called; provider tests use `httpx.MockTransport`.
+
+### Scenario testing
+
+A separate, uncommitted scenario run (2,007 cases, all passing after the
+fixes below) went beyond the unit tests:
+
+- The provider over real loopback HTTP against a local OpenAI-compatible stub:
+  a full model report; the request path and bearer key; an error message
+  containing a password, an email, and an injected instruction, with neither
+  secret reaching the endpoint; a 5-second endpoint cut off by a 0.5-second
+  timeout; `Retry-After: 1` honored before a successful retry; a 307
+  redirect refused, with nothing (and no key) reaching the redirect target;
+  and an unreachable endpoint falling back to a fact-only report.
+- 2,000 generated messages mixing eight secret shapes with noise: nothing
+  leaked, and sanitizing was idempotent.
+- 10,000 incidents submitted while a client synced 200 mutations: `submit()`
+  costs about 2 µs, exactly `max_queue` (100) were accepted and reported, and
+  sync was unaffected.
+- Real SDK failures (gateway tables never created, HTTP 401, wrong
+  `client_id`) mapped to the expected playbooks.
+
+The run found two problems, now fixed:
+
+1. When the SDK tables had never been created, the error (`no such table:
+   sync_clock` and its PostgreSQL and MySQL equivalents) matched no playbook.
+   `metadata-not-initialized` now matches it, without matching application
+   tables such as `async_jobs`. Regression tests fail on the previous commit.
+2. Capturing an incident took about 1.7 ms, 90% of it re-reading package
+   metadata for the SDK version. The version is now read once per process;
+   capture plus submit now costs about 0.15 ms.
 
 ## Merge notes
 

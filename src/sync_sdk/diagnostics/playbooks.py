@@ -5,6 +5,7 @@ failures are explained without a model, at no cost, and identically every
 time. Messages are matched after sanitization.
 """
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -52,6 +53,22 @@ def _message(*fragments: str) -> Callable[[Incident], bool]:
     )
 
 
+def _any(*checks: Callable[[Incident], bool]) -> Callable[[Incident], bool]:
+    return lambda incident: any(check(incident) for check in checks)
+
+
+# SDK tables missing entirely, as SQLite, PostgreSQL, and MySQL report it.
+_MISSING_SDK_TABLE = re.compile(
+    r"no such table: (?:\w+\.)?sync_\w+"
+    r"|relation \"(?:\w+\.)?sync_\w+\" does not exist"
+    r"|Table '(?:\w+\.)?sync_\w+' doesn't exist"
+)
+
+
+def _missing_sdk_table(incident: Incident) -> bool:
+    return _MISSING_SDK_TABLE.search(incident.error_message) is not None
+
+
 def _http(*statuses: int) -> Callable[[Incident], bool]:
     codes = {f"http.{status}" for status in statuses}
     return lambda incident: incident.error_code in codes
@@ -60,11 +77,17 @@ def _http(*statuses: int) -> Callable[[Incident], bool]:
 DEFAULT_PLAYBOOKS: tuple[Playbook, ...] = (
     Playbook(
         id="metadata-not-initialized",
-        matches=_message(
-            "Sync metadata is not initialized",
-            "MongoDB sync metadata is not initialized",
+        matches=_any(
+            _message(
+                "Sync metadata is not initialized",
+                "MongoDB sync metadata is not initialized",
+            ),
+            _missing_sdk_table,
         ),
-        cause="The gateway database has no SDK metadata (clock row or document).",
+        cause=(
+            "The gateway database has no SDK metadata (tables, clock row, or "
+            "clock document)."
+        ),
         next_steps=(
             (
                 "Run initialize_sync_metadata(engine) for SQL, or "

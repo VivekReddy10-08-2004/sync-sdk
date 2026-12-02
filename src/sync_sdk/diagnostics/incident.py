@@ -5,6 +5,7 @@ import re
 import traceback
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from functools import cache
 from importlib import metadata
 from pathlib import PurePath
 from typing import Literal
@@ -20,7 +21,9 @@ FactValue = str | int | float | bool
 _MAX_FRAMES = 30
 
 
+@cache
 def sdk_version() -> str:
+    """Installed SDK version, read once per process (metadata reads are slow)."""
     try:
         return metadata.version("offline-sync-sdk")
     except metadata.PackageNotFoundError:

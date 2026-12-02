@@ -393,3 +393,21 @@ def test_config_is_opt_in():
     assert isinstance(investigator, Investigator)
     assert isinstance(investigator.provider, OpenAICompatibleProvider)
     assert investigator.limits.max_model_calls == 3
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("(sqlite3.OperationalError) no such table: sync_clock", True),
+        ("no such table: main.sync_change_log", True),
+        ('relation "sync_clock" does not exist', True),
+        ('relation "public.sync_versions" does not exist', True),
+        ("Table 'app.sync_clock' doesn't exist", True),
+        ("no such table: async_jobs", False),
+        ('relation "orders" does not exist', False),
+    ],
+)
+async def test_missing_sdk_tables_match_the_metadata_playbook(message, expected):
+    incident = capture_incident(raised(RuntimeError(message)), stage="gateway.apply")
+    report = await Investigator().investigate(incident)
+    assert (report.playbook_id == "metadata-not-initialized") is expected
