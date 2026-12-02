@@ -114,7 +114,13 @@ class PartitionedCheckpoint:
         try:
             raw = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
             data = json.loads(raw)
-        except (binascii.Error, UnicodeDecodeError, ValueError) as error:
+        except (
+            binascii.Error,
+            UnicodeDecodeError,
+            ValueError,
+            RecursionError,
+        ) as error:
+            # RecursionError: deeply nested JSON that still fits the size limit.
             raise InvalidCheckpoint("Checkpoint is not valid") from error
         if (
             not isinstance(data, dict)

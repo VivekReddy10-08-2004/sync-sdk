@@ -21,7 +21,7 @@ The design and integration plan are in [`docs/partitioning.md`](../partitioning.
 | `src/sync_sdk/partitioning/ownership.py` | `OwnershipMap`, `Assignment`, `FencingToken`, `StaleOwner`. |
 | `src/sync_sdk/partitioning/routing.py` | `PartitionRouter`, `RoutedBatch`, `CrossPartitionBatch`, `stable_partition()`. |
 | `docs/partitioning.md` | Model, building blocks, integration plan, open decisions. |
-| `tests/test_partitioning.py` | 27 tests. |
+| `tests/test_partitioning.py` | 28 tests. |
 
 ## Design decisions
 
@@ -67,7 +67,7 @@ checkpoints, and partition benchmarks. No storage schema changed.
 ## Verification
 
 ```sh
-uv run pytest -q                                   # 85 passed, 3 skipped
+uv run pytest -q                                   # 86 passed, 3 skipped
 uv run ruff check src tests benchmarks             # passed
 MYPYPATH=src uv run mypy src benchmarks/sync_throughput.py   # passed
 ```
@@ -76,7 +76,30 @@ Tests cover canonical round trips, monotonic advance, immutability, 16
 malformed or tampered tokens, size and partition limits, layout and
 authorization checks, legacy cursor mapping, handoff fencing (including
 reassignment to the same owner), isolation between partitions, authenticated
-routing, cross-partition rejection, and pinned hash outputs.
+routing, cross-partition rejection, deeply nested JSON, and pinned hash
+outputs.
+
+### Scenario testing
+
+A separate, uncommitted scenario run (5,202 cases, all passing after the fix
+below) went beyond the unit tests:
+
+- 3,000 random checkpoints (up to 20 partitions, Unicode names, offsets up to
+  2^63) round-tripped exactly, and each was then corrupted at random: decoding
+  either raised `InvalidCheckpoint` or returned a checkpoint whose canonical
+  encoding equals the input.
+- 2,000 tokens of random bytes raised nothing but `InvalidCheckpoint`.
+- 200 random sequences of 100 handoffs across 5 partitions and 4 workers:
+  at every step, at most one token per partition was valid, and it had the
+  newest epoch.
+- 160,000 keys over 16 partitions: every partition received within 5% of an
+  even share.
+
+The run found one problem, now fixed: JSON nested about 20,000 levels deep
+fits within the 64 KiB token limit but made the parser raise
+`RecursionError`, which would have reached the gateway as a server error
+instead of a rejected token. `decode()` now reports it as
+`InvalidCheckpoint`. A regression test covers it.
 
 ## Merge notes
 

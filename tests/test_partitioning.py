@@ -85,6 +85,21 @@ def test_checkpoint_rejects_oversized_tokens():
         PartitionedCheckpoint.decode(TOKEN_PREFIX + "A" * 70_000)
 
 
+def test_checkpoint_rejects_deeply_nested_json():
+    depth = 20_000  # Within the size limit, beyond the JSON parser's recursion.
+    token = token_for_raw(
+        '{"v":1,"layout":1,"offsets":' + "[" * depth + "]" * depth + "}"
+    )
+    assert len(token) < 65_536
+    with pytest.raises(InvalidCheckpoint):
+        PartitionedCheckpoint.decode(token)
+
+
+def token_for_raw(text):
+    encoded = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+    return TOKEN_PREFIX + encoded
+
+
 def test_checkpoint_layout_and_authorization_checks():
     checkpoint = PartitionedCheckpoint(2, {"tenant-a": 7})
     checkpoint.check_layout(2)
