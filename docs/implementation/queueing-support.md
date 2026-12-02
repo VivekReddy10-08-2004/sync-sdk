@@ -18,9 +18,9 @@ The user guide is [`docs/scheduling.md`](../scheduling.md).
 | File | Change |
 | --- | --- |
 | `src/sync_sdk/scheduling/policy.py` | New, pure, stdlib-only scheduling rules: `QueueItem`, `SchedulingPolicy` (aging, per-scope cap), `classify()`, `select_batch()`, `stalled()`, and the `QueueSummary` and `BlockedMutation` reports. |
-| `src/sync_sdk/store.py` | Outbox schema version 2 with an in-place, transactional upgrade; `enqueue()` options (`depends_on`, `priority`, `scope`, `not_before`); scheduled `pending()`; `summary()`, `blocked()`, `mark_dispatched()`, `defer()`, `quarantine()`, `release()`, `cancel()`; `max_pending` admission; injectable `clock`. |
+| `src/sync_sdk/store.py` | Outbox schema version 2 with an in-place, transactional upgrade; atomic scalar foreign-key inference; `enqueue()` options (`depends_on`, `priority`, `scope`, `not_before`); scheduled `pending()`; `summary()`, `blocked()`, `mark_dispatched()`, `defer()`, `quarantine()`, `release()`, `cancel()`; `max_pending` admission; injectable `clock`. |
 | `src/sync_sdk/ports.py` | `QueueFull` exception; optional `DispatchTracking` protocol. `LocalStore` is unchanged. |
-| `src/sync_sdk/client.py` | `SyncClient.enqueue()` forwards scheduling options only when given; `sync_once()` calls `mark_dispatched()` before each push when the store supports it. |
+| `src/sync_sdk/client.py` | `register_entity()` configures scalar foreign-key inference; `enqueue()` forwards scheduling options only when given; `sync_once()` calls `mark_dispatched()` before each push when the store supports it. |
 | `src/sync_sdk/__init__.py` | Exports `BlockedMutation`, `DispatchTracking`, `QueueFull`, `QueueSummary`, `SchedulingPolicy`. |
 | `docs/scheduling.md` | New user guide. |
 | `docs/contracts.md` | Device contracts, retry policy, and F8 updated for scheduling. |

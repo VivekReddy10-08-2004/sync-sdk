@@ -21,7 +21,7 @@ def mutation(entity_id="one", client_id="a", **kwargs):
     return Mutation(
         mutation_id=kwargs.pop("mutation_id", uuid4()),
         client_id=client_id,
-        entity="task",
+        entity=kwargs.pop("entity", "task"),
         entity_id=entity_id,
         operation=kwargs.pop("operation", "create"),
         created_at=datetime.now(UTC),
@@ -113,6 +113,54 @@ async def test_dependencies_wait_for_applied_prerequisites(tmp_path):
         store.acknowledge([result(customer)])
         assert ids(store.pending(10)) == [order.mutation_id]
         assert store.blocked() == []
+
+
+async def test_registered_foreign_key_infers_dependency(client, tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        sdk = SyncClient(store, client)
+        with pytest.raises(ValueError, match="<entity>.id"):
+            sdk.register_entity(
+                name="order", foreign_keys={"customer_id": "customer"}
+            )
+        sdk.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.id"}
+        )
+        customer = sdk.enqueue(
+            entity="customer",
+            entity_id="10",
+            operation="create",
+            payload={"name": "Ada"},
+        )
+        order = sdk.enqueue(
+            entity="order",
+            entity_id="50",
+            operation="create",
+            payload={"customer_id": 10},
+            priority=100,
+        )
+
+        assert ids(store.pending(10)) == [customer.mutation_id]
+        store.acknowledge([result(customer)])
+        store.enqueue(order, priority=100)  # Replay keeps the inferred dependency.
+        assert ids(store.pending(10)) == [order.mutation_id]
+
+
+async def test_registered_foreign_key_does_not_assume_remote_record_is_missing(
+    client, tmp_path
+):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        sdk = SyncClient(store, client)
+        sdk.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.id"}
+        )
+        order = sdk.enqueue(
+            entity="order",
+            entity_id="50",
+            operation="create",
+            payload={"customer_id": 10},
+        )
+
+        assert ids(store.pending(10)) == [order.mutation_id]
 
 
 @pytest.mark.parametrize("status", ["conflict", "rejected"])

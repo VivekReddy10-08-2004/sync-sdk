@@ -35,8 +35,27 @@ highest effective priority, then the earliest enqueue position.
 ## Declare prerequisites
 
 Mutations of different records are independent unless you say otherwise.
+For ordinary scalar foreign keys, register the relationship once and the
+SQLite outbox adds a dependency when it finds an earlier pending create:
+
+```python
+sdk.register_entity(
+    name="order",
+    foreign_keys={"customer_id": "customer.id"},
+)
+customer = sdk.enqueue(entity="customer", entity_id="10", operation="create")
+order = sdk.enqueue(entity="order", entity_id="50", operation="create",
+                    payload={"customer_id": 10}, priority=100)
+```
+
+Here `customer.id` means the customer's SDK `entity_id`. Registration is
+in-memory application configuration; call it when constructing each client.
+Inference and enqueue are one SQLite transaction. If the customer is already
+in local records, or no pending customer create is found, no dependency is
+inferred because the customer may already exist remotely.
+
 When one write needs another to commit first, for example an order that
-references a customer, declare it:
+references a customer through an application rule, declare it explicitly:
 
 ```python
 customer = sdk.enqueue(entity="customer", entity_id="c1", operation="create",
@@ -61,8 +80,11 @@ guesses: resolve the conflict, then cancel the dependent and enqueue a
 replacement if needed.
 
 > Without `depends_on`, priorities, `not_before`, `defer()`, and
-> `max_per_scope` may reorder mutations of different records. Declare every
-> cross-record prerequisite before using them.
+> `max_per_scope` may reorder mutations of different records. Register or
+> declare every cross-record prerequisite before using them. SQL table
+> bindings reject a mutation whose declared foreign-key target is missing, but
+> they cannot delay and retry it after the target arrives; registration or
+> `depends_on` provides that ordering.
 
 ## Prioritize and share capacity
 

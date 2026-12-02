@@ -4,7 +4,7 @@ import json
 import math
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from uuid import UUID
 
@@ -88,6 +88,7 @@ class SQLiteStore:
         self.policy = policy or SchedulingPolicy()
         self.max_pending = max_pending
         self.clock = clock
+        self._foreign_keys: dict[str, dict[str, str]] = {}
         try:
             self._migrate()
         except BaseException:
@@ -181,6 +182,49 @@ class SQLiteStore:
             self._set("attempts", str(attempts))
             self._set("retry_at", str(retry_at))
 
+    def register_entity(self, *, name: str, foreign_keys: Mapping[str, str]) -> None:
+        """Register scalar payload fields that reference another entity's ID."""
+        if not name:
+            raise ValueError("Entity name must be nonempty")
+        normalized: dict[str, str] = {}
+        for field, target in foreign_keys.items():
+            entity, separator, target_field = target.rpartition(".")
+            if not field or not entity or not separator or target_field not in {
+                "id",
+                "entity_id",
+            }:
+                raise ValueError(
+                    "Foreign keys must map a payload field to '<entity>.id'"
+                )
+            normalized[field] = entity
+        existing = self._foreign_keys.get(name)
+        if existing is not None and existing != normalized:
+            raise ValueError(f"Entity {name!r} is already registered differently")
+        self._foreign_keys[name] = normalized
+
+    def _infer_dependencies(self, mutation: Mutation) -> set[str]:
+        inferred: set[str] = set()
+        for field, entity in self._foreign_keys.get(mutation.entity, {}).items():
+            value = mutation.payload.get(field)
+            if value is None:
+                continue
+            entity_id = str(value)
+            if self.db.execute(
+                "SELECT 1 FROM records WHERE entity=? AND entity_id=?",
+                (entity, entity_id),
+            ).fetchone():
+                continue
+            rows = self.db.execute(
+                "SELECT mutation_id, body FROM outbox WHERE entity=? AND entity_id=? "
+                "AND status IN ('pending', 'quarantined') ORDER BY position",
+                (entity, entity_id),
+            )
+            for mutation_id, body in rows:
+                if Mutation.model_validate_json(body).operation == "create":
+                    inferred.add(mutation_id)
+                    break
+        return inferred
+
     def enqueue(
         self,
         mutation: Mutation,
@@ -219,6 +263,7 @@ class SQLiteStore:
         body = mutation.model_dump_json()
         mutation_id = str(mutation.mutation_id)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT body, scope, priority, not_before FROM outbox "
                 "WHERE mutation_id=?",
@@ -236,16 +281,22 @@ class SQLiteStore:
                         (mutation_id,),
                     )
                 )
-                if (row["scope"], row["priority"], row["not_before"], stored) != (
+                if (row["scope"], row["priority"], row["not_before"]) != (
                     scope,
                     priority,
                     not_before,
-                    prerequisites,
-                ):
+                ) or (
+                    mutation.entity not in self._foreign_keys
+                    and stored != prerequisites
+                ) or not set(prerequisites).issubset(stored):
                     raise ValueError(
                         "Cannot reuse a mutation_id with different scheduling options"
                     )
                 return
+
+            prerequisites = sorted(
+                set(prerequisites) | self._infer_dependencies(mutation)
+            )
 
             for prerequisite in prerequisites:
                 status = self.db.execute(

@@ -237,9 +237,29 @@ class TableBinding:
             raise MutationRejected(
                 "Payload value is incompatible with the registered column"
             ) from exc
+        row = {**keys, **values}
+        for constraint in self.table.foreign_key_constraints:
+            pairs = [
+                (element.parent, element.column) for element in constraint.elements
+            ]
+            if any(column.name not in row for column, _ in pairs) or any(
+                row[column.name] is None for column, _ in pairs
+            ):
+                continue
+            if await session.scalar(
+                select(1)
+                .select_from(pairs[0][1].table)
+                .where(
+                    and_(
+                        *(remote == row[local.name] for local, remote in pairs)
+                    )
+                )
+                .limit(1)
+            ) is None:
+                raise MutationRejected("Referenced record does not exist")
         exists = await session.scalar(select(self.keys[0]).where(predicate))
         if exists is None:
-            await session.execute(insert(self.table).values({**keys, **values}))
+            await session.execute(insert(self.table).values(row))
         elif values:
             await session.execute(update(self.table).where(predicate).values(values))
 
