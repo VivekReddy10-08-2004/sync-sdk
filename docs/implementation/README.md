@@ -11,9 +11,9 @@ branches never edit the same note.
 | --- | --- | --- | --- | --- |
 | `baseline/contracts` | 1. Baseline | [baseline-contracts.md](baseline-contracts.md) | `master` | — |
 | `queueing-support` | 2. Queue and native scheduler | [queueing-support.md](queueing-support.md) | `baseline/contracts` | `baseline/contracts` |
-| `diagnostics-mvp` | 3. Advisory diagnostics | [diagnostics-mvp.md](diagnostics-mvp.md) | `baseline/contracts` | `baseline/contracts` |
-| `kafka-relay` | 5. Optional event streaming | [kafka-relay.md](kafka-relay.md) | `baseline/contracts` | `baseline/contracts` |
-| `partitioning` | 4. Distributed sync | [partitioning.md](partitioning.md) | `baseline/contracts` | `queueing-support`, `kafka-relay` |
+| `diagnostics-mvp` | 3. Advisory diagnostics | [diagnostics-mvp.md](diagnostics-mvp.md) | `queueing-support` | `queueing-support` |
+| `kafka-relay` | 5. Optional event streaming | [kafka-relay.md](kafka-relay.md) | `diagnostics-mvp` | `diagnostics-mvp` |
+| `partitioning` | 4. Distributed sync | [partitioning.md](partitioning.md) | `kafka-relay` | `kafka-relay` |
 
 A link resolves only on the branch that owns the note, or after that branch
 merges.
@@ -21,9 +21,10 @@ merges.
 ## Suggested merge order
 
 1. `baseline/contracts`
-2. `queueing-support` and `diagnostics-mvp` (independent of each other)
-3. `kafka-relay`
-4. `partitioning`, rebased on the result
+2. `queueing-support`
+3. `diagnostics-mvp`
+4. `kafka-relay`
+5. `partitioning`
 
 Files that more than one branch changes, and how to resolve them, are listed in
 each branch's note under **Merge notes**.
