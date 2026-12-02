@@ -1,0 +1,311 @@
+import sqlite3
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from sync_sdk import (
+    Mutation,
+    MutationResult,
+    QueueFull,
+    SchedulingPolicy,
+    SQLiteStore,
+    SyncClient,
+)
+
+pytestmark = pytest.mark.asyncio
+
+
+def mutation(entity_id="one", client_id="a", **kwargs):
+    return Mutation(
+        mutation_id=kwargs.pop("mutation_id", uuid4()),
+        client_id=client_id,
+        entity="task",
+        entity_id=entity_id,
+        operation=kwargs.pop("operation", "create"),
+        created_at=datetime.now(UTC),
+        **kwargs,
+    )
+
+
+def result(item, status="applied"):
+    return MutationResult(mutation_id=item.mutation_id, status=status)
+
+
+def ids(mutations):
+    return [item.mutation_id for item in mutations]
+
+
+async def test_legacy_outbox_is_migrated_in_place(tmp_path):
+    path = tmp_path / "legacy.db"
+    legacy = mutation()
+    with sqlite3.connect(path) as db:
+        # The 0.2.0 schema, exactly as SQLiteStore created it.
+        db.executescript("""
+            CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE outbox (
+                position INTEGER PRIMARY KEY AUTOINCREMENT,
+                mutation_id TEXT UNIQUE NOT NULL, body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', result TEXT
+            );
+            CREATE TABLE records (
+                entity TEXT NOT NULL, entity_id TEXT NOT NULL,
+                payload TEXT NOT NULL, version INTEGER NOT NULL,
+                PRIMARY KEY(entity, entity_id)
+            );
+            INSERT INTO metadata VALUES ('client_id', 'a');
+            INSERT INTO metadata VALUES ('cursor', '7');
+        """)
+        db.execute(
+            "INSERT INTO outbox (mutation_id, body) VALUES (?, ?)",
+            (str(legacy.mutation_id), legacy.model_dump_json()),
+        )
+    db.close()
+
+    with SQLiteStore(path, client_id="a") as store:
+        assert store._get("outbox_schema") == "2"
+        assert store.cursor == 7
+        assert ids(store.pending(10)) == [legacy.mutation_id]
+        row = store.db.execute("SELECT entity, entity_id, scope FROM outbox").fetchone()
+        assert tuple(row) == ("task", "one", "task")
+        store.enqueue(legacy)  # Same content and default options: a no-op.
+    with SQLiteStore(path, client_id="a") as store:
+        assert store.pending_count() == 1
+
+    # 0.2.0 code can still open the upgraded file and insert a bare row.
+    written_by_old_sdk = mutation("two")
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO outbox (mutation_id, body) VALUES (?, ?)",
+            (str(written_by_old_sdk.mutation_id), written_by_old_sdk.model_dump_json()),
+        )
+    db.close()
+    with SQLiteStore(path, client_id="a", clock=lambda: 42.0) as store:
+        row = store.db.execute(
+            "SELECT entity, entity_id, scope, enqueued_at FROM outbox WHERE position=2"
+        ).fetchone()
+        assert tuple(row) == ("task", "two", "task", 42.0)
+        assert ids(store.pending(10)) == [
+            legacy.mutation_id,
+            written_by_old_sdk.mutation_id,
+        ]
+
+
+async def test_newer_outbox_schema_is_refused(tmp_path):
+    path = tmp_path / "local.db"
+    with SQLiteStore(path, client_id="a") as store, store.db:
+        store._set("outbox_schema", "99")
+    with pytest.raises(ValueError, match="newer SDK"):
+        SQLiteStore(path, client_id="a")
+
+
+async def test_dependencies_wait_for_applied_prerequisites(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        customer = mutation("customer")
+        order = mutation("order")
+        store.enqueue(customer)
+        store.enqueue(order, depends_on=[customer.mutation_id])
+        assert ids(store.pending(10)) == [customer.mutation_id]
+        assert store.summary().blocked == 1
+        assert not store.blocked()[0].needs_resolution
+
+        store.acknowledge([result(customer)])
+        assert ids(store.pending(10)) == [order.mutation_id]
+        assert store.blocked() == []
+
+
+@pytest.mark.parametrize("status", ["conflict", "rejected"])
+async def test_failed_prerequisite_blocks_until_resolved(tmp_path, status):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        customer, order, later = (
+            mutation("customer"),
+            mutation("order"),
+            mutation("order", operation="update"),
+        )
+        store.enqueue(customer)
+        store.enqueue(order, depends_on=[customer.mutation_id])
+        store.enqueue(later)
+        store.acknowledge([result(customer, status)])
+
+        assert store.pending(10) == []
+        [blocked] = store.blocked()
+        assert blocked.mutation_id == order.mutation_id
+        assert blocked.prerequisites == {customer.mutation_id: status}
+        assert blocked.needs_resolution
+        summary = store.summary()
+        assert (summary.blocked, summary.queued_behind, summary.pending) == (1, 1, 2)
+
+        with pytest.raises(ValueError, match="will never be applied"):
+            store.enqueue(mutation("x"), depends_on=[customer.mutation_id])
+        store.cancel(order.mutation_id)
+        assert ids(store.pending(10)) == [later.mutation_id]
+
+
+async def test_enqueue_validates_dependencies_and_options(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        first = mutation()
+        with pytest.raises(ValueError, match="Unknown prerequisite"):
+            store.enqueue(first, depends_on=[uuid4()])
+        with pytest.raises(ValueError, match="itself"):
+            store.enqueue(first, depends_on=[first.mutation_id])
+        with pytest.raises(TypeError, match="priority"):
+            store.enqueue(first, priority=True)
+        with pytest.raises(ValueError, match="finite"):
+            store.enqueue(first, not_before=float("nan"))
+        with pytest.raises(ValueError, match="scope"):
+            store.enqueue(first, scope="")
+        assert store.pending_count() == 0
+
+        store.enqueue(first, priority=2, scope="tenant")
+        store.enqueue(first, priority=2, scope="tenant")
+        with pytest.raises(ValueError, match="scheduling options"):
+            store.enqueue(first, priority=3, scope="tenant")
+        assert store.pending_count() == 1
+
+
+async def test_admission_limit_is_visible_and_replay_safe(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a", max_pending=2) as store:
+        first, second = mutation("1"), mutation("2")
+        store.enqueue(first)
+        store.enqueue(second)
+        with pytest.raises(QueueFull):
+            store.enqueue(mutation("3"))
+        store.enqueue(second)  # Already accepted: not an admission.
+        store.quarantine(first.mutation_id, reason="held")
+        with pytest.raises(QueueFull):
+            store.enqueue(mutation("3"))
+        store.acknowledge([result(second)])
+        store.enqueue(mutation("3"))
+    with pytest.raises(ValueError, match="max_pending"):
+        SQLiteStore(tmp_path / "other.db", client_id="a", max_pending=0)
+
+
+async def test_not_before_and_defer_use_the_store_clock(tmp_path):
+    now = [100.0]
+    with SQLiteStore(
+        tmp_path / "local.db", client_id="a", clock=lambda: now[0]
+    ) as store:
+        delayed, other = mutation("delayed"), mutation("other")
+        store.enqueue(delayed, not_before=150)
+        store.enqueue(other)
+        assert ids(store.pending(10)) == [other.mutation_id]
+        assert store.summary().deferred == 1
+
+        assert store.defer([other.mutation_id], until=120, error="E_LIMIT") == 1
+        assert store.pending(10) == []
+        row = store.db.execute(
+            "SELECT attempts, last_error FROM outbox WHERE mutation_id=?",
+            (str(other.mutation_id),),
+        ).fetchone()
+        assert tuple(row) == (1, "E_LIMIT")
+        now[0] = 150
+        assert ids(store.pending(10)) == [delayed.mutation_id, other.mutation_id]
+        with pytest.raises(ValueError, match="finite"):
+            store.defer([other.mutation_id], until=float("inf"))
+
+
+async def test_quarantine_release_and_cancel_rules(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        held, sent = mutation("held"), mutation("sent")
+        store.enqueue(held)
+        store.enqueue(sent)
+        store.quarantine(held.mutation_id, reason="operator review")
+        assert ids(store.pending(10)) == [sent.mutation_id]
+        assert store.summary().quarantined == 1
+        with pytest.raises(ValueError, match="quarantined, not pending"):
+            store.quarantine(held.mutation_id, reason="again")
+        with pytest.raises(ValueError, match="reason"):
+            store.quarantine(sent.mutation_id, reason="")
+        store.release(held.mutation_id)
+        assert ids(store.pending(10)) == [held.mutation_id, sent.mutation_id]
+
+        store.mark_dispatched([sent.mutation_id])
+        assert store.summary().dispatched_unacknowledged == 1
+        with pytest.raises(ValueError, match="may have committed"):
+            store.cancel(sent.mutation_id)
+        # A late result settles a quarantined mutation that had committed.
+        store.quarantine(sent.mutation_id, reason="investigating")
+        store.acknowledge([result(sent)])
+        assert store.results()[0].mutation_id == sent.mutation_id
+        with pytest.raises(ValueError, match="applied and cannot be cancelled"):
+            store.cancel(sent.mutation_id)
+        with pytest.raises(ValueError, match="Unknown mutation"):
+            store.release(uuid4())
+
+        store.cancel(held.mutation_id)
+        assert store.pending_count() == 0
+        assert len(store.results()) == 1
+
+
+async def test_client_sends_dependents_after_prerequisites_commit(client, tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        sdk = SyncClient(store, client)
+        parent = sdk.enqueue(entity="task", entity_id="parent", operation="create")
+        child = sdk.enqueue(
+            entity="task",
+            entity_id="child",
+            operation="create",
+            depends_on=[parent.mutation_id],
+        )
+        report = await sdk.sync_once()
+        # Two batches: the child became eligible only after the parent applied.
+        assert report.pushed == 2
+        assert ids(store.results()) == [parent.mutation_id, child.mutation_id]
+        assert all(item.status == "applied" for item in store.results())
+
+
+async def test_client_conflict_blocks_dependents(client, tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        sdk = SyncClient(store, client)
+        parent = sdk.enqueue(
+            entity="task", entity_id="p", operation="update", base_version=9
+        )
+        sdk.enqueue(
+            entity="task",
+            entity_id="c",
+            operation="create",
+            depends_on=[parent.mutation_id],
+        )
+        report = await sdk.sync_once()
+        assert report.pushed == 1
+        assert store.results()[0].status == "conflict"
+        assert store.blocked()[0].needs_resolution
+
+
+async def test_client_priority_and_dispatch_tracking(client, tmp_path):
+    offline = [True]
+
+    async def handle(request):
+        if offline[0]:
+            raise httpx.ConnectError("offline", request=request)
+        return await client.request(
+            request.method,
+            str(request.url),
+            content=request.content,
+            headers=request.headers,
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as http:
+        with SQLiteStore(
+            tmp_path / "local.db",
+            client_id="a",
+            policy=SchedulingPolicy(max_per_scope=10),
+        ) as store:
+            sdk = SyncClient(store, http, batch_size=1, clock=lambda: 0)
+            low = sdk.enqueue(entity="task", entity_id="low", operation="create")
+            high = sdk.enqueue(
+                entity="task", entity_id="high", operation="create", priority=5
+            )
+            assert (await sdk.sync_once()).retry_at is not None
+            # The failed attempt was recorded before network I/O.
+            with pytest.raises(ValueError, match="may have committed"):
+                store.cancel(high.mutation_id)
+            store.cancel(low.mutation_id)
+
+            offline[0] = False
+            store.schedule_retry(0, 0)
+            await sdk.sync_once()
+            assert ids(store.results()) == [high.mutation_id]

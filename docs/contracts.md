@@ -1,8 +1,9 @@
 # Sync contracts and failure taxonomy
 
-This page records the guarantees Sync SDK 0.2.0 provides today and how each
-kind of failure behaves. Planned work (scheduling, diagnostics, event
-streaming, partitioning) must keep these guarantees or change them explicitly
+This page records the guarantees Sync SDK provides and how each kind of
+failure behaves. It describes 0.2.0 plus the outbox scheduling on the
+`queueing-support` branch. Planned work (diagnostics, event streaming,
+partitioning) must keep these guarantees or change them explicitly
 in a versioned contract.
 
 Every statement here is checked against the source and the test suite at the
@@ -15,8 +16,10 @@ time of writing. File references point to the code that implements the rule.
 | Durable enqueue | `enqueue()` commits the mutation to the SQLite outbox before returning. | `src/sync_sdk/store.py` |
 | Immutable mutation IDs | Re-enqueuing an ID with the same body is a no-op; a different body raises `ValueError`. | `SQLiteStore.enqueue` |
 | Database identity | A local file is bound to one `client_id`; opening it with another raises `ValueError`. | `SQLiteStore.__init__` |
-| FIFO dispatch | `pending()` returns unacknowledged mutations in enqueue order. | `SQLiteStore.pending` |
-| Atomic acknowledgement | All results of a batch are persisted in one transaction; only `pending` rows change. | `SQLiteStore.acknowledge` |
+| Scheduled dispatch | `pending()` returns eligible mutations. With default enqueue options that is enqueue order; order within a record never changes. See [scheduling](scheduling.md). | `SQLiteStore.pending`, `scheduling/policy.py` |
+| Dispatch record | The client records each dispatch before network I/O; a dispatched mutation cannot be cancelled. | `SyncClient.sync_once`, `SQLiteStore.mark_dispatched` |
+| Admission | With `max_pending`, a new mutation beyond the limit raises `QueueFull`; an accepted one can always be re-enqueued. | `SQLiteStore.enqueue` |
+| Atomic acknowledgement | All results of a batch are persisted in one transaction; only `pending` and `quarantined` rows change. | `SQLiteStore.acknowledge` |
 | Acknowledgement check | The result IDs must equal the submitted IDs, or the batch is not acknowledged. | `SyncClient.sync_once` |
 | Atomic pull page | Records, deletes, and the new cursor commit together. | `SQLiteStore.apply_page` |
 | Feed validation | Sequences must exceed the cursor and strictly increase; `page.cursor` must equal the last sequence; `has_more` with no changes is invalid. | `SQLiteStore.apply_page` |
@@ -48,8 +51,10 @@ retry_at = clock() + delay
 ```
 
 While `retry_at` is in the future, `sync_once()` returns without network I/O. A
-successful cycle resets the state to `(0, 0)`. Retry state is global to the
-local file; there is no per-mutation retry state in 0.2.0.
+successful cycle resets the state to `(0, 0)`. This retry state is global to
+the local file. Per-mutation delays are separate: `SQLiteStore.defer()` sets a
+mutation's `not_before` and counts its `attempts` (see
+[scheduling](scheduling.md#delay-and-per-mutation-retry)).
 
 The HTTP transport maps failures as follows:
 
@@ -75,17 +80,18 @@ non-finite values count as zero.
 | F5 | Protocol violation | Mismatched acknowledgements; invalid feed checkpoint | `ValueError`; nothing is persisted | Outbox and cursor unchanged | Developer fixes the gateway or transport |
 | F6 | Per-mutation outcome | `conflict`, `rejected` | Stored as the mutation's result | Mutation leaves the outbox; not retried | Application resolves the conflict or rejection |
 | F7 | Gateway storage failure | SQLite `database is locked`, SQL constraint error, MongoDB transient transaction error | Batch rolls back. MongoDB transient errors become `RetryableError(reason="storage")`. SQL errors propagate: over HTTP the gateway answers 500, which the client retries as F1; with `DirectTransport` the exception reaches the caller | No partial writes | Operator for capacity; developer for constraint errors |
-| F8 | Poison batch | A binding raises a non-`MutationRejected` error for one mutation (for example, a missing binding or foreign-key violation) | The whole batch rolls back on every attempt | Every later mutation is blocked behind it (head-of-line blocking) | Developer; no automatic isolation exists in 0.2.0 |
+| F8 | Poison batch | A binding raises a non-`MutationRejected` error for one mutation (for example, a missing binding or foreign-key violation) | The whole batch rolls back on every attempt | Every later mutation is blocked behind it (head-of-line blocking) | Developer: `quarantine()` or `defer()` the mutation once identified; there is no automatic detection |
 | F9 | Configuration error | Metadata not initialized; wrong `client_id`; reused mutation ID with a new body | `RuntimeError` or `ValueError` | No changes | Developer |
 | F10 | Telemetry failure | Exporter raises | Suppressed by `SafeTelemetry` | None | Operator, if monitoring matters |
 
 ### Known gaps
 
-These behaviors are accurate for 0.2.0 and are the motivation for the planned
-branches listed in [`implementation/README.md`](implementation/README.md).
+These behaviors motivate the planned branches listed in
+[`implementation/README.md`](implementation/README.md).
 
-- **Head-of-line blocking (F8).** A single bad mutation blocks the whole queue.
-  There is no quarantine, per-mutation retry, or dependency information.
+- **Head-of-line blocking (F8).** A single bad mutation still blocks the queue
+  until someone identifies it. `quarantine()`, `defer()`, and declared
+  dependencies (see [scheduling](scheduling.md)) contain it once identified.
 - **Replay identity.** The gateway matches replays by `mutation_id` only. It
   does not check that the replayed body or `client_id` matches the original.
 - **Shared clock.** Every gateway write serializes on one clock row or document.

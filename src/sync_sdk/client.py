@@ -3,14 +3,14 @@
 import asyncio
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
-from uuid import uuid4
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID, uuid4
 
 from .models import Mutation
-from .ports import LocalStore, RetryableError, SyncTransport
+from .ports import DispatchTracking, LocalStore, RetryableError, SyncTransport
 from .telemetry import PipelineTelemetry, safe_telemetry
 
 if TYPE_CHECKING:
@@ -65,7 +65,17 @@ class SyncClient:
         operation: Literal["create", "update", "delete"],
         payload: dict | None = None,
         base_version: int | None = None,
+        depends_on: Iterable[UUID] | None = None,
+        priority: int | None = None,
+        scope: str | None = None,
+        not_before: float | None = None,
     ) -> Mutation:
+        """Create a mutation and commit it to the local outbox.
+
+        The scheduling options are forwarded to the store only when given, so
+        stores without scheduling support keep working with plain calls. See
+        ``SQLiteStore.enqueue`` for their meaning.
+        """
         mutation = Mutation(
             mutation_id=uuid4(),
             client_id=self.store.client_id,
@@ -76,7 +86,20 @@ class SyncClient:
             base_version=base_version,
             created_at=datetime.now(UTC),
         )
-        self.store.enqueue(mutation)
+        options: dict[str, Any] = {
+            name: value
+            for name, value in (
+                ("depends_on", depends_on),
+                ("priority", priority),
+                ("scope", scope),
+                ("not_before", not_before),
+            )
+            if value is not None
+        }
+        if options:
+            self.store.enqueue(mutation, **options)  # type: ignore[call-arg]
+        else:
+            self.store.enqueue(mutation)
         self.telemetry.gauge("sync.client.queue.depth", self.store.pending_count())
         return mutation
 
@@ -102,6 +125,10 @@ class SyncClient:
                         batch = self.store.pending(self.batch_size)
                         if not batch:
                             break
+                        if isinstance(self.store, DispatchTracking):
+                            self.store.mark_dispatched(
+                                [mutation.mutation_id for mutation in batch]
+                            )
                         with self.telemetry.span(
                             "sync.client.push", {"sync.batch.size": len(batch)}
                         ):

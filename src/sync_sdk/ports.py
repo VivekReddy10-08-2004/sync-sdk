@@ -1,7 +1,8 @@
 """Database and framework independent contracts for sync integrations."""
 
+from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import UUID
 
 from .models import ChangeBatch, Mutation, MutationResult
@@ -30,6 +31,14 @@ class RetryableError(Exception):
         self.reason = reason
 
 
+class QueueFull(Exception):
+    """The local outbox reached its admission limit; nothing was enqueued.
+
+    Retry later with the same mutation. Re-enqueuing a mutation that was
+    already accepted never raises this.
+    """
+
+
 class SyncTransport(Protocol):
     async def push(self, mutations: list[Mutation]) -> list[MutationResult]: ...
     async def pull(self, cursor: int, limit: int) -> ChangeBatch: ...
@@ -55,6 +64,18 @@ class LocalStore(Protocol):
     def acknowledge(self, results: list[MutationResult]) -> None: ...
     def apply_page(self, page: ChangeBatch) -> None: ...
     def schedule_retry(self, attempts: int, retry_at: float) -> None: ...
+
+
+@runtime_checkable
+class DispatchTracking(Protocol):
+    """Optional LocalStore capability: record that a batch is about to be sent.
+
+    The client calls this, and the store commits it, before network I/O. It
+    marks the mutations as possibly committed, which makes them ineligible for
+    cancellation. Stores without this method still work.
+    """
+
+    def mark_dispatched(self, mutation_ids: Sequence[UUID]) -> None: ...
 
 
 class GatewayTransaction(Protocol):

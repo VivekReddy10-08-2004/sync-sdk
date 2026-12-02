@@ -1,0 +1,150 @@
+# Outbox scheduling
+
+`SQLiteStore` decides which pending mutations to send, and in what order. With
+default options it behaves exactly like 0.2.0: mutations go out in the order
+they were enqueued. The options below let an application declare
+prerequisites, prioritize independent work, delay work, and hold or drop
+mutations that need attention.
+
+> Status: implemented on the `queueing-support` branch; not yet released.
+
+## Eligibility
+
+A pending mutation is sent only when all of these hold:
+
+1. Every mutation it **depends on** has the result `applied`.
+2. Its **`not_before`** time has passed.
+3. Every earlier pending mutation for the **same record** (`entity`,
+   `entity_id`) is also eligible. Order within a record never changes.
+
+`SQLiteStore.summary()` reports how many mutations are in each state:
+
+| State | Meaning |
+| --- | --- |
+| `ready` | Eligible now. |
+| `deferred` | Waiting for its `not_before` time. |
+| `blocked` | A prerequisite is not applied yet. |
+| `queued_behind` | An earlier mutation for the same record is not eligible. |
+| `quarantined` | Held by the application; never sent until released. |
+| `dispatched_unacknowledged` | Sent at least once with no result; it may have committed. |
+
+Among eligible mutations of different records, the next one sent has the
+highest effective priority, then the earliest enqueue position.
+
+## Declare prerequisites
+
+Mutations of different records are independent unless you say otherwise.
+When one write needs another to commit first, for example an order that
+references a customer, declare it:
+
+```python
+customer = sdk.enqueue(entity="customer", entity_id="c1", operation="create",
+                       payload={"name": "Ada"})
+order = sdk.enqueue(entity="order", entity_id="o1", operation="create",
+                    payload={"customer_id": "c1"},
+                    depends_on=[customer.mutation_id])
+```
+
+A prerequisite must already be in the outbox, so cycles cannot form. A
+dependent is sent only after its prerequisite's result is persisted, so the
+two are never in the same batch. One `sync_once()` call can still send both,
+in consecutive batches.
+
+If a prerequisite ends in `conflict` or `rejected`, or is cancelled, the
+dependent stays pending and is reported by `SQLiteStore.blocked()` with
+`needs_resolution=True`. The SDK never guesses: resolve the conflict, then
+cancel the dependent and enqueue a replacement if needed.
+
+> Without `depends_on`, priorities, `not_before`, `defer()`, and
+> `max_per_scope` may reorder mutations of different records. Declare every
+> cross-record prerequisite before using them.
+
+## Prioritize and share capacity
+
+```python
+from sync_sdk import SchedulingPolicy, SQLiteStore
+
+store = SQLiteStore(
+    "device.db",
+    client_id="device-1",
+    policy=SchedulingPolicy(aging_interval=30, max_per_scope=50),
+)
+sdk.enqueue(entity="alert", entity_id="a1", operation="create",
+            payload={...}, priority=10, scope="tenant-7")
+```
+
+- `priority` (integer, default 0): higher goes first among independent work.
+- `aging_interval`: every that many seconds of waiting adds 1 to a mutation's
+  effective priority, so low-priority work cannot starve.
+- `scope` (default: the entity name) and `max_per_scope`: at most that many
+  mutations from one scope per batch, so one producer cannot fill every batch.
+
+Priority never overrides record order or dependencies.
+
+## Delay and per-mutation retry
+
+`not_before` is a wall-clock timestamp from the store's clock
+(`time.time()` unless you pass `clock=`):
+
+```python
+sdk.enqueue(entity="report", entity_id="r1", operation="create",
+            payload={...}, not_before=time.time() + 300)
+```
+
+Connection-wide failures still use the client's durable backoff (see
+[contracts](contracts.md#retry-policy)). When the application knows that a
+specific mutation should wait, for example because a related service is rate
+limited, defer only that mutation:
+
+```python
+store.defer([mutation_id], until=time.time() + 60, error="E_UPSTREAM_LIMIT")
+```
+
+Each `defer()` adds 1 to the mutation's `attempts` and records `error` as
+`last_error`.
+
+## Hold, release, and cancel
+
+| Call | Allowed when | Effect |
+| --- | --- | --- |
+| `quarantine(id, reason=...)` | Pending | Kept but never sent. Later mutations for the record, and dependents, wait. |
+| `release(id)` | Quarantined | Returns to the schedule. |
+| `cancel(id)` | Pending or quarantined, and **never dispatched** | Becomes `cancelled`; never sent. |
+
+The client records each dispatch before sending (`mark_dispatched`). A
+mutation that was dispatched may have committed even if no response arrived,
+so it cannot be cancelled. Let it sync, or apply a compensating mutation. If
+a result arrives for a quarantined mutation, it is stored as usual.
+
+## Admission limit
+
+```python
+store = SQLiteStore("device.db", client_id="device-1", max_pending=10_000)
+```
+
+When pending plus quarantined mutations reach `max_pending`, `enqueue()`
+raises `QueueFull` and stores nothing. Re-enqueuing a mutation that was
+already accepted succeeds, so retrying the same call is safe.
+
+## Upgrading an existing database
+
+Opening a 0.2.0 database upgrades its outbox in one transaction: it adds the
+scheduling columns and the `outbox_dependencies` table, and fills in
+`entity`, `entity_id`, and `scope` for existing rows. Pending mutations keep
+their IDs and order, and they are treated as enqueued at the moment of the
+upgrade.
+
+0.2.0 code can still open an upgraded file. Rows it writes have no
+scheduling columns; the next open by this version fills them in. A file whose
+outbox schema is newer than this version supports is refused, not modified.
+
+## Limits
+
+- One scheduler and one sync worker per local file. There are no leases or
+  multi-process claims.
+- `pending()` loads every pending row to evaluate the rules. This is fine for
+  device-sized queues; very large backlogs need incremental indexes.
+- A poison batch (failure class F8 in [contracts](contracts.md)) is not
+  detected automatically. Use `quarantine()` or `defer()` once the cause is
+  known.
+- Periodic and adaptive policies are not implemented.
