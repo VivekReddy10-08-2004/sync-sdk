@@ -18,10 +18,16 @@ from pydantic import BaseModel, ConfigDict, create_model
 from pymongo import ReturnDocument
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import CollectionInvalid, ConnectionFailure, PyMongoError
+from pymongo.errors import (
+    CollectionInvalid,
+    ConnectionFailure,
+    DuplicateKeyError,
+    PyMongoError,
+)
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 
+from ..events.ports import CheckpointRegression
 from ..gateway import SyncGateway
 from ..models import Change, ChangeBatch, Mutation, MutationResult
 from ..ports import MutationRejected, RetryableError
@@ -29,7 +35,13 @@ from ..registry import ConflictPolicy, Entity, EntityRegistry, optimistic_versio
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
 Document = dict[str, Any]
-_METADATA_SUFFIXES = ("clock", "versions", "processed_mutations", "change_log")
+_METADATA_SUFFIXES = (
+    "clock",
+    "versions",
+    "processed_mutations",
+    "change_log",
+    "relay_checkpoints",
+)
 
 
 def _collection_names(prefix: str) -> dict[str, str]:
@@ -306,6 +318,33 @@ class MongoDBStore:
                 (time.perf_counter() - started) * 1000,
                 self._attributes("health", outcome),
             )
+
+
+class MongoDBRelayCheckpoints:
+    """Durable event-relay progress in the ``<prefix>relay_checkpoints`` collection."""
+
+    def __init__(self, database: AsyncDatabase, *, metadata_prefix: str = "sync_"):
+        self.collection = database[
+            _collection_names(metadata_prefix)["relay_checkpoints"]
+        ]
+
+    async def load(self, relay: str) -> int:
+        document = await self.collection.find_one({"_id": relay})
+        return int(document["cursor"]) if document is not None else 0
+
+    async def save(self, relay: str, cursor: int) -> None:
+        # The filter matches only when moving forward; otherwise the upsert
+        # collides with the existing _id, which signals a regression.
+        try:
+            await self.collection.update_one(
+                {"_id": relay, "cursor": {"$lte": cursor}},
+                {"$set": {"cursor": cursor, "updated_at": datetime.now(UTC)}},
+                upsert=True,
+            )
+        except DuplicateKeyError as error:
+            raise CheckpointRegression(
+                f"Relay {relay} checkpoint cannot move back to {cursor}"
+            ) from error
 
 
 class _MongoDBTransaction:

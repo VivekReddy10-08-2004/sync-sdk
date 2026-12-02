@@ -1,0 +1,262 @@
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import Column, MetaData, String, Table, inspect
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from sync_sdk import Change, ChangeBatch, Mutation
+from sync_sdk.adapters.kafka import KafkaPublisher
+from sync_sdk.adapters.sqlalchemy import SQLAlchemyRelayCheckpoints
+from sync_sdk.adapters.sqlalchemy_config import SQLAlchemyConfig
+from sync_sdk.events import (
+    CheckpointRegression,
+    EntityEvents,
+    EventRelay,
+    EventRules,
+    InMemoryCheckpointStore,
+    event_id,
+)
+
+
+def change(sequence, entity="tasks", operation="create", **payload):
+    return Change(
+        sequence=sequence,
+        entity=entity,
+        entity_id=str(sequence),
+        operation=operation,
+        payload=payload,
+        version=1,
+        created_at=datetime(2026, 12, 1, tzinfo=UTC),
+    )
+
+
+def mutation(entity_id, operation="create", **payload):
+    return Mutation(
+        mutation_id=uuid4(),
+        client_id="device",
+        entity="tasks",
+        entity_id=entity_id,
+        operation=operation,
+        payload=payload,
+        created_at=datetime.now(UTC),
+    )
+
+
+class RecordingPublisher:
+    def __init__(self, fail_times=0):
+        self.fail_times = fail_times
+        self.published = []
+
+    async def publish(self, events):
+        if self.fail_times:
+            self.fail_times -= 1
+            raise ConnectionError("broker unavailable")
+        self.published.extend(events)
+
+
+class FakeProducer:
+    def __init__(self):
+        self.sent = []
+
+    async def send_and_wait(self, topic, value=None, key=None, headers=None, **_):
+        self.sent.append((topic, value, key, headers))
+
+
+@pytest.fixture
+async def gateway(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'gateway.db'}")
+    table = Table(
+        "tasks",
+        MetaData(),
+        Column("id", String(50), primary_key=True),
+        Column("title", String(100), nullable=False),
+        Column("owner_email", String(100), nullable=False),
+    )
+    config = SQLAlchemyConfig()
+    config.register_table("tasks", table)
+    await config.create_tables(engine)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        yield config.build(sessions), sessions
+    finally:
+        await engine.dispose()
+
+
+RULES = EventRules(
+    dataset="tenant-a",
+    default_topic="sync.committed.v1",
+    entities={"tasks": EntityEvents(payload_fields=frozenset({"title"}))},
+)
+
+
+def test_rules_publish_only_approved_entities_and_fields():
+    topic, envelope = RULES.route(change(7, title="Write", owner_email="a@b.c"))
+    assert topic == "sync.committed.v1"
+    assert envelope.payload == {"title": "Write"}
+    assert envelope.partition_key == "tasks:7"
+    assert envelope.event_id == event_id("tenant-a", 7)
+    assert envelope.schema_version == "sync.change.v1"
+    assert RULES.route(change(8, entity="secrets", value=1)) is None
+    _, deleted = RULES.route(change(9, operation="delete"))
+    assert deleted.payload is None
+
+
+def test_rules_reference_only_and_topic_override():
+    rules = EventRules(
+        dataset="d",
+        default_topic="default",
+        entities={"audit": EntityEvents(topic="audit.v1")},
+        publish_unlisted=True,
+    )
+    topic, envelope = rules.route(change(1, entity="audit", detail="x"))
+    assert (topic, envelope.payload) == ("audit.v1", None)
+    topic, envelope = rules.route(change(2, entity="other", detail="x"))
+    assert (topic, envelope.payload) == ("default", None)
+    for bad in [
+        {"dataset": "", "default_topic": "t"},
+        {"dataset": "d", "default_topic": "t", "entities": {"x": EntityEvents("")}},
+    ]:
+        with pytest.raises(ValueError):
+            EventRules(**bad)
+
+
+def test_event_ids_are_deterministic_per_dataset():
+    assert event_id("a", 1) == event_id("a", 1)
+    assert event_id("a", 1) != event_id("b", 1)
+    assert event_id("a", 1) != event_id("a", 2)
+
+
+async def test_relay_publishes_committed_changes_in_order(gateway):
+    sync_gateway, sessions = gateway
+    await sync_gateway.apply_mutations(
+        [mutation(str(i), title=f"t{i}", owner_email="x@y.z") for i in range(5)]
+    )
+    publisher = RecordingPublisher()
+    checkpoints = SQLAlchemyRelayCheckpoints(sessions)
+    relay = EventRelay(sync_gateway, publisher, checkpoints, RULES, batch_size=2)
+
+    reports = [await relay.relay_once() for _ in range(4)]
+    assert [r.published for r in reports] == [2, 2, 1, 0]
+    assert [r.has_more for r in reports] == [True, True, False, False]
+    sequences = [envelope.sequence for _, envelope in publisher.published]
+    assert sequences == sorted(sequences) and len(sequences) == 5
+    assert all("owner_email" not in (e.payload or {}) for _, e in publisher.published)
+    assert await checkpoints.load("default") == sequences[-1]
+
+
+async def test_broker_outage_keeps_checkpoint_and_republishes(gateway):
+    sync_gateway, sessions = gateway
+    await sync_gateway.apply_mutations([mutation("1", title="t", owner_email="e")])
+    publisher = RecordingPublisher(fail_times=1)
+    checkpoints = SQLAlchemyRelayCheckpoints(sessions)
+    relay = EventRelay(sync_gateway, publisher, checkpoints, RULES)
+
+    with pytest.raises(ConnectionError):
+        await relay.relay_once()
+    assert await checkpoints.load("default") == 0
+    # Sync is unaffected while the broker is down.
+    assert (await sync_gateway.get_changes(0)).changes
+    report = await relay.relay_once()
+    assert report.published == 1
+    assert await checkpoints.load("default") == 1
+
+
+async def test_skipped_entities_still_advance_the_checkpoint():
+    class Source:
+        async def get_changes(self, cursor, limit):
+            changes = [change(1, entity="private"), change(2, entity="private")]
+            return ChangeBatch(cursor=2, has_more=False, changes=changes)
+
+    checkpoints = InMemoryCheckpointStore()
+    publisher = RecordingPublisher(fail_times=99)  # Never called.
+    report = await EventRelay(Source(), publisher, checkpoints, RULES).relay_once()
+    assert (report.published, report.skipped, report.cursor) == (0, 2, 2)
+    assert await checkpoints.load("default") == 2
+
+
+async def test_run_retries_after_failures_until_cancelled(gateway):
+    sync_gateway, sessions = gateway
+    await sync_gateway.apply_mutations([mutation("1", title="t", owner_email="e")])
+    publisher = RecordingPublisher(fail_times=2)
+    relay = EventRelay(
+        sync_gateway, publisher, SQLAlchemyRelayCheckpoints(sessions), RULES
+    )
+    worker = asyncio.create_task(
+        relay.run(interval=0.01, backoff_base=0.01, backoff_cap=0.02)
+    )
+    try:
+        async with asyncio.timeout(5):
+            while not publisher.published:
+                await asyncio.sleep(0.01)
+    finally:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+    assert len(publisher.published) == 1
+    with pytest.raises(ValueError, match="timing"):
+        await relay.run(interval=0)
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sql"])
+async def test_checkpoints_refuse_to_move_backwards(gateway, store_kind):
+    _, sessions = gateway
+    store = (
+        InMemoryCheckpointStore()
+        if store_kind == "memory"
+        else SQLAlchemyRelayCheckpoints(sessions)
+    )
+    assert await store.load("r") == 0
+    await store.save("r", 5)
+    await store.save("r", 5)
+    await store.save("r", 9)
+    with pytest.raises(CheckpointRegression):
+        await store.save("r", 3)
+    assert await store.load("r") == 9
+    assert await store.load("other") == 0
+
+
+async def test_kafka_publisher_sends_keyed_json_in_order():
+    producer = FakeProducer()
+    events = [RULES.route(change(i, title=f"t{i}")) for i in (1, 2)]
+    await KafkaPublisher(producer).publish(events)
+    assert [topic for topic, *_ in producer.sent] == ["sync.committed.v1"] * 2
+    _, value, key, headers = producer.sent[0]
+    assert key == b"tasks:1"
+    assert json.loads(value)["payload"] == {"title": "t1"}
+    assert dict(headers)["event_id"] == str(event_id("tenant-a", 1)).encode()
+    assert dict(headers)["schema_version"] == b"sync.change.v1"
+
+
+async def test_migration_creates_and_drops_relay_checkpoints(tmp_path):
+    path = tmp_path / "migrated.db"
+    env = {**os.environ, "SYNC_DATABASE_URL": f"sqlite+aiosqlite:///{path}"}
+
+    def alembic(*args):
+        subprocess.run(
+            [sys.executable, "-m", "alembic", *args],
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    async def tables():
+        engine = create_async_engine(env["SYNC_DATABASE_URL"])
+        try:
+            async with engine.connect() as connection:
+                return await connection.run_sync(
+                    lambda c: set(inspect(c).get_table_names())
+                )
+        finally:
+            await engine.dispose()
+
+    await asyncio.to_thread(alembic, "upgrade", "head")
+    assert "sync_relay_checkpoints" in await tables()
+    await asyncio.to_thread(alembic, "downgrade", "6f0d71d96d1a")
+    assert "sync_relay_checkpoints" not in await tables()

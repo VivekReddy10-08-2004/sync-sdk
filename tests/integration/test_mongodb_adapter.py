@@ -109,3 +109,34 @@ async def test_mongodb_adapter_contract():
     finally:
         await client.drop_database(database.name)
         await client.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("SYNC_TEST_MONGODB_URL"),
+    reason="SYNC_TEST_MONGODB_URL is not configured",
+)
+async def test_mongodb_relay_checkpoints_only_move_forward():
+    from sync_sdk.adapters.mongodb import (
+        MongoDBRelayCheckpoints,
+        initialize_mongodb_metadata,
+    )
+    from sync_sdk.events import CheckpointRegression
+
+    client = AsyncMongoClient(os.environ["SYNC_TEST_MONGODB_URL"])
+    database = client.get_default_database()
+    if "test" not in database.name.lower():
+        raise ValueError("Live adapter tests require a database name containing 'test'")
+    try:
+        await client.drop_database(database.name)
+        await initialize_mongodb_metadata(database, metadata_prefix="sync_test_")
+        checkpoints = MongoDBRelayCheckpoints(database, metadata_prefix="sync_test_")
+        assert await checkpoints.load("relay") == 0
+        await checkpoints.save("relay", 4)
+        await checkpoints.save("relay", 4)
+        await checkpoints.save("relay", 7)
+        with pytest.raises(CheckpointRegression):
+            await checkpoints.save("relay", 2)
+        assert await checkpoints.load("relay") == 7
+    finally:
+        await client.drop_database(database.name)
+        await client.close()

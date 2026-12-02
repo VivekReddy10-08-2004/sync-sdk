@@ -35,6 +35,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from ..events.ports import CheckpointRegression
 from ..models import Change, ChangeBatch, Mutation, MutationResult
 from ..ports import MutationRejected
 from ..telemetry import PipelineTelemetry, safe_telemetry
@@ -84,6 +85,13 @@ captured_rows = Table(
     Column("entity", String(191), primary_key=True),
     Column("entity_id", String(191), primary_key=True),
     Column("payload", JSON, nullable=False),
+)
+relay_checkpoints = Table(
+    "sync_relay_checkpoints",
+    sync_metadata,
+    Column("relay", String(191), primary_key=True),
+    Column("cursor", Integer, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 
 
@@ -557,6 +565,49 @@ class SQLAlchemyStore:
                     self._metric_attributes(
                         backend, operation="health", outcome=outcome
                     ),
+                )
+
+
+class SQLAlchemyRelayCheckpoints:
+    """Durable event-relay progress in ``sync_relay_checkpoints``.
+
+    Lives in the gateway database next to the change log it tracks.
+    """
+
+    def __init__(self, session_factory: Callable[[], AsyncSession]):
+        self.session_factory = session_factory
+
+    async def load(self, relay: str) -> int:
+        async with self.session_factory() as session:
+            cursor = await session.scalar(
+                select(relay_checkpoints.c.cursor).where(
+                    relay_checkpoints.c.relay == relay
+                )
+            )
+            return int(cursor) if cursor is not None else 0
+
+    async def save(self, relay: str, cursor: int) -> None:
+        async with self.session_factory() as session, session.begin():
+            current = await session.scalar(
+                select(relay_checkpoints.c.cursor)
+                .where(relay_checkpoints.c.relay == relay)
+                .with_for_update()
+            )
+            if current is None:
+                await session.execute(
+                    insert(relay_checkpoints).values(
+                        relay=relay, cursor=cursor, updated_at=datetime.now(UTC)
+                    )
+                )
+            elif cursor < current:
+                raise CheckpointRegression(
+                    f"Relay {relay} checkpoint cannot move from {current} to {cursor}"
+                )
+            elif cursor > current:
+                await session.execute(
+                    update(relay_checkpoints)
+                    .where(relay_checkpoints.c.relay == relay)
+                    .values(cursor=cursor, updated_at=datetime.now(UTC))
                 )
 
 

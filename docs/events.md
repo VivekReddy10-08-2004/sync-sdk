@@ -1,0 +1,164 @@
+# Event streaming
+
+The event relay publishes committed changes to a broker you operate, such as
+Kafka, for consumers like analytics or evaluation services. It is optional:
+sync works the same with or without it, and a broker outage never affects
+devices.
+
+> Status: implemented on the `kafka-relay` branch; not yet released.
+
+## How it works
+
+```text
+gateway transaction ──► change log (committed) ──► EventRelay ──► your broker ──► consumers
+                         sync_change_log             checkpoint
+```
+
+1. The gateway writes business data, versions, results, and the change-log
+   entry in one transaction. The change log is the publication outbox, so
+   there is no database-and-broker dual write.
+2. `EventRelay` reads committed changes after its checkpoint, in sequence
+   order, through the same `get_changes()` contract devices use.
+3. `EventRules` decides which changes become events, on which topic, and
+   which payload fields are included.
+4. The publisher sends the page and waits for the broker to acknowledge every
+   event. Only then is the checkpoint saved.
+
+Kafka sits downstream of committed state. It is not part of the device queue,
+the gateway transaction, or the device acknowledgement: a device's mutation is
+acknowledged when the gateway commits, whether or not the event has been
+published yet.
+
+## Set it up
+
+```python
+import os
+
+from aiokafka import AIOKafkaProducer   # your choice of client; not an SDK dependency
+from aiokafka.helpers import create_ssl_context
+from sync_sdk.adapters.kafka import KafkaPublisher
+from sync_sdk.adapters.sqlalchemy import SQLAlchemyRelayCheckpoints
+from sync_sdk.events import EntityEvents, EventRelay, EventRules
+
+rules = EventRules(
+    dataset="tenant-a",
+    default_topic="sync.committed.v1",
+    entities={
+        "tasks": EntityEvents(payload_fields=frozenset({"title", "done"})),
+        "audit": EntityEvents(topic="sync.audit.v1"),   # reference only
+    },
+)
+
+producer = AIOKafkaProducer(
+    bootstrap_servers=os.environ["KAFKA_BOOTSTRAP_SERVERS"],
+    security_protocol="SSL",
+    ssl_context=create_ssl_context(cafile=os.environ["KAFKA_CA_FILE"]),
+    acks="all",
+    enable_idempotence=True,
+)
+await producer.start()
+try:
+    relay = EventRelay(
+        gateway,                                  # SyncGateway or any GatewayStore
+        KafkaPublisher(producer),
+        SQLAlchemyRelayCheckpoints(session_factory),
+        rules,
+        name="kafka-main",
+    )
+    await relay.run(interval=1.0)
+finally:
+    await producer.stop()
+```
+
+For MongoDB gateways, use
+`MongoDBRelayCheckpoints(database, metadata_prefix=...)` with the same prefix
+as the gateway.
+
+You own the broker: provisioning, topics, credentials, TLS, retention,
+capacity, and cost. Load credentials from your secret store; the SDK never
+reads or stores them.
+
+## Event envelope
+
+Events are JSON with schema version `sync.change.v1`:
+
+```json
+{
+  "event_id": "2f6c…",
+  "schema_version": "sync.change.v1",
+  "dataset": "tenant-a",
+  "partition_key": "tasks:42",
+  "entity": "tasks",
+  "entity_id": "42",
+  "operation": "update",
+  "version": 3,
+  "sequence": 1081,
+  "committed_at": "2026-12-01T12:00:00Z",
+  "payload": {"title": "Ship it", "done": true}
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `event_id` | UUIDv5 of `dataset` and `sequence`. Republishing a change gives the same ID. |
+| `partition_key` | `entity:entity_id`. `KafkaPublisher` uses it as the message key. |
+| `sequence` | Position in the gateway's change log. |
+| `payload` | Only fields listed in `payload_fields`; `null` for deletes and reference-only rules. |
+
+`KafkaPublisher` also sets the headers `event_id` and `schema_version`.
+
+## Publication rules
+
+- Only entities listed in `EventRules.entities` are published. With
+  `publish_unlisted=True`, other entities are published as references with no
+  payload.
+- A payload field is published only if it is listed. Leave secrets and
+  personal data out of `payload_fields`.
+- Skipped changes still advance the checkpoint.
+- Use a distinct `dataset` per gateway database: event IDs are unique only
+  within one.
+
+## Delivery guarantees
+
+| Guarantee | Detail |
+| --- | --- |
+| At least once | A failure after the broker accepted some events but before the checkpoint saved republishes the page. Consumers must deduplicate by `event_id`. |
+| Order per record | Changes to one `entity:entity_id` are published in commit order with the same key. `KafkaPublisher` waits for each acknowledgement before the next send. There is no global order across keys. |
+| No loss on outage | While the broker is down, the checkpoint does not move and the change log keeps every change. `run()` retries with exponential backoff (`backoff_base` to `backoff_cap`). |
+| Monotonic progress | Checkpoint stores refuse to move backwards (`CheckpointRegression`). |
+| One relay per name | Run one `EventRelay` per `name` at a time. Several names may read the same log independently. |
+
+There is no end-to-end exactly-once effect. A consumer that causes external
+side effects should record processed `event_id`s in the same transaction as
+its own state change.
+
+## Schema
+
+SQL gateways need the `sync_relay_checkpoints` table. `initialize_sync_metadata`
+and `SQLAlchemyConfig.create_tables` create it, and the reference app's
+Alembic revision `9b3e7d4a2c15` adds it to existing databases. MongoDB
+gateways use the `<prefix>relay_checkpoints` collection, which
+`initialize_mongodb_metadata` and `MongoDBConfig.create_collections` create.
+
+## Telemetry
+
+| Metric | Type |
+| --- | --- |
+| `sync.relay.events.published` | Counter |
+| `sync.relay.events.skipped` | Counter |
+| `sync.relay.failures` | Counter |
+| `sync.relay.cursor` | Gauge |
+| `sync.relay.page.duration` | Histogram (ms) |
+
+Each carries `sync.relay.name`. Publishing runs in a `sync.relay.publish` span.
+Alert when `sync.relay.failures` rises or `sync.relay.cursor` stops advancing
+while the gateway keeps committing.
+
+## Limits
+
+- Inbound writes do not go through Kafka; only committed changes go out.
+- The relay polls. Latency is about `interval` when idle.
+- Events are sent one at a time for strict per-key order, which limits
+  throughput. Batching with an idempotent producer is a possible later change.
+- The change log is never pruned, so a stopped relay can always catch up.
+  Pruning the log in the future must respect every relay's checkpoint.
