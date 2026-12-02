@@ -83,8 +83,8 @@ restored = PartitionedCheckpoint.decode(token)
 
 ## Integration plan
 
-The roadmap merges this branch after `queueing-support` and `kafka-relay`,
-because integration changes the code they change.
+This branch is stacked after `queueing-support` and `kafka-relay`, because
+integration changes the code they change.
 
 1. **Storage.** Add `partition` and a per-partition clock to the SQL and
    MongoDB metadata, keyed sequences per partition, and a stored ownership

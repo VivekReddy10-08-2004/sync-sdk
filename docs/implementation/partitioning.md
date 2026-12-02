@@ -1,6 +1,6 @@
 # partitioning: Partitioned-sync building blocks
 
-**Branch:** `partitioning` · **Base:** `baseline/contracts` · **Roadmap phase:** 4
+**Branch:** `partitioning` · **Base:** `kafka-relay` · **Roadmap phase:** 4
 
 ## Summary
 
@@ -25,12 +25,10 @@ The design and integration plan are in [`docs/partitioning.md`](../partitioning.
 
 ## Design decisions
 
-**Build the contracts before the integration.** The roadmap merges this phase
-after `queueing-support` (which changes the client and store) and
-`kafka-relay` (which adds to the adapters). Wiring partitions into those files
-now would guarantee conflicts and rework. The checkpoint, ownership, and
-routing rules are the parts the rest depends on, and they can be fully tested
-alone.
+**Build the contracts before the integration.** This branch is stacked after
+`queueing-support` and `kafka-relay`, so their client, store, and adapter work
+is present. The checkpoint, ownership, and routing rules are kept pure and
+tested alone before a later write-path integration.
 
 **Partition layout and ownership are versioned separately.** A checkpoint is
 bound to a layout (which partitions exist). Moving a partition to another
@@ -103,10 +101,8 @@ instead of a rejected token. `decode()` now reports it as
 
 ## Merge notes
 
-- Adds only new files, so it merges cleanly today.
-- Before integration, rebase onto `master` after `queueing-support` and
-  `kafka-relay` merge. Integration then changes `client.py`, `store.py`,
-  `gateway.py`, both storage adapters, and the relay checkpoint keys.
-- New Alembic revisions must revise the head at that time (`9b3e7d4a2c15`
-  once `kafka-relay` merges).
+- Adds only new files on top of `kafka-relay`.
+- Integration will change `client.py`, `store.py`, `gateway.py`, both storage
+  adapters, and the relay checkpoint keys.
+- New Alembic revisions must revise the current head (`9b3e7d4a2c15`).
 - Add a CHANGELOG `[Unreleased]` entry when merging.
