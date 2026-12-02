@@ -17,6 +17,7 @@ from .scheduling import (
     SchedulingPolicy,
     classify,
     select_batch,
+    stalled,
 )
 
 OUTBOX_SCHEMA_VERSION = 2
@@ -289,11 +290,14 @@ class SQLiteStore:
             )
 
     def _load_pending(self) -> tuple[list[QueueItem], dict[UUID, str], set[UUID]]:
-        """Return pending items, their bodies, and the applied prerequisites."""
+        """Return unresolved items, their bodies, and the applied prerequisites.
+
+        Quarantined items are included because they still hold their record.
+        """
         rows = self.db.execute(
             "SELECT position, mutation_id, body, entity, entity_id, scope, "
-            "priority, not_before, enqueued_at FROM outbox "
-            "WHERE status='pending' ORDER BY position"
+            "priority, not_before, enqueued_at, status FROM outbox "
+            "WHERE status IN ('pending', 'quarantined') ORDER BY position"
         ).fetchall()
         dependencies: dict[UUID, set[UUID]] = {}
         applied: set[UUID] = set()
@@ -301,7 +305,7 @@ class SQLiteStore:
             "SELECT d.mutation_id, d.depends_on, p.status FROM outbox_dependencies d "
             "JOIN outbox m ON m.mutation_id = d.mutation_id "
             "JOIN outbox p ON p.mutation_id = d.depends_on "
-            "WHERE m.status = 'pending'"
+            "WHERE m.status IN ('pending', 'quarantined')"
         ):
             prerequisite = UUID(row[1])
             dependencies.setdefault(UUID(row[0]), set()).add(prerequisite)
@@ -322,6 +326,7 @@ class SQLiteStore:
                     not_before=row["not_before"],
                     enqueued_at=row["enqueued_at"],
                     depends_on=frozenset(dependencies.get(mutation_id, ())),
+                    quarantined=row["status"] == "quarantined",
                 )
             )
         return items, bodies, applied
@@ -349,25 +354,27 @@ class SQLiteStore:
         """Count outbox items by scheduling state."""
         items, _, applied = self._load_pending()
         states = classify(items, now=self.clock(), applied=applied)
-        counts = {
-            state: 0 for state in ("ready", "deferred", "blocked", "queued_behind")
-        }
+        counts = dict.fromkeys(
+            ("ready", "deferred", "blocked", "queued_behind", "quarantined"), 0
+        )
         for state in states.values():
             counts[state] += 1
-        quarantined, dispatched = self.db.execute(
-            "SELECT "
-            "COALESCE(SUM(status='quarantined'), 0), "
-            "COALESCE(SUM(status='pending' AND dispatch_count > 0), 0) "
-            "FROM outbox"
-        ).fetchone()
+        held = stalled(items, applied=applied)
+        dispatched = self.db.execute(
+            "SELECT COUNT(*) FROM outbox WHERE status='pending' AND dispatch_count > 0"
+        ).fetchone()[0]
         return QueueSummary(
             **counts,
-            quarantined=int(quarantined),
+            stalled=sum(
+                item.mutation_id in held for item in items if not item.quarantined
+            ),
             dispatched_unacknowledged=int(dispatched),
         )
 
     def blocked(self) -> list[BlockedMutation]:
         """List pending mutations whose prerequisites are not applied."""
+        items, _, applied = self._load_pending()
+        held = stalled(items, applied=applied)
         blocked: dict[UUID, dict[UUID, str]] = {}
         for row in self.db.execute(
             "SELECT d.mutation_id, d.depends_on, p.status FROM outbox_dependencies d "
@@ -378,7 +385,7 @@ class SQLiteStore:
         ):
             blocked.setdefault(UUID(row[0]), {})[UUID(row[1])] = row[2]
         return [
-            BlockedMutation(mutation_id, prerequisites)
+            BlockedMutation(mutation_id, prerequisites, mutation_id in held)
             for mutation_id, prerequisites in blocked.items()
         ]
 

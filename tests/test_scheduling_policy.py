@@ -2,7 +2,13 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from sync_sdk.scheduling import QueueItem, SchedulingPolicy, classify, select_batch
+from sync_sdk.scheduling import (
+    QueueItem,
+    SchedulingPolicy,
+    classify,
+    select_batch,
+    stalled,
+)
 
 
 def item(position, domain="a", **kwargs):
@@ -100,3 +106,29 @@ def test_max_per_scope_caps_one_scope_per_batch():
 def test_policy_rejects_invalid_limits(options):
     with pytest.raises(ValueError):
         SchedulingPolicy(**options)
+
+
+def test_quarantined_item_holds_its_domain_and_is_never_selected():
+    held = item(1, "a", quarantined=True)
+    later, other = item(2, "a"), item(3, "b")
+    states = classify([held, later, other], now=0, applied=())
+    assert [states[i.mutation_id] for i in (held, later, other)] == [
+        "quarantined",
+        "queued_behind",
+        "ready",
+    ]
+    assert positions(
+        select_batch([held, later, other], now=0, limit=9, applied=())
+    ) == [3]
+
+
+def test_stalled_follows_dependencies_and_record_order():
+    failed = UUID(int=1)  # Not unresolved and not applied: it failed.
+    root = item(1, "a", depends_on=frozenset({failed}))
+    behind_root = item(2, "a")
+    child = item(3, "b", depends_on=frozenset({behind_root.mutation_id}))
+    deferred = item(4, "c", not_before=99)
+    waits = item(5, "d", depends_on=frozenset({deferred.mutation_id}))
+    result = stalled([root, behind_root, child, deferred, waits], applied=())
+    assert result == {root.mutation_id, behind_root.mutation_id, child.mutation_id}
+    assert stalled([root], applied={failed}) == set()

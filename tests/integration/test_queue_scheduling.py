@@ -309,3 +309,57 @@ async def test_client_priority_and_dispatch_tracking(client, tmp_path):
             store.schedule_retry(0, 0)
             await sdk.sync_once()
             assert ids(store.results()) == [high.mutation_id]
+
+
+async def test_quarantined_mutation_holds_its_record(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        create, update, other = (
+            mutation("one"),
+            mutation("one", operation="update"),
+            mutation("two"),
+        )
+        for item in (create, update, other):
+            store.enqueue(item)
+        store.quarantine(create.mutation_id, reason="review")
+        # The update must not overtake the held create for the same record.
+        assert ids(store.pending(10)) == [other.mutation_id]
+        summary = store.summary()
+        assert (summary.quarantined, summary.queued_behind, summary.stalled) == (
+            1,
+            1,
+            1,
+        )
+        store.release(create.mutation_id)
+        assert ids(store.pending(10)) == [
+            create.mutation_id,
+            update.mutation_id,
+            other.mutation_id,
+        ]
+
+
+async def test_needs_resolution_is_transitive(tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        root, stuck, behind = mutation("root"), mutation("x"), mutation("x")
+        child, waiting = mutation("child"), mutation("waiting")
+        store.enqueue(root)
+        store.enqueue(stuck, depends_on=[root.mutation_id])
+        store.enqueue(behind)  # Same record as `stuck`: queued behind it.
+        store.enqueue(child, depends_on=[behind.mutation_id])
+        store.enqueue(waiting, depends_on=[root.mutation_id])
+        store.acknowledge([result(root, "conflict")])
+
+        blocked = {item.mutation_id: item for item in store.blocked()}
+        assert blocked[stuck.mutation_id].needs_resolution
+        # Its prerequisite is still pending, but can never be sent on its own.
+        assert blocked[child.mutation_id].prerequisites == {
+            behind.mutation_id: "pending"
+        }
+        assert blocked[child.mutation_id].needs_resolution
+        assert store.summary().stalled == 4
+
+    with SQLiteStore(tmp_path / "healthy.db", client_id="a") as store:
+        first, second = mutation("p"), mutation("c")
+        store.enqueue(first, not_before=1e12)  # Deferred, not stalled.
+        store.enqueue(second, depends_on=[first.mutation_id])
+        assert not store.blocked()[0].needs_resolution
+        assert store.summary().stalled == 0

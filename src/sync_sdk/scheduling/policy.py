@@ -13,18 +13,19 @@ from dataclasses import dataclass, field
 from typing import Literal
 from uuid import UUID
 
-ItemState = Literal["ready", "deferred", "blocked", "queued_behind"]
-"""Why a pending item is or is not eligible.
+ItemState = Literal["ready", "deferred", "blocked", "queued_behind", "quarantined"]
+"""Why an unresolved item is or is not eligible.
 
 ``ready``: may be dispatched now. ``deferred``: its ``not_before`` time has
 not passed. ``blocked``: a prerequisite has not been applied. ``queued_behind``:
 an earlier item for the same record is not ready, so causal order holds it.
+``quarantined``: held by the application until released or cancelled.
 """
 
 
 @dataclass(frozen=True)
 class QueueItem:
-    """Scheduling view of one pending outbox mutation."""
+    """Scheduling view of one unresolved (pending or quarantined) mutation."""
 
     position: int
     """Enqueue order; unique and increasing."""
@@ -37,6 +38,8 @@ class QueueItem:
     not_before: float = 0.0
     enqueued_at: float = 0.0
     depends_on: frozenset[UUID] = field(default_factory=frozenset)
+    quarantined: bool = False
+    """Held by the application. Never sent, and holds later items of its record."""
 
 
 @dataclass(frozen=True)
@@ -73,18 +76,21 @@ class SchedulingPolicy:
 def classify(
     items: Sequence[QueueItem], *, now: float, applied: Collection[UUID]
 ) -> dict[UUID, ItemState]:
-    """Return the state of every pending item.
+    """Return the state of every unresolved item.
 
-    ``items`` must be the complete set of pending items. ``applied`` holds the
-    IDs of mutations whose authoritative result is ``applied``; a dependency on
+    ``items`` must be the complete set of pending and quarantined items, since
+    a quarantined item still holds its record. ``applied`` holds the IDs of
+    mutations whose authoritative result is ``applied``; a dependency on
     anything else (pending, conflict, rejected, cancelled, quarantined) is
     unsatisfied.
     """
     states: dict[UUID, ItemState] = {}
     held_domains: set[tuple[str, str]] = set()
     for item in sorted(items, key=lambda item: item.position):
-        if not all(prerequisite in applied for prerequisite in item.depends_on):
-            state: ItemState = "blocked"
+        if item.quarantined:
+            state: ItemState = "quarantined"
+        elif not all(prerequisite in applied for prerequisite in item.depends_on):
+            state = "blocked"
         elif item.not_before > now:
             state = "deferred"
         elif item.domain in held_domains:
@@ -95,6 +101,34 @@ def classify(
             held_domains.add(item.domain)
         states[item.mutation_id] = state
     return states
+
+
+def stalled(items: Sequence[QueueItem], *, applied: Collection[UUID]) -> set[UUID]:
+    """Return the items that cannot be sent until someone acts.
+
+    An item is stalled when it is quarantined; when a prerequisite can never
+    be applied (it ended in conflict, rejection, or cancellation, so it is no
+    longer in ``items``) or is itself stalled; or when an earlier item for the
+    same record is stalled. Waiting for time or for a healthy prerequisite is
+    not stalling. The result does not depend on the current time.
+    """
+    unresolved = {item.mutation_id for item in items}
+    result: set[UUID] = set()
+    stalled_domains: set[tuple[str, str]] = set()
+    # Prerequisites and earlier record items always have smaller positions.
+    for item in sorted(items, key=lambda item: item.position):
+        if (
+            item.quarantined
+            or item.domain in stalled_domains
+            or any(
+                prerequisite not in applied
+                and (prerequisite not in unresolved or prerequisite in result)
+                for prerequisite in item.depends_on
+            )
+        ):
+            result.add(item.mutation_id)
+            stalled_domains.add(item.domain)
+    return result
 
 
 def select_batch(
@@ -163,12 +197,17 @@ class QueueSummary:
     blocked: int = 0
     queued_behind: int = 0
     quarantined: int = 0
+    stalled: int = 0
+    """Pending items that cannot be sent until someone acts (see ``stalled()``).
+
+    They are also counted in ``blocked`` or ``queued_behind``.
+    """
     dispatched_unacknowledged: int = 0
     """Pending items sent at least once without a result: possibly committed."""
 
     @property
     def pending(self) -> int:
-        """Items that will be sent without operator action."""
+        """Pending items, excluding quarantined ones."""
         return self.ready + self.deferred + self.blocked + self.queued_behind
 
 
@@ -179,8 +218,6 @@ class BlockedMutation:
     mutation_id: UUID
     prerequisites: dict[UUID, str]
     """Each unsatisfied prerequisite and its outbox status."""
-
-    @property
-    def needs_resolution(self) -> bool:
-        """True when a prerequisite can no longer become applied on its own."""
-        return any(status != "pending" for status in self.prerequisites.values())
+    needs_resolution: bool
+    """True when the mutation is stalled: a prerequisite, directly or through
+    its own prerequisites or record order, cannot be applied without action."""

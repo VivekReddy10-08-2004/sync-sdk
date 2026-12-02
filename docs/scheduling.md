@@ -25,7 +25,8 @@ A pending mutation is sent only when all of these hold:
 | `deferred` | Waiting for its `not_before` time. |
 | `blocked` | A prerequisite is not applied yet. |
 | `queued_behind` | An earlier mutation for the same record is not eligible. |
-| `quarantined` | Held by the application; never sent until released. |
+| `quarantined` | Held by the application; never sent until released. Holds later mutations for its record. |
+| `stalled` | Pending, and cannot be sent until someone acts (also counted as `blocked` or `queued_behind`). |
 | `dispatched_unacknowledged` | Sent at least once with no result; it may have committed. |
 
 Among eligible mutations of different records, the next one sent has the
@@ -52,8 +53,12 @@ in consecutive batches.
 
 If a prerequisite ends in `conflict` or `rejected`, or is cancelled, the
 dependent stays pending and is reported by `SQLiteStore.blocked()` with
-`needs_resolution=True`. The SDK never guesses: resolve the conflict, then
-cancel the dependent and enqueue a replacement if needed.
+`needs_resolution=True`. The flag is transitive: it is also set when a
+prerequisite is still pending but is itself stalled, for example because it
+depends on a failed mutation or waits behind a quarantined one. A prerequisite
+that is only waiting for its `not_before` time does not set it. The SDK never
+guesses: resolve the conflict, then cancel the dependent and enqueue a
+replacement if needed.
 
 > Without `depends_on`, priorities, `not_before`, `defer()`, and
 > `max_per_scope` may reorder mutations of different records. Declare every
@@ -142,8 +147,10 @@ outbox schema is newer than this version supports is refused, not modified.
 
 - One scheduler and one sync worker per local file. There are no leases or
   multi-process claims.
-- `pending()` loads every pending row to evaluate the rules. This is fine for
-  device-sized queues; very large backlogs need incremental indexes.
+- `pending()`, `summary()`, and `blocked()` load every pending and quarantined
+  row to evaluate the rules. This suits device-sized queues: with 10,000 queued
+  mutations, `pending(100)` took about 280 ms on a workstation. Very large
+  backlogs need incremental indexes.
 - A poison batch (failure class F8 in [contracts](contracts.md)) is not
   detected automatically. Use `quarantine()` or `defer()` once the cause is
   known.

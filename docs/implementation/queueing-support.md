@@ -17,15 +17,15 @@ The user guide is [`docs/scheduling.md`](../scheduling.md).
 
 | File | Change |
 | --- | --- |
-| `src/sync_sdk/scheduling/policy.py` | New, pure, stdlib-only scheduling rules: `QueueItem`, `SchedulingPolicy` (aging, per-scope cap), `classify()`, `select_batch()`, and the `QueueSummary` and `BlockedMutation` reports. |
+| `src/sync_sdk/scheduling/policy.py` | New, pure, stdlib-only scheduling rules: `QueueItem`, `SchedulingPolicy` (aging, per-scope cap), `classify()`, `select_batch()`, `stalled()`, and the `QueueSummary` and `BlockedMutation` reports. |
 | `src/sync_sdk/store.py` | Outbox schema version 2 with an in-place, transactional upgrade; `enqueue()` options (`depends_on`, `priority`, `scope`, `not_before`); scheduled `pending()`; `summary()`, `blocked()`, `mark_dispatched()`, `defer()`, `quarantine()`, `release()`, `cancel()`; `max_pending` admission; injectable `clock`. |
 | `src/sync_sdk/ports.py` | `QueueFull` exception; optional `DispatchTracking` protocol. `LocalStore` is unchanged. |
 | `src/sync_sdk/client.py` | `SyncClient.enqueue()` forwards scheduling options only when given; `sync_once()` calls `mark_dispatched()` before each push when the store supports it. |
 | `src/sync_sdk/__init__.py` | Exports `BlockedMutation`, `DispatchTracking`, `QueueFull`, `QueueSummary`, `SchedulingPolicy`. |
 | `docs/scheduling.md` | New user guide. |
 | `docs/contracts.md` | Device contracts, retry policy, and F8 updated for scheduling. |
-| `tests/test_scheduling_policy.py` | 12 unit tests for the pure rules. |
-| `tests/integration/test_queue_scheduling.py` | 12 store and end-to-end tests against the reference gateway. |
+| `tests/test_scheduling_policy.py` | 14 unit tests for the pure rules. |
+| `tests/integration/test_queue_scheduling.py` | 14 store and end-to-end tests against the reference gateway. |
 
 ### Outbox schema version 2
 
@@ -96,7 +96,7 @@ sync or be resolved.
 ## Verification
 
 ```sh
-uv run pytest -q                                   # 82 passed, 3 skipped
+uv run pytest -q                                   # 86 passed, 3 skipped
 uv run ruff check src tests benchmarks             # passed
 MYPYPATH=src uv run mypy src benchmarks/sync_throughput.py   # passed
 ```
@@ -105,8 +105,42 @@ The 58 tests that existed on the baseline pass unchanged, which confirms that
 the default schedule is the 0.2.0 FIFO order. New tests cover the 0.2.0-file
 upgrade, rows written by 0.2.0 code into an upgraded file, refusal of a newer
 schema, dependency blocking and resolution, admission and replay, delay and
-deferral with an injected clock, quarantine, release, cancel rules, and
-end-to-end ordering and dispatch tracking through the HTTP gateway.
+deferral with an injected clock, quarantine (including holding its record),
+release, cancel rules, transitive stall detection, and end-to-end ordering and
+dispatch tracking through the HTTP gateway.
+
+### Scenario testing
+
+A separate, uncommitted scenario run exercised the branch beyond the unit
+tests (3,028 cases, all passing after the fixes below):
+
+- 3,000 random queues, checked against the scheduler's invariants: only ready
+  items, no gaps or reordering within a record, prerequisites applied, limits
+  and scope caps respected, quarantined records held, and exact FIFO under
+  the default policy.
+- 25 random workloads of 60 mutations each against the real SQLAlchemy
+  gateway, with dependencies, priorities, scopes, and forced conflicts:
+  dependents never preceded or shared a batch with their prerequisite, record
+  order matched enqueue order, no mutation was sent twice, and everything left
+  over was reported as stalled.
+- A process killed with `os._exit` after recording a dispatch: on restart the
+  same mutation ID was replayed, `cancel()` was refused, and the gateway
+  applied it once.
+- A 0.2.0 file with a corrupt row: the upgrade failed and left the original
+  schema untouched.
+- A 10,000-item backlog: `pending(100)` took about 280 ms and `summary()` about
+  350 ms, consistent with the full-scan limit in
+  [`docs/scheduling.md`](../scheduling.md#limits).
+
+The scenario run found two bugs, now fixed with regression tests:
+
+1. A quarantined mutation did not hold later mutations for its record, so an
+   update could overtake its quarantined create. Quarantined items now take
+   part in classification as `quarantined` and hold their record.
+2. `BlockedMutation.needs_resolution` checked only direct prerequisites. A
+   mutation whose prerequisite was pending but itself stuck reported `False`.
+   It is now computed transitively by `scheduling.stalled()`, and
+   `QueueSummary.stalled` counts such mutations.
 
 ## Merge notes
 
