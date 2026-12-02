@@ -22,7 +22,9 @@ gateway transaction ──► change log (committed) ──► EventRelay ──
 3. `EventRules` decides which changes become events, on which topic, and
    which payload fields are included.
 4. The publisher sends the page and waits for the broker to acknowledge every
-   event. Only then is the checkpoint saved.
+   event. Then the checkpoint is saved. If a send fails partway, the
+   publisher raises `PublishFailed` with the number of acknowledged events,
+   and the checkpoint moves past those events only.
 
 Kafka sits downstream of committed state. It is not part of the device queue,
 the gateway transaction, or the device acknowledgement: a device's mutation is
@@ -122,7 +124,8 @@ Events are JSON with schema version `sync.change.v1`:
 
 | Guarantee | Detail |
 | --- | --- |
-| At least once | A failure after the broker accepted some events but before the checkpoint saved republishes the page. Consumers must deduplicate by `event_id`. |
+| At least once | Events the broker accepted but the relay did not record are sent again: for example after a crash before the checkpoint is saved, or a send that timed out after the broker stored it. Consumers must deduplicate by `event_id`. |
+| Partial progress | A publisher that raises `PublishFailed(acknowledged=n)` keeps the first `n` events' progress, so a flaky broker does not cause whole pages to be resent. `KafkaPublisher` does this; a custom publisher that raises any other exception gets whole-page retries. |
 | Order per record | Changes to one `entity:entity_id` are published in commit order with the same key. `KafkaPublisher` waits for each acknowledgement before the next send. There is no global order across keys. |
 | No loss on outage | While the broker is down, the checkpoint does not move and the change log keeps every change. `run()` retries with exponential backoff (`backoff_base` to `backoff_cap`). |
 | Monotonic progress | Checkpoint stores refuse to move backwards (`CheckpointRegression`). |

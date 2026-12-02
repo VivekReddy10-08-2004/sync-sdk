@@ -17,6 +17,7 @@ from .ports import (
     ChangeSource,
     CheckpointRegression,
     EventPublisher,
+    PublishFailed,
     RelayCheckpointStore,
 )
 
@@ -76,8 +77,9 @@ class EventRelay:
     async def relay_once(self) -> RelayReport:
         """Publish one page of committed changes and save progress.
 
-        If publishing fails, the checkpoint is unchanged and the error
-        propagates; the next call republishes the same page.
+        If publishing fails, the error propagates. The checkpoint moves past
+        the events the publisher reported as acknowledged (``PublishFailed``)
+        and no further, so the next call resends only the rest of the page.
         """
         async with self._lock:
             attributes = {"sync.relay.name": self.name}
@@ -99,7 +101,15 @@ class EventRelay:
                 "sync.relay.publish",
                 {**attributes, "sync.cursor": cursor, "sync.batch.size": len(events)},
             ):
-                await self.publisher.publish(events)
+                try:
+                    await self.publisher.publish(events)
+                except PublishFailed as error:
+                    # Keep acknowledged progress so a retry resends only the rest.
+                    if 0 < error.acknowledged <= len(events):
+                        await self.checkpoints.save(
+                            self.name, events[error.acknowledged - 1][1].sequence
+                        )
+                    raise
         if page.cursor != cursor:
             await self.checkpoints.save(self.name, page.cursor)
         self.telemetry.count("sync.relay.events.published", len(events), attributes)

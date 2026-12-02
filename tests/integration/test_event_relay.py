@@ -20,6 +20,7 @@ from sync_sdk.events import (
     EventRelay,
     EventRules,
     InMemoryCheckpointStore,
+    PublishFailed,
     event_id,
 )
 
@@ -260,3 +261,34 @@ async def test_migration_creates_and_drops_relay_checkpoints(tmp_path):
     assert "sync_relay_checkpoints" in await tables()
     await asyncio.to_thread(alembic, "downgrade", "6f0d71d96d1a")
     assert "sync_relay_checkpoints" not in await tables()
+
+
+async def test_partial_publish_keeps_acknowledged_progress(gateway):
+    sync_gateway, sessions = gateway
+    await sync_gateway.apply_mutations(
+        [mutation(str(i), title="t", owner_email="e") for i in range(5)]
+    )
+
+    class FailsOnThirdSend(FakeProducer):
+        async def send_and_wait(self, topic, value=None, key=None, headers=None, **_):
+            if len(self.sent) == 2 and not getattr(self, "failed", False):
+                self.failed = True
+                raise ConnectionError("broker dropped")
+            await super().send_and_wait(topic, value, key, headers)
+
+    producer = FailsOnThirdSend()
+    checkpoints = SQLAlchemyRelayCheckpoints(sessions)
+    relay = EventRelay(sync_gateway, KafkaPublisher(producer), checkpoints, RULES)
+    with pytest.raises(PublishFailed) as error:
+        await relay.relay_once()
+    assert error.value.acknowledged == 2
+    assert await checkpoints.load("default") == 2  # Sequences 1 and 2 are kept.
+    report = await relay.relay_once()
+    assert report.published == 3
+    keys = [key for _, _, key, _ in producer.sent]
+    assert len(keys) == len(set(keys)) == 5, "acknowledged events were resent"
+
+
+def test_publish_failed_rejects_negative_counts():
+    with pytest.raises(ValueError):
+        PublishFailed(-1)

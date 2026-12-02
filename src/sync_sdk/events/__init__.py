@@ -11,6 +11,7 @@ from .ports import (
     ChangeSource,
     CheckpointRegression,
     EventPublisher,
+    PublishFailed,
     RelayCheckpointStore,
 )
 from .relay import EventRelay, InMemoryCheckpointStore, RelayReport
@@ -25,6 +26,7 @@ __all__ = [
     "EventRelay",
     "EventRules",
     "InMemoryCheckpointStore",
+    "PublishFailed",
     "RelayCheckpointStore",
     "RelayReport",
     "event_id",
