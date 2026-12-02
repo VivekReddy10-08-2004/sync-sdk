@@ -1,0 +1,44 @@
+# Implementation notes
+
+Each roadmap branch carries its own note in this folder. A note says what the
+branch implements, what it deliberately leaves out, how it was verified, and
+what must happen before it can merge. Notes use one file per branch so that
+branches never edit the same note.
+
+## Branches
+
+| Branch | Roadmap phase | Note | Starts from | Merge after |
+| --- | --- | --- | --- | --- |
+| `baseline/contracts` | 1. Baseline | [baseline-contracts.md](baseline-contracts.md) | `master` | — |
+| `queueing-support` | 2. Queue and native scheduler | [queueing-support.md](queueing-support.md) | `baseline/contracts` | `baseline/contracts` |
+| `diagnostics-mvp` | 3. Advisory diagnostics | [diagnostics-mvp.md](diagnostics-mvp.md) | `baseline/contracts` | `baseline/contracts` |
+| `kafka-relay` | 5. Optional event streaming | [kafka-relay.md](kafka-relay.md) | `baseline/contracts` | `baseline/contracts` |
+| `partitioning` | 4. Distributed sync | [partitioning.md](partitioning.md) | `baseline/contracts` | `queueing-support`, `kafka-relay` |
+
+A link resolves only on the branch that owns the note, or after that branch
+merges.
+
+## Suggested merge order
+
+1. `baseline/contracts`
+2. `queueing-support` and `diagnostics-mvp` (independent of each other)
+3. `kafka-relay`
+4. `partitioning`, rebased on the result
+
+Files that more than one branch changes, and how to resolve them, are listed in
+each branch's note under **Merge notes**.
+
+## Note template
+
+```markdown
+# <branch>: <title>
+
+**Branch:** `<branch>` · **Base:** `<base>` · **Roadmap phase:** <n>
+
+## Summary
+## What changed
+## Design decisions
+## Not implemented
+## Verification
+## Merge notes
+```
