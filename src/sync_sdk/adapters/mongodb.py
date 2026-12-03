@@ -392,6 +392,19 @@ class MongoDBStore:
                 self._attributes("health", outcome),
             )
 
+    async def storage_growth(self) -> dict[str, int]:
+        """Return server retention counters using majority-committed reads."""
+        change_count, result_count, checkpoint_count = await asyncio.gather(
+            self.database[self.names["change_log"]].count_documents({}),
+            self.database[self.names["processed_mutations"]].count_documents({}),
+            self.database[self.names["relay_checkpoints"]].count_documents({}),
+        )
+        return {
+            "change_feed_entries": change_count,
+            "processed_mutations": result_count,
+            "relay_checkpoints": checkpoint_count,
+        }
+
 
 class MongoDBRelayCheckpoints:
     """Durable event-relay progress in the ``<prefix>relay_checkpoints`` collection."""

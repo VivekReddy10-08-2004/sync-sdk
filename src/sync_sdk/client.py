@@ -7,11 +7,12 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
 from .models import ChangeBatch, Mutation, MutationResult
 from .ports import (
+    AsyncStoreExecution,
     DispatchTracking,
     LocalStore,
     ProtocolError,
@@ -112,6 +113,66 @@ class SyncClient:
         stores without scheduling support keep working with plain calls. See
         ``SQLiteStore.enqueue`` for their meaning.
         """
+        mutation, options = self._prepare_enqueue(
+            entity,
+            entity_id,
+            operation,
+            payload,
+            base_version,
+            depends_on,
+            priority,
+            scope,
+            not_before,
+        )
+        if options:
+            self.store.enqueue(mutation, **options)  # type: ignore[call-arg]
+        else:
+            self.store.enqueue(mutation)
+        self.telemetry.gauge("sync.client.queue.depth", self.store.pending_count())
+        return mutation
+
+    async def enqueue_async(
+        self,
+        *,
+        entity: str,
+        entity_id: str,
+        operation: Literal["create", "update", "delete"],
+        payload: dict | None = None,
+        base_version: int | None = None,
+        depends_on: Iterable[UUID] | None = None,
+        priority: int | None = None,
+        scope: str | None = None,
+        not_before: float | None = None,
+    ) -> Mutation:
+        """Enqueue without running SQLite work on the application event loop."""
+        mutation, options = self._prepare_enqueue(
+            entity,
+            entity_id,
+            operation,
+            payload,
+            base_version,
+            depends_on,
+            priority,
+            scope,
+            not_before,
+        )
+        await self._store_call("enqueue", mutation, **options)
+        depth = await self._store_call("pending_count")
+        self.telemetry.gauge("sync.client.queue.depth", depth)
+        return mutation
+
+    def _prepare_enqueue(
+        self,
+        entity: str,
+        entity_id: str,
+        operation: Literal["create", "update", "delete"],
+        payload: dict | None,
+        base_version: int | None,
+        depends_on: Iterable[UUID] | None,
+        priority: int | None,
+        scope: str | None,
+        not_before: float | None,
+    ) -> tuple[Mutation, dict[str, Any]]:
         mutation = Mutation(
             mutation_id=uuid4(),
             client_id=self.store.client_id,
@@ -122,7 +183,7 @@ class SyncClient:
             base_version=base_version,
             created_at=datetime.now(UTC),
         )
-        options: dict[str, Any] = {
+        options = {
             name: value
             for name, value in (
                 ("depends_on", depends_on),
@@ -132,59 +193,63 @@ class SyncClient:
             )
             if value is not None
         }
-        if options:
-            self.store.enqueue(mutation, **options)  # type: ignore[call-arg]
-        else:
-            self.store.enqueue(mutation)
-        self.telemetry.gauge("sync.client.queue.depth", self.store.pending_count())
-        return mutation
+        return mutation, options
 
-    def _epoch(self) -> str | None:
-        return self.store.epoch if isinstance(self.store, RecoveryTracking) else None
+    async def _store_call(self, operation: str, /, *args, **kwargs):
+        if isinstance(self.store, AsyncStoreExecution):
+            return await self.store.run_async(operation, *args, **kwargs)
+        target = getattr(self.store, operation)
+        return target(*args, **kwargs) if callable(target) else target
 
-    async def _push(self, batch: list[Mutation]) -> list[MutationResult]:
+    async def _push(
+        self,
+        batch: list[Mutation],
+        *,
+        epoch: str | None,
+        cursor: int,
+    ) -> list[MutationResult]:
         if supports_epochs(self.transport):
             transport: Any = self.transport
-            return await transport.push(
-                batch, epoch=self._epoch(), cursor=self.store.cursor
-            )
+            return await transport.push(batch, epoch=epoch, cursor=cursor)
         return await self.transport.push(batch)
 
-    async def _pull(self) -> ChangeBatch:
+    async def _pull(self, *, epoch: str | None, cursor: int) -> ChangeBatch:
         if supports_epochs(self.transport):
             transport: Any = self.transport
-            return await transport.pull(
-                self.store.cursor, self.batch_size, epoch=self._epoch()
-            )
-        return await self.transport.pull(self.store.cursor, self.batch_size)
+            return await transport.pull(cursor, self.batch_size, epoch=epoch)
+        return await self.transport.pull(cursor, self.batch_size)
 
-    def _schedule_retry(self, attempts: int, retry_at: float, delay: float) -> None:
+    async def _schedule_retry(
+        self, attempts: int, retry_at: float, delay: float
+    ) -> None:
         if isinstance(self.store, RetryTimingTracking):
-            self.store.schedule_retry(
+            await self._store_call(
+                "schedule_retry",
                 attempts,
                 retry_at,
                 delay=delay,
                 scheduled_at=self.clock(),
             )
         else:
-            self.store.schedule_retry(attempts, retry_at)
+            await self._store_call("schedule_retry", attempts, retry_at)
         self._retry_attempts = attempts
         self._retry_deadline = self.monotonic() + delay
 
-    def _retry_wait(
+    async def _retry_wait(
         self, attempts: int, retry_at: float
     ) -> tuple[float, bool]:
         now = self.clock()
         adjusted = False
         if isinstance(self.store, RetryTimingTracking):
-            timing = self.store.retry_timing
+            timing = await self._store_call("retry_timing")
         else:
             timing = None
         if timing is not None and timing.attempts == attempts:
             if now < timing.scheduled_at:
                 remaining = timing.delay
                 adjusted = True
-                cast(RetryTimingTracking, self.store).schedule_retry(
+                await self._store_call(
+                    "schedule_retry",
                     attempts,
                     now + remaining,
                     delay=remaining,
@@ -216,20 +281,22 @@ class SyncClient:
         """
         async with self._lock:
             started = time.perf_counter()
-            queue_depth = self.store.pending_count()
+            queue_depth = await self._store_call("pending_count")
             self.telemetry.gauge("sync.client.queue.depth", queue_depth)
             with self.telemetry.span(
                 "sync.client.sync", {"sync.queue.depth": queue_depth}
             ) as sync_span:
-                attempts, retry_at = self.store.retry_state
+                attempts, retry_at = await self._store_call("retry_state")
                 pushed = pulled = 0
                 outcome = "ok"
                 try:
                     if isinstance(self.store, RecoveryTracking):
-                        state = self.store.recovery_state
+                        state = await self._store_call("recovery_state")
                         if state is not None:
                             raise state.error()
-                    retry_wait, clock_adjusted = self._retry_wait(attempts, retry_at)
+                    retry_wait, clock_adjusted = await self._retry_wait(
+                        attempts, retry_at
+                    )
                     if retry_wait > 0:
                         outcome = "waiting"
                         retry_at = self.clock() + retry_wait
@@ -243,24 +310,33 @@ class SyncClient:
                         )
 
                     for _ in range(self.max_batches):
-                        batch = self.store.pending(self.batch_size)
+                        batch = await self._store_call("pending", self.batch_size)
                         if not batch:
                             break
                         if isinstance(self.store, DispatchTracking):
-                            self.store.mark_dispatched(
+                            await self._store_call(
+                                "mark_dispatched",
                                 [mutation.mutation_id for mutation in batch]
                             )
+                        cursor = await self._store_call("cursor")
+                        epoch = (
+                            await self._store_call("epoch")
+                            if isinstance(self.store, RecoveryTracking)
+                            else None
+                        )
                         with self.telemetry.span(
                             "sync.client.push", {"sync.batch.size": len(batch)}
                         ):
-                            results = await self._push(batch)
+                            results = await self._push(
+                                batch, epoch=epoch, cursor=cursor
+                            )
                         if len(results) != len(batch) or {
                             result.mutation_id for result in results
                         } != {mutation.mutation_id for mutation in batch}:
                             raise ProtocolError(
                                 "Mutation acknowledgements do not match submitted batch"
                             )
-                        self.store.acknowledge(results)
+                        await self._store_call("acknowledge", results)
                         pushed += len(results)
                         for result in results:
                             self.telemetry.count(
@@ -269,12 +345,18 @@ class SyncClient:
                             )
 
                     for _ in range(self.max_batches):
+                        cursor = await self._store_call("cursor")
+                        epoch = (
+                            await self._store_call("epoch")
+                            if isinstance(self.store, RecoveryTracking)
+                            else None
+                        )
                         with self.telemetry.span(
-                            "sync.client.pull", {"sync.cursor": self.store.cursor}
+                            "sync.client.pull", {"sync.cursor": cursor}
                         ):
-                            page = await self._pull()
+                            page = await self._pull(epoch=epoch, cursor=cursor)
                         try:
-                            self.store.apply_page(page)
+                            await self._store_call("apply_page", page)
                         except ValueError as error:
                             raise ProtocolError("Invalid change-feed page") from error
                         pulled += len(page.changes)
@@ -286,7 +368,7 @@ class SyncClient:
                 except RecoveryRequired as error:
                     outcome = "recovery_required"
                     if isinstance(self.store, RecoveryTracking):
-                        self.store.require_recovery(error)
+                        await self._store_call("require_recovery", error)
                     self.telemetry.count(
                         "sync.client.recovery_required",
                         attributes={"sync.recovery.reason": error.reason},
@@ -315,7 +397,7 @@ class SyncClient:
                         ceiling * (0.5 + 0.5 * self.jitter()),
                     )
                     retry_at = self.clock() + delay
-                    self._schedule_retry(attempts + 1, retry_at, delay)
+                    await self._schedule_retry(attempts + 1, retry_at, delay)
                     failure_attributes = {"sync.failure.type": error.reason}
                     self.telemetry.count(
                         "sync.client.transport.failures",
@@ -348,11 +430,11 @@ class SyncClient:
                     self.telemetry.count("sync.client.failures")
                     raise
                 else:
-                    self.store.schedule_retry(0, 0)
+                    await self._store_call("schedule_retry", 0, 0)
                     self._retry_attempts = self._retry_deadline = None
                     return SyncReport(pushed, pulled)
                 finally:
-                    depth = self.store.pending_count()
+                    depth = await self._store_call("pending_count")
                     self.telemetry.gauge("sync.client.queue.depth", depth)
                     self.telemetry.record(
                         "sync.client.sync.duration",

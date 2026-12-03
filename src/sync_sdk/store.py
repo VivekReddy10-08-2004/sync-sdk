@@ -1,14 +1,17 @@
 """Durable local state. Transactions contain no network calls or await points."""
 
+import asyncio
 import json
 import math
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .models import ChangeBatch, Mutation, MutationResult
 from .ports import (
@@ -90,10 +93,19 @@ class SQLiteStore:
         policy: SchedulingPolicy | None = None,
         max_pending: int | None = None,
         clock: Callable[[], float] = time.time,
+        _worker_enabled: bool = True,
     ):
         if max_pending is not None and max_pending < 1:
             raise ValueError("max_pending must be at least 1")
-        self.db = sqlite3.connect(str(path))
+        raw_path = str(path)
+        shared_memory = raw_path.startswith("file:sync-sdk-") and "mode=memory" in raw_path
+        self._connect_path = (
+            f"file:sync-sdk-{uuid4()}?mode=memory&cache=shared"
+            if raw_path == ":memory:"
+            else raw_path
+        )
+        self._connect_uri = raw_path == ":memory:" or shared_memory
+        self.db = sqlite3.connect(self._connect_path, uri=self._connect_uri)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -121,6 +133,10 @@ class SQLiteStore:
         self.policy = policy or SchedulingPolicy()
         self.max_pending = max_pending
         self.clock = clock
+        self._worker_enabled = _worker_enabled
+        self._worker_store: SQLiteStore | None = None
+        self._worker_slots = BoundedSemaphore(256)
+        self._executor: ThreadPoolExecutor | None = None
         self._foreign_keys: dict[str, tuple[ForeignKey, ...]] = {}
         self._schema_versions: dict[str, int] = {}
         try:
@@ -129,6 +145,39 @@ class SQLiteStore:
         except BaseException:
             self.db.close()
             raise
+        if _worker_enabled:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="sync-sdk-sqlite"
+            )
+
+    def _run_worker(self, operation: str, args: tuple, kwargs: dict):
+        if self._worker_store is None:
+            self._worker_store = SQLiteStore(
+                self._connect_path,
+                client_id=self.client_id,
+                policy=self.policy,
+                max_pending=self.max_pending,
+                clock=self.clock,
+                _worker_enabled=False,
+            )
+        if operation == "enqueue":
+            self._worker_store._foreign_keys.clear()
+            self._worker_store._schema_versions.clear()
+            self._worker_store._load_schemas()
+        target = getattr(self._worker_store, operation)
+        return target(*args, **kwargs) if callable(target) else target
+
+    async def run_async(self, operation: str, /, *args, **kwargs):
+        """Run one complete store operation on the serialized worker connection."""
+        if self._executor is None:
+            if self._worker_enabled:
+                raise RuntimeError("SQLite store is closed")
+            return getattr(self, operation)(*args, **kwargs)
+        while not self._worker_slots.acquire(blocking=False):
+            await asyncio.sleep(0.001)
+        future = self._executor.submit(self._run_worker, operation, args, kwargs)
+        future.add_done_callback(lambda _: self._worker_slots.release())
+        return await asyncio.shield(asyncio.wrap_future(future))
 
     def _migrate(self) -> None:
         """Upgrade a 0.2.0 outbox in one transaction.
@@ -705,6 +754,23 @@ class SQLiteStore:
             dispatched_unacknowledged=int(dispatched),
         )
 
+    def storage_growth(self) -> dict[str, int]:
+        """Return payload-free local retention counters; this never prunes data."""
+        page_count = int(self.db.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(self.db.execute("PRAGMA page_size").fetchone()[0])
+        total, acknowledged = self.db.execute(
+            "SELECT COUNT(*), COUNT(result) FROM outbox"
+        ).fetchone()
+        dependencies = self.db.execute(
+            "SELECT COUNT(*) FROM outbox_dependencies"
+        ).fetchone()[0]
+        return {
+            "database_bytes": page_count * page_size,
+            "outbox_mutations": int(total),
+            "acknowledged_mutations": int(acknowledged),
+            "dependency_rows": int(dependencies),
+        }
+
     def _failure_roots(
         self, items: Sequence[QueueItem]
     ) -> dict[UUID, dict[UUID, str | None]]:
@@ -1017,6 +1083,11 @@ class SQLiteStore:
         return {"payload": json.loads(row[0]), "version": row[1]} if row else None
 
     def close(self) -> None:
+        if self._executor is not None:
+            if self._worker_store is not None:
+                self._executor.submit(self._worker_store.close).result()
+            self._executor.shutdown(wait=True)
+            self._executor = None
         self.db.close()
 
     def __enter__(self):

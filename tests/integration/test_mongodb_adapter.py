@@ -117,6 +117,9 @@ async def test_mongodb_adapter_contract():
         )
         assert len((await gateway.get_changes(0)).changes) == 3
         assert await gateway.health_check()
+        growth = await gateway.store.storage_growth()
+        assert growth["change_feed_entries"] == 3
+        assert growth["processed_mutations"] == 4
     finally:
         await client.drop_database(database.name)
         await client.close()

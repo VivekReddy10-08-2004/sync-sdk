@@ -18,6 +18,7 @@ branches never edit the same note.
 | `reliability-correctness` | Reliability hardening, phase 1 | [reliability-correctness.md](reliability-correctness.md) | `restore-epochs` | `restore-epochs` |
 | `reliability-availability` | Reliability hardening, phase 2 | [reliability-availability.md](reliability-availability.md) | `reliability-correctness` | `reliability-correctness` |
 | `reliability-verification` | Reliability hardening, phase 3 | [reliability-verification.md](reliability-verification.md) | `reliability-availability` | `reliability-availability` |
+| `reliability-resources` | Reliability hardening, phase 4 | [reliability-resources.md](reliability-resources.md) | `reliability-verification` | `reliability-verification` |
 
 A link resolves only on the branch that owns the note, or after that branch
 merges.
@@ -33,6 +34,7 @@ merges.
 7. `reliability-correctness`
 8. `reliability-availability`
 9. `reliability-verification`
+10. `reliability-resources`
 
 Files that more than one branch changes, and how to resolve them, are listed in
 each branch's note under **Merge notes**.

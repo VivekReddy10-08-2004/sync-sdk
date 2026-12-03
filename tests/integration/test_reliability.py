@@ -2,6 +2,8 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
+import time
 
 import httpx
 import pytest
@@ -490,6 +492,123 @@ async def test_timeout_is_classified_separately_from_connection_failure(tmp_path
             enqueue(sdk)
             assert (await sdk.sync_once()).retry_at == 101
             assert store.retry_state == (1, 101)
+
+
+async def test_sqlite_sync_work_does_not_block_the_event_loop(
+    client, tmp_path, monkeypatch
+):
+    original = SQLiteStore.pending
+    worker_threads = []
+
+    def slow_pending(store, limit):
+        worker_threads.append(threading.current_thread().name)
+        time.sleep(0.1)
+        return original(store, limit)
+
+    monkeypatch.setattr(SQLiteStore, "pending", slow_pending)
+
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        sdk = SyncClient(store, client)
+        enqueue(sdk)
+
+        baseline_ticks = 0
+        baseline_running = True
+
+        async def baseline_ticker():
+            nonlocal baseline_ticks
+            while baseline_running:
+                baseline_ticks += 1
+                await asyncio.sleep(0.005)
+
+        baseline_timer = asyncio.create_task(baseline_ticker())
+        await asyncio.sleep(0)
+        slow_pending(store, 1)
+        baseline_running = False
+        await baseline_timer
+
+        ticks = 0
+        running = True
+
+        async def ticker():
+            nonlocal ticks
+            while running:
+                ticks += 1
+                await asyncio.sleep(0.005)
+
+        timer = asyncio.create_task(ticker())
+        try:
+            await sdk.sync_once()
+        finally:
+            running = False
+            await timer
+        assert baseline_ticks <= 2
+        assert ticks >= 10
+        assert any(name.startswith("sync-sdk-sqlite") for name in worker_threads)
+
+
+async def test_cancelling_waiter_does_not_cancel_running_sqlite_commit(
+    client, tmp_path, monkeypatch
+):
+    original = SQLiteStore.acknowledge
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_acknowledge(store, results):
+        started.set()
+        assert release.wait(timeout=5)
+        return original(store, results)
+
+    monkeypatch.setattr(SQLiteStore, "acknowledge", slow_acknowledge)
+    path = tmp_path / "local.db"
+    with SQLiteStore(path, client_id="a") as store:
+        sdk = SyncClient(store, client)
+        item = enqueue(sdk)
+        task = asyncio.create_task(sdk.sync_once())
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    with SQLiteStore(path, client_id="a") as store:
+        assert store.results()[0].mutation_id == item.mutation_id
+
+
+async def test_concurrent_async_enqueue_and_scheduler_are_serialized(client, tmp_path):
+    with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+        sdk = SyncClient(store, client, batch_size=25)
+        producers = [
+            asyncio.create_task(
+                sdk.enqueue_async(
+                    entity="task", entity_id=str(index), operation="create"
+                )
+            )
+            for index in range(100)
+        ]
+
+        while any(not task.done() for task in producers) or await store.run_async(
+            "pending_count"
+        ):
+            await sdk.sync_once()
+        mutations = await asyncio.gather(*producers)
+
+        assert len(store.results()) == 100
+        assert {result.mutation_id for result in store.results()} == {
+            item.mutation_id for item in mutations
+        }
+        growth = store.storage_growth()
+        assert growth["outbox_mutations"] == 100
+        assert growth["acknowledged_mutations"] == 100
+        assert growth["database_bytes"] > 0
+
+
+async def test_in_memory_store_is_shared_with_async_worker(client):
+    with SQLiteStore(":memory:", client_id="a") as store:
+        sdk = SyncClient(store, client)
+        item = await sdk.enqueue_async(
+            entity="task", entity_id="memory", operation="create"
+        )
+        assert (await sdk.sync_once()).pushed == 1
+        assert store.results()[0].mutation_id == item.mutation_id
 
 
 async def test_reconnect_loop_recovers_and_cancels_cleanly(client, tmp_path):

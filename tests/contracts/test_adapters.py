@@ -411,6 +411,19 @@ async def test_table_binding_rejects_alias_ids_before_writing(backend):
     assert len((await gateway.get_changes(0)).changes) == 1
 
 
+async def test_sql_storage_growth_diagnostics(backend):
+    gateway, store, table = backend
+    if table is None:
+        pytest.skip("Storage-growth counters are adapter-specific")
+    await gateway.apply_mutations([mutation()])
+    growth = await store.storage_growth()
+    assert growth == {
+        "change_feed_entries": 1,
+        "processed_mutations": 1,
+        "relay_checkpoints": 0,
+    }
+
+
 async def test_sql_cancellation_rolls_back_inflight_business_write(backend):
     gateway, store, table = backend
     if table is None:

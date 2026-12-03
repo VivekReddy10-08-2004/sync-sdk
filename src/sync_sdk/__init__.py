@@ -2,6 +2,7 @@ from .client import SyncClient, SyncReport
 from .gateway import SyncGateway
 from .models import Change, ChangeBatch, Mutation, MutationResult
 from .ports import (
+    AsyncStoreExecution,
     DispatchTracking,
     EpochAwareStore,
     FeedHead,
@@ -33,6 +34,7 @@ from .store import ForeignKey, SQLiteStore
 from .telemetry import NoOpTelemetry, PipelineTelemetry
 
 __all__ = [
+    "AsyncStoreExecution",
     "BlockedMutation",
     "Change",
     "ChangeBatch",

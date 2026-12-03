@@ -27,6 +27,7 @@ time of writing. File references point to the code that implements the rule.
 | Stopped on divergence | While a recovery state is persisted, `sync_once()` raises `RecoveryRequired` without network I/O. Pending mutations, records, the cursor, and the epoch are never reset. | `SyncClient.sync_once`, `SQLiteStore.require_recovery` |
 | Feed validation | Sequences must exceed the cursor and strictly increase; `page.cursor` must equal the last sequence; `has_more` with no changes is invalid. | `SQLiteStore.apply_page` |
 | Bounded work | One `sync_once()` sends at most `max_batches` batches of `batch_size` (1–1000) and pulls at most `max_batches` pages. | `SyncClient` |
+| Non-blocking async storage | SQLite work performed by `sync_once()` and `enqueue_async()` runs on one bounded serialized worker connection. | `SQLiteStore.run_async` |
 | Single worker | One `SyncClient` serializes its cycles with an `asyncio.Lock`; use one worker per local file. | `SyncClient`, `LocalStore` |
 
 ## Gateway contracts

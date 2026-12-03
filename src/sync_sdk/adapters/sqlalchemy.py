@@ -28,6 +28,7 @@ from sqlalchemy import (
     Table,
     and_,
     delete,
+    func,
     insert,
     inspect,
     select,
@@ -694,6 +695,20 @@ class SQLAlchemyStore:
                         backend, operation="health", outcome=outcome
                     ),
                 )
+
+    async def storage_growth(self) -> dict[str, int]:
+        """Return server retention counters without changing retention."""
+        async with self.session_factory() as session:
+            change_count = await session.scalar(select(func.count()).select_from(changes))
+            result_count = await session.scalar(select(func.count()).select_from(processed))
+            checkpoint_count = await session.scalar(
+                select(func.count()).select_from(relay_checkpoints)
+            )
+        return {
+            "change_feed_entries": int(change_count or 0),
+            "processed_mutations": int(result_count or 0),
+            "relay_checkpoints": int(checkpoint_count or 0),
+        }
 
 
 class SQLAlchemyRelayCheckpoints:

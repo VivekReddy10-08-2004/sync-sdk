@@ -359,6 +359,13 @@ class RetryTimingTracking(Protocol):
     ) -> None: ...
 
 
+@runtime_checkable
+class AsyncStoreExecution(Protocol):
+    """Optional LocalStore capability for serialized, non-blocking calls."""
+
+    async def run_async(self, operation: str, /, *args: Any, **kwargs: Any) -> Any: ...
+
+
 class GatewayTransaction(Protocol):
     """One atomic, serialized gateway batch, including developer-owned data.
 
