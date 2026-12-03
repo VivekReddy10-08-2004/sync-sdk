@@ -15,6 +15,7 @@ branches never edit the same note.
 | `kafka-relay` | 5. Optional event streaming | [kafka-relay.md](kafka-relay.md) | `diagnostics-mvp` | `diagnostics-mvp` |
 | `partitioning` | 4. Distributed sync | [partitioning.md](partitioning.md) | `kafka-relay` | `kafka-relay` |
 | `restore-epochs` | Restore safety, milestone 1 | [restore-epochs.md](restore-epochs.md) | `partitioning` | `partitioning` |
+| `reliability-correctness` | Reliability hardening, phase 1 | [reliability-correctness.md](reliability-correctness.md) | `restore-epochs` | `restore-epochs` |
 
 A link resolves only on the branch that owns the note, or after that branch
 merges.
@@ -27,6 +28,7 @@ merges.
 4. `kafka-relay`
 5. `partitioning`
 6. `restore-epochs`
+7. `reliability-correctness`
 
 Files that more than one branch changes, and how to resolve them, are listed in
 each branch's note under **Merge notes**.

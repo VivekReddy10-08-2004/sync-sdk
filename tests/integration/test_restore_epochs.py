@@ -585,6 +585,10 @@ async def test_initialize_upgrades_sdk_tables_from_before_epochs(tmp_path):
         )
         db.execute("INSERT INTO sync_clock VALUES (1, 0)")
         db.execute("ALTER TABLE sync_change_log DROP COLUMN epoch")
+        db.execute(
+            "ALTER TABLE sync_processed_mutations DROP COLUMN fingerprint_version"
+        )
+        db.execute("ALTER TABLE sync_processed_mutations DROP COLUMN fingerprint")
     await server.start()  # create_tables -> initialize_sync_metadata upgrades.
     epoch = await server.epoch()
     sdk = device(tmp_path, "device", DirectTransport(server.gateway))
@@ -593,6 +597,10 @@ async def test_initialize_upgrades_sdk_tables_from_before_epochs(tmp_path):
     assert sdk.store.epoch == epoch
     with sqlite3.connect(server.path) as db:
         assert db.execute("SELECT epoch FROM sync_change_log").fetchone()[0] == epoch
+        fingerprint = db.execute(
+            "SELECT fingerprint_version, fingerprint FROM sync_processed_mutations"
+        ).fetchone()
+        assert fingerprint[0] == 1 and len(fingerprint[1]) == 64
     await server.stop()
 
 

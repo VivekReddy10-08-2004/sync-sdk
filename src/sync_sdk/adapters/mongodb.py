@@ -30,14 +30,16 @@ from pymongo.write_concern import WriteConcern
 from ..events.ports import CheckpointRegression
 from ..gateway import SyncGateway
 from ..models import (
+    MUTATION_FINGERPRINT_VERSION,
     Change,
     ChangeBatch,
     Mutation,
     MutationResult,
+    mutation_fingerprint,
     new_epoch,
     validate_epoch,
 )
-from ..ports import FeedHead, MutationRejected, RetryableError
+from ..ports import FeedHead, MutationIdentity, MutationRejected, RetryableError
 from ..registry import ConflictPolicy, Entity, EntityRegistry, optimistic_version
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
@@ -122,6 +124,7 @@ async def rotate_mongodb_epoch(
     """
     replacement = new_epoch() if epoch is None else validate_epoch(epoch)
     clock = database[_collection_names(metadata_prefix)["clock"]].with_options(
+        read_concern=ReadConcern("majority"),
         write_concern=WriteConcern("majority")
     )
     previous = await clock.find_one_and_update(
@@ -244,7 +247,7 @@ class MongoDBStore:
         metadata_prefix: str = "sync_",
         telemetry: PipelineTelemetry | None = None,
     ):
-        self.database = database
+        self.database = database.with_options(read_concern=ReadConcern("majority"))
         self.bindings = dict(bindings)
         self.names = _collection_names(metadata_prefix)
         self.telemetry = safe_telemetry(telemetry)
@@ -394,9 +397,10 @@ class MongoDBRelayCheckpoints:
     """Durable event-relay progress in the ``<prefix>relay_checkpoints`` collection."""
 
     def __init__(self, database: AsyncDatabase, *, metadata_prefix: str = "sync_"):
-        self.collection = database[
-            _collection_names(metadata_prefix)["relay_checkpoints"]
-        ]
+        self.collection = database.with_options(
+            read_concern=ReadConcern("majority"),
+            write_concern=WriteConcern("majority"),
+        )[_collection_names(metadata_prefix)["relay_checkpoints"]]
 
     async def load(self, relay: str) -> int:
         document = await self.collection.find_one({"_id": relay})
@@ -450,6 +454,22 @@ class _MongoDBTransaction:
             else None
         )
 
+    async def get_mutation_identity(
+        self, mutation_id: UUID
+    ) -> MutationIdentity | None:
+        document = await self.database[self.names["processed_mutations"]].find_one(
+            {"_id": str(mutation_id)},
+            projection={"client_id": 1, "fingerprint_version": 1, "fingerprint": 1},
+            session=self.session,
+        )
+        if document is None:
+            return None
+        return MutationIdentity(
+            client_id=str(document["client_id"]),
+            fingerprint_version=document.get("fingerprint_version"),
+            fingerprint=document.get("fingerprint"),
+        )
+
     async def get_version(self, entity: str, entity_id: str) -> int:
         document = await self.database[self.names["versions"]].find_one(
             {"_id": self._row_id(entity, entity_id)}, session=self.session
@@ -500,6 +520,8 @@ class _MongoDBTransaction:
             {
                 "_id": str(mutation.mutation_id),
                 "client_id": mutation.client_id,
+                "fingerprint_version": MUTATION_FINGERPRINT_VERSION,
+                "fingerprint": mutation_fingerprint(mutation),
                 "result": result.model_dump(mode="json"),
                 "processed_at": datetime.now(UTC),
             },

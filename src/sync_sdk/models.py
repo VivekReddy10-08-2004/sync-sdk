@@ -1,5 +1,7 @@
 """Wire contracts shared by the SDK and gateway."""
 
+import hashlib
+import json
 import re
 from datetime import datetime
 from typing import Annotated, Any, Final, Literal
@@ -8,6 +10,7 @@ from uuid import UUID, uuid4
 from pydantic import AfterValidator, BaseModel, Field
 
 _EPOCH_PATTERN: Final = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+MUTATION_FINGERPRINT_VERSION: Final = 1
 
 
 def validate_epoch(epoch: str) -> str:
@@ -40,6 +43,29 @@ class Mutation(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     base_version: int | None = None
     created_at: datetime
+
+
+def mutation_fingerprint(mutation: Mutation) -> str:
+    """Return the canonical identity of fields that affect remote execution."""
+    content = mutation.model_dump(
+        mode="json",
+        include={
+            "client_id",
+            "entity",
+            "entity_id",
+            "operation",
+            "payload",
+            "base_version",
+        },
+    )
+    encoded = json.dumps(
+        {"version": MUTATION_FINGERPRINT_VERSION, **content},
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class MutationResult(BaseModel):

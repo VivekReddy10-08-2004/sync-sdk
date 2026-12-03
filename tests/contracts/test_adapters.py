@@ -19,6 +19,8 @@ from sync_sdk import (
     Entity,
     EntityRegistry,
     Mutation,
+    MutationIdentity,
+    MutationIdentityConflict,
     SQLiteStore,
     SyncClient,
     SyncGateway,
@@ -30,6 +32,7 @@ from sync_sdk.adapters.sqlalchemy import (
     initialize_sync_metadata,
 )
 from sync_sdk.integrations.fastapi import create_sync_router
+from sync_sdk.models import MUTATION_FINGERPRINT_VERSION, mutation_fingerprint
 
 
 class TaskPayload(BaseModel):
@@ -41,7 +44,13 @@ class DocumentStore:
     """Test-only transactional document adapter, NOT a durable NoSQL driver."""
 
     def __init__(self):
-        self.state = {"documents": {}, "versions": {}, "results": {}, "changes": []}
+        self.state = {
+            "documents": {},
+            "versions": {},
+            "results": {},
+            "identities": {},
+            "changes": [],
+        }
         self.lock = asyncio.Lock()
         self.fail = False
 
@@ -72,6 +81,9 @@ class DocumentTransaction:
     async def get_result(self, mutation_id):
         return self.state["results"].get(mutation_id)
 
+    async def get_mutation_identity(self, mutation_id):
+        return self.state["identities"].get(mutation_id)
+
     async def get_version(self, entity, entity_id):
         return self.state["versions"].get((entity, entity_id), 0)
 
@@ -100,6 +112,11 @@ class DocumentTransaction:
 
     async def save_result(self, mutation, result):
         self.state["results"][mutation.mutation_id] = result
+        self.state["identities"][mutation.mutation_id] = MutationIdentity(
+            mutation.client_id,
+            MUTATION_FINGERPRINT_VERSION,
+            mutation_fingerprint(mutation),
+        )
 
 
 @pytest.fixture(params=["sql", "document"])
@@ -155,6 +172,22 @@ def mutation(
     )
 
 
+def test_mutation_fingerprint_is_canonical_and_semantic():
+    original = mutation(payload={"title": "hello", "nested": {"b": 2, "a": 1}})
+    reordered = original.model_copy(
+        update={"payload": {"nested": {"a": 1, "b": 2}, "title": "hello"}}
+    )
+    later = original.model_copy(
+        update={"created_at": datetime(2030, 1, 1, tzinfo=UTC)}
+    )
+
+    assert mutation_fingerprint(original) == mutation_fingerprint(reordered)
+    assert mutation_fingerprint(original) == mutation_fingerprint(later)
+    assert mutation_fingerprint(original) != mutation_fingerprint(
+        original.model_copy(update={"base_version": 99})
+    )
+
+
 async def test_adapter_contract(backend):
     gateway, store, table = backend
     create = mutation()
@@ -184,6 +217,41 @@ async def test_adapter_contract(backend):
     recreate = mutation(base_version=3)
     assert (await gateway.apply_mutations([recreate]))[0].server_version == 4
     assert await gateway.health_check()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"payload": {"title": "different"}},
+        {"operation": "delete", "payload": {}},
+        {"entity_id": "different"},
+        {"client_id": "different-client"},
+    ],
+)
+async def test_reused_mutation_id_must_match_original_identity(backend, change):
+    gateway, _, _ = backend
+    original = mutation()
+    await gateway.apply_mutations([original])
+
+    with pytest.raises(MutationIdentityConflict) as error:
+        await gateway.apply_mutations([original.model_copy(update=change)])
+
+    assert error.value.mutation_id == original.mutation_id
+    assert len((await gateway.get_changes(0)).changes) == 1
+
+
+async def test_concurrent_reused_id_applies_only_one_identity(backend):
+    gateway, _, _ = backend
+    original = mutation(payload={"title": "first"})
+    changed = original.model_copy(update={"payload": {"title": "second"}})
+    outcomes = await asyncio.gather(
+        gateway.apply_mutations([original]),
+        gateway.apply_mutations([changed]),
+        return_exceptions=True,
+    )
+
+    assert sum(isinstance(item, MutationIdentityConflict) for item in outcomes) == 1
+    assert len((await gateway.get_changes(0)).changes) == 1
 
 
 async def test_registry_rejections_are_durable_and_do_not_write(backend):

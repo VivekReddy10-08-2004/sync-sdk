@@ -12,7 +12,7 @@ pytest.importorskip("pymongo")
 
 from pymongo import AsyncMongoClient
 
-from sync_sdk import Mutation
+from sync_sdk import Mutation, MutationIdentityConflict
 from sync_sdk.adapters.mongodb import MongoDBConfig
 
 
@@ -56,11 +56,21 @@ async def test_mongodb_adapter_contract():
             {"_id": "1", "display_title": "existing", "private_note": "keep"}
         )
         gateway = config.build(database)
+        assert gateway.store.database.read_concern.level == "majority"
 
         create = mutation()
         repeated = await gateway.apply_mutations([create, create])
         assert repeated[0] == repeated[1]
         assert repeated[0].status == "applied"
+        processed = await database["sync_test_processed_mutations"].find_one(
+            {"_id": str(create.mutation_id)}
+        )
+        assert processed["fingerprint_version"] == 1
+        assert len(processed["fingerprint"]) == 64
+        with pytest.raises(MutationIdentityConflict):
+            await gateway.apply_mutations(
+                [create.model_copy(update={"payload": {"title": "different"}})]
+            )
         document = await database["sync_adapter_test_tasks"].find_one({"_id": "1"})
         assert document["private_note"] == "keep"
 
@@ -130,6 +140,8 @@ async def test_mongodb_relay_checkpoints_only_move_forward():
         await client.drop_database(database.name)
         await initialize_mongodb_metadata(database, metadata_prefix="sync_test_")
         checkpoints = MongoDBRelayCheckpoints(database, metadata_prefix="sync_test_")
+        assert checkpoints.collection.read_concern.level == "majority"
+        assert checkpoints.collection.write_concern.document == {"w": "majority"}
         assert await checkpoints.load("relay") == 0
         await checkpoints.save("relay", 4)
         await checkpoints.save("relay", 4)

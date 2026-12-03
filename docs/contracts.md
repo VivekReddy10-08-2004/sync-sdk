@@ -34,7 +34,7 @@ time of writing. File references point to the code that implements the rule.
 | Contract | Behavior | Source |
 | --- | --- | --- |
 | Atomic batch | One storage transaction per pushed batch. Any exception rolls back business rows, versions, change entries, and results. | `SyncGateway.apply_mutations` |
-| Idempotent replay | A known `mutation_id` returns its saved result without reapplying it. | `SyncGateway._apply_mutation` |
+| Idempotent replay | A known `mutation_id` returns its saved result only when its stored client and canonical mutation fingerprint match. Incompatible reuse raises `MutationIdentityConflict` without writing. | `SyncGateway._apply_mutation` |
 | Registration | Unregistered entities and payloads that fail the entity schema are `rejected`; the result is saved. | `SyncGateway._apply_mutation` |
 | Optimistic versions | The default policy returns `conflict` when `base_version` is set and differs from the stored version. `base_version=None` skips the check. | `registry.optimistic_version` |
 | Pre-write rejection | A binding may raise `MutationRejected` only before it writes; the gateway saves a `rejected` result. | `ports.MutationRejected` |
@@ -99,8 +99,9 @@ These behaviors motivate the planned branches listed in
 - **Head-of-line blocking (F8).** A single bad mutation still blocks the queue
   until someone identifies it. `quarantine()`, `defer()`, and declared
   dependencies (see [scheduling](scheduling.md)) contain it once identified.
-- **Replay identity.** The gateway matches replays by `mutation_id` only. It
-  does not check that the replayed body or `client_id` matches the original.
+- **Legacy replay identity.** Processed rows created before fingerprints can
+  verify their stored `client_id`, but their original payload is unavailable.
+  They retain that explicit compatibility limitation.
 - **Shared clock.** Every gateway write serializes on one clock row or document.
   SQLite fails under concurrent writers (see [benchmarks](benchmarks.md));
   PostgreSQL and MySQL stay correct but do not scale writes horizontally.

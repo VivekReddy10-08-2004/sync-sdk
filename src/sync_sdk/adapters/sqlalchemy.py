@@ -38,14 +38,16 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ..events.ports import CheckpointRegression
 from ..models import (
+    MUTATION_FINGERPRINT_VERSION,
     Change,
     ChangeBatch,
     Mutation,
     MutationResult,
+    mutation_fingerprint,
     new_epoch,
     validate_epoch,
 )
-from ..ports import FeedHead, MutationRejected
+from ..ports import FeedHead, MutationIdentity, MutationRejected
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
 sync_metadata = MetaData()
@@ -70,6 +72,8 @@ processed = Table(
     sync_metadata,
     Column("mutation_id", String(36), primary_key=True),
     Column("client_id", String(191), nullable=False),
+    Column("fingerprint_version", Integer, nullable=True),
+    Column("fingerprint", String(64), nullable=True),
     Column("result", JSON, nullable=False),
     Column("processed_at", DateTime(timezone=True), nullable=False),
 )
@@ -108,16 +112,21 @@ relay_checkpoints = Table(
 )
 
 
-_EPOCH_COLUMNS = ((clock, "epoch"), (changes, "epoch"))
+_UPGRADE_COLUMNS = (
+    (clock, "epoch"),
+    (changes, "epoch"),
+    (processed, "fingerprint_version"),
+    (processed, "fingerprint"),
+)
 _METADATA_NOT_INITIALIZED = (
     "Sync metadata is not initialized: run initialize_sync_metadata(engine) or "
     "the SDK migrations before serving traffic"
 )
 
 
-def _add_missing_epoch_columns(connection: Any) -> None:
+def _add_missing_metadata_columns(connection: Any) -> None:
     inspector = inspect(connection)
-    for table, name in _EPOCH_COLUMNS:
+    for table, name in _UPGRADE_COLUMNS:
         if name in {column["name"] for column in inspector.get_columns(table.name)}:
             continue
         column = table.c[name]
@@ -143,7 +152,7 @@ async def initialize_sync_metadata(engine: AsyncEngine) -> None:
     """
     async with engine.begin() as connection:
         await connection.run_sync(sync_metadata.create_all)
-        await connection.run_sync(_add_missing_epoch_columns)
+        await connection.run_sync(_add_missing_metadata_columns)
         if (await connection.scalar(select(clock.c.id).where(clock.c.id == 1))) is None:
             await connection.execute(
                 insert(clock).values(id=1, sequence=0, epoch=new_epoch())
@@ -724,6 +733,20 @@ class _Transaction:
         )
         return MutationResult.model_validate(result) if result is not None else None
 
+    async def get_mutation_identity(
+        self, mutation_id: UUID
+    ) -> MutationIdentity | None:
+        row = (
+            await self.session.execute(
+                select(
+                    processed.c.client_id,
+                    processed.c.fingerprint_version,
+                    processed.c.fingerprint,
+                ).where(processed.c.mutation_id == str(mutation_id))
+            )
+        ).one_or_none()
+        return MutationIdentity(*row) if row is not None else None
+
     async def get_version(self, entity: str, entity_id: str) -> int:
         return (
             await self.session.scalar(
@@ -854,6 +877,8 @@ class _Transaction:
             insert(processed).values(
                 mutation_id=str(mutation.mutation_id),
                 client_id=mutation.client_id,
+                fingerprint_version=MUTATION_FINGERPRINT_VERSION,
+                fingerprint=mutation_fingerprint(mutation),
                 result=result.model_dump(mode="json"),
                 processed_at=datetime.now(UTC),
             )

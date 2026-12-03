@@ -4,11 +4,20 @@ import time
 
 from pydantic import ValidationError
 
-from .models import ChangeBatch, Mutation, MutationResult, validate_epoch
+from .models import (
+    MUTATION_FINGERPRINT_VERSION,
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    mutation_fingerprint,
+    validate_epoch,
+)
 from .ports import (
     EpochAwareStore,
     GatewayStore,
     GatewayTransaction,
+    MutationIdentityConflict,
+    MutationIdentityTracking,
     MutationRejected,
     RecoveryRequired,
 )
@@ -149,6 +158,22 @@ class SyncGateway:
     ) -> tuple[MutationResult, bool]:
         existing = await transaction.get_result(mutation.mutation_id)
         if existing is not None:
+            if isinstance(transaction, MutationIdentityTracking):
+                identity = await transaction.get_mutation_identity(
+                    mutation.mutation_id
+                )
+                if identity is None or identity.client_id != mutation.client_id:
+                    raise MutationIdentityConflict(mutation.mutation_id)
+                if identity.fingerprint is not None and (
+                    identity.fingerprint_version != MUTATION_FINGERPRINT_VERSION
+                    or identity.fingerprint != mutation_fingerprint(mutation)
+                ):
+                    raise MutationIdentityConflict(mutation.mutation_id)
+                if (
+                    identity.fingerprint is None
+                    and identity.fingerprint_version is not None
+                ):
+                    raise MutationIdentityConflict(mutation.mutation_id)
             return existing, False
 
         entity = self.entities.get(mutation.entity)

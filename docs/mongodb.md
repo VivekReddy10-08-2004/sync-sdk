@@ -101,6 +101,11 @@ instances contend on the clock document, MongoDB can abort one transaction; the
 adapter reports labeled transaction conflicts as retryable. Retrying the original
 mutation IDs is safe.
 
+Authoritative change-feed, epoch, health, and relay-checkpoint reads use
+MongoDB `majority` read concern. Mutation transactions and relay checkpoint
+writes use majority write concern, so clients do not advance from data that can
+be rolled back during a supported replica-set failover.
+
 Mapped fields are updated with `$set`, so private fields remain intact. Deletes
 remove the complete business document. Direct writes, database-trigger equivalents,
 and MongoDB change streams are outside this adapter and do not enter the sync feed.

@@ -25,6 +25,32 @@ class MutationRejected(Exception):
     """
 
 
+class MutationIdentityConflict(Exception):
+    """A mutation ID was reused by a different client or for different work."""
+
+    WIRE_CODE: Final = "sync.mutation_identity_conflict"
+
+    def __init__(self, mutation_id: UUID):
+        self.mutation_id = mutation_id
+        super().__init__(f"Mutation ID {mutation_id} was reused with different content")
+
+    def to_wire(self) -> dict[str, str]:
+        return {
+            "code": self.WIRE_CODE,
+            "message": str(self),
+            "mutation_id": str(self.mutation_id),
+        }
+
+    @classmethod
+    def from_wire(cls, detail: object) -> "MutationIdentityConflict | None":
+        if not isinstance(detail, Mapping) or detail.get("code") != cls.WIRE_CODE:
+            return None
+        try:
+            return cls(UUID(str(detail.get("mutation_id"))))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+
 class RetryableError(Exception):
     """A transport can be retried without changing mutation IDs."""
 
@@ -188,6 +214,19 @@ class FeedHead:
     """The latest committed change sequence (the high-water mark)."""
 
 
+@dataclass(frozen=True)
+class MutationIdentity:
+    """Stored identity evidence for one processed mutation.
+
+    ``fingerprint=None`` is a legacy row whose original body is unavailable.
+    Such a row can verify only its client identity.
+    """
+
+    client_id: str
+    fingerprint_version: int | None = None
+    fingerprint: str | None = None
+
+
 def page_divergence(
     page: ChangeBatch, *, epoch: str | None, cursor: int
 ) -> RecoveryRequired | None:
@@ -308,6 +347,15 @@ class GatewayTransaction(Protocol):
 
     async def append_change(self, mutation: Mutation, version: int) -> None: ...
     async def save_result(self, mutation: Mutation, result: MutationResult) -> None: ...
+
+
+@runtime_checkable
+class MutationIdentityTracking(Protocol):
+    """Optional transaction capability for verifying idempotent replays."""
+
+    async def get_mutation_identity(
+        self, mutation_id: UUID
+    ) -> MutationIdentity | None: ...
 
 
 class GatewayStore(Protocol):
