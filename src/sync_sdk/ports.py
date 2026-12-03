@@ -66,6 +66,15 @@ class RetryableError(Exception):
         self.reason = reason
 
 
+class ProtocolError(RetryableError):
+    """A successful response violated the sync wire contract."""
+
+    code: Final = "sync.protocol_error"
+
+    def __init__(self, message: str):
+        super().__init__(message, reason="protocol")
+
+
 class QueueFull(Exception):
     """The local outbox reached its admission limit; nothing was enqueued.
 
@@ -227,6 +236,15 @@ class MutationIdentity:
     fingerprint: str | None = None
 
 
+@dataclass(frozen=True)
+class RetryTiming:
+    """Persisted generated retry delay, separate from application deadlines."""
+
+    attempts: int
+    scheduled_at: float
+    delay: float
+
+
 def page_divergence(
     page: ChangeBatch, *, epoch: str | None, cursor: int
 ) -> RecoveryRequired | None:
@@ -323,6 +341,22 @@ class DispatchTracking(Protocol):
     """
 
     def mark_dispatched(self, mutation_ids: Sequence[UUID]) -> None: ...
+
+
+@runtime_checkable
+class RetryTimingTracking(Protocol):
+    """Optional LocalStore capability for clock-safe generated retry delays."""
+
+    @property
+    def retry_timing(self) -> RetryTiming | None: ...
+    def schedule_retry(
+        self,
+        attempts: int,
+        retry_at: float,
+        *,
+        delay: float | None = None,
+        scheduled_at: float | None = None,
+    ) -> None: ...
 
 
 class GatewayTransaction(Protocol):

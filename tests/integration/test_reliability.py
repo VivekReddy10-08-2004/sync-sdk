@@ -254,13 +254,113 @@ async def test_bad_ack_does_not_drop_outbox(client, tmp_path):
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(handle), base_url="http://test"
         ) as http:
+            sdk = SyncClient(store, http, clock=lambda: 0, jitter=lambda: 1)
+            enqueue(sdk)
+            report = await sdk.sync_once()
+            assert report.retry_at is not None
+            assert len(store.pending(10)) == 1
+        await SyncClient(store, client, clock=lambda: 2).sync_once()
+        assert store.results()[0].server_version == 1
+
+
+@pytest.mark.parametrize(
+    ("content", "content_type"),
+    [(b"<html>login</html>", "text/html"), (b"not-json", "application/json")],
+)
+async def test_malformed_success_is_a_controlled_protocol_retry(
+    tmp_path, content, content_type
+):
+    async def handle(request):
+        return httpx.Response(
+            200,
+            content=content,
+            headers={"Content-Type": content_type},
+            request=request,
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as http:
+        with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+            sdk = SyncClient(store, http, clock=lambda: 100, jitter=lambda: 1)
+            enqueue(sdk)
+            report = await sdk.sync_once()
+            assert report.retry_at == 101
+            assert store.retry_state == (1, 101)
+            assert len(store.pending(10)) == 1
+
+
+async def test_protocol_error_type_is_retryable_without_advancing_state(tmp_path):
+    async def handle(request):
+        return httpx.Response(200, json={"unexpected": True}, request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as http:
+        with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
             sdk = SyncClient(store, http)
             enqueue(sdk)
-            with pytest.raises(ValueError, match="acknowledgements"):
-                await sdk.sync_once()
+            report = await sdk.sync_once()
+            assert report.retry_at is not None
+            assert store.cursor == 0
             assert len(store.pending(10)) == 1
-        await SyncClient(store, client).sync_once()
-        assert store.results()[0].server_version == 1
+
+
+async def test_retry_after_is_capped_and_survives_clock_rollback(tmp_path):
+    now = [100.0]
+    monotonic = [10.0]
+
+    async def overloaded(request):
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "315360000"},
+            request=request,
+        )
+
+    path = tmp_path / "local.db"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(overloaded), base_url="http://test"
+    ) as http:
+        with SQLiteStore(path, client_id="a", clock=lambda: now[0]) as store:
+            sdk = SyncClient(
+                store,
+                http,
+                max_retry_after=60,
+                clock=lambda: now[0],
+                monotonic=lambda: monotonic[0],
+                jitter=lambda: 1,
+            )
+            enqueue(sdk)
+            report = await sdk.sync_once()
+            assert report.retry_at == 160
+            assert report.retry_hint_capped
+
+        now[0] = 50
+        with SQLiteStore(path, client_id="a", clock=lambda: now[0]) as store:
+            report = await SyncClient(
+                store,
+                http,
+                max_retry_after=60,
+                clock=lambda: now[0],
+                monotonic=lambda: monotonic[0],
+            ).sync_once()
+            assert report.retry_at == 110
+            assert report.retry_clock_adjusted
+            assert store.retry_state == (1, 110)
+
+
+async def test_timeout_is_classified_separately_from_connection_failure(tmp_path):
+    async def timeout(request):
+        raise httpx.ReadTimeout("slow gateway", request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(timeout), base_url="http://test"
+    ) as http:
+        with SQLiteStore(tmp_path / "local.db", client_id="a") as store:
+            sdk = SyncClient(store, http, clock=lambda: 100, jitter=lambda: 1)
+            enqueue(sdk)
+            assert (await sdk.sync_once()).retry_at == 101
+            assert store.retry_state == (1, 101)
 
 
 async def test_reconnect_loop_recovers_and_cancels_cleanly(client, tmp_path):

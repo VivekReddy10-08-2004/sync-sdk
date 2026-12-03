@@ -51,7 +51,7 @@ stores it durably:
 
 ```text
 ceiling  = min(backoff_cap, backoff_base * 2 ** min(attempts, 30))
-delay    = max(retry_after, ceiling * (0.5 + 0.5 * jitter()))
+delay    = max(min(retry_after, max_retry_after), ceiling * (0.5 + 0.5 * jitter()))
 retry_at = clock() + delay
 ```
 
@@ -60,6 +60,11 @@ successful cycle resets the state to `(0, 0)`. This retry state is global to
 the local file. Per-mutation delays are separate: `SQLiteStore.defer()` sets a
 mutation's `not_before` and counts its `attempts` (see
 [scheduling](scheduling.md#delay-and-per-mutation-retry)).
+
+Generated retry delays persist their original duration and scheduling time.
+Within a process, elapsed time uses a monotonic clock; after restart, backward
+wall-clock movement cannot increase the original delay. This correction does
+not shorten developer-defined `not_before` scheduling deadlines.
 
 The HTTP transport maps failures as follows:
 
@@ -80,6 +85,7 @@ non-finite values count as zero.
 | # | Class | Examples | What the SDK does | Durable effect | Who acts |
 | --- | --- | --- | --- | --- | --- |
 | F1 | Transient transport | Offline, DNS failure, 408, 429, 5xx | Raises `RetryableError`; schedules backoff | Outbox and cursor unchanged | Nobody; retries automatically |
+| F1a | Invalid successful response | HTML, invalid JSON/schema, mismatched acknowledgements | Raises retryable `ProtocolError`; schedules bounded backoff | Outbox and cursor unchanged | Gateway/operator after repeated diagnostics |
 | F2 | Ambiguous commit | Response lost after the gateway committed | Treated as F1 | Same IDs are replayed; gateway returns saved results | Nobody |
 | F3 | Cancellation | Task cancelled during push or pull | `CancelledError` propagates | Unacknowledged work stays pending; replay is idempotent | Caller restarts the worker |
 | F4 | Permanent request failure | 401, 403, 404, 422 | `HTTPStatusError` propagates; no retry is scheduled; `run()` stops | Outbox unchanged | Developer fixes auth, routing, or contract |

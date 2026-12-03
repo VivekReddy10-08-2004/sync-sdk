@@ -24,6 +24,8 @@ from .ports import (
 from .registry import EntityRegistry
 from .telemetry import PipelineTelemetry, safe_telemetry
 
+MAX_MUTATIONS_PER_BATCH = 1000
+
 
 def _check_history(
     *,
@@ -89,6 +91,10 @@ class SyncGateway:
         anything is applied: a different epoch, or a cursor beyond the latest
         committed change, raises ``RecoveryRequired`` and applies nothing.
         """
+        if len(mutations) > MAX_MUTATIONS_PER_BATCH:
+            raise ValueError(
+                f"A mutation batch cannot exceed {MAX_MUTATIONS_PER_BATCH} items"
+            )
         _check_arguments(epoch, cursor)
         started = time.perf_counter()
         results: list[MutationResult] = []

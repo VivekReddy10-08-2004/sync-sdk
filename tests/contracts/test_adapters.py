@@ -349,6 +349,57 @@ async def test_embedded_and_http_integrations_share_pipeline(backend, tmp_path):
         assert (await sdk.sync_once()).pulled == 1
 
 
+async def test_gateway_rejects_oversized_batch_before_opening_transaction(backend):
+    gateway, store, _ = backend
+    original_transaction = store.transaction
+
+    def forbidden_transaction():
+        raise AssertionError("oversized batches must not open a transaction")
+
+    store.transaction = forbidden_transaction
+    try:
+        with pytest.raises(ValueError, match="1000"):
+            await gateway.apply_mutations([mutation() for _ in range(1001)])
+    finally:
+        store.transaction = original_transaction
+
+
+async def test_http_rejects_oversized_count_and_body(backend):
+    gateway, _, _ = backend
+    count_application = FastAPI()
+    count_application.include_router(
+        create_sync_router(lambda: gateway, max_request_bytes=1024 * 1024)
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=count_application), base_url="http://test"
+    ) as http:
+        response = await http.post(
+            "/v1/sync/mutations",
+            json=[mutation().model_dump(mode="json") for _ in range(1001)],
+        )
+        assert response.status_code == 422
+
+    body_application = FastAPI()
+    body_application.include_router(
+        create_sync_router(lambda: gateway, max_request_bytes=1024)
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=body_application), base_url="http://test"
+    ) as http:
+        async def chunks():
+            yield b"["
+            yield b" " * 1024
+            yield b"]"
+
+        response = await http.post(
+            "/v1/sync/mutations",
+            content=chunks(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 413
+    assert not (await gateway.get_changes(0)).changes
+
+
 async def test_table_binding_rejects_alias_ids_before_writing(backend):
     gateway, _, table = backend
     if table is None:

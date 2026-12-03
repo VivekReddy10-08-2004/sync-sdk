@@ -11,7 +11,13 @@ from typing import Literal
 from uuid import UUID
 
 from .models import ChangeBatch, Mutation, MutationResult
-from .ports import QueueFull, RecoveryRequired, RecoveryState, page_divergence
+from .ports import (
+    QueueFull,
+    RecoveryRequired,
+    RecoveryState,
+    RetryTiming,
+    page_divergence,
+)
 from .scheduling import (
     BlockedMutation,
     MutationDiagnostic,
@@ -221,10 +227,37 @@ class SQLiteStore:
     def retry_state(self) -> tuple[int, float]:
         return int(self._get("attempts")), float(self._get("retry_at"))
 
-    def schedule_retry(self, attempts: int, retry_at: float) -> None:
+    @property
+    def retry_timing(self) -> RetryTiming | None:
+        attempts, _ = self.retry_state
+        delay = float(self._get("retry_delay"))
+        scheduled_at = float(self._get("retry_scheduled_at"))
+        if attempts < 1 or delay <= 0:
+            return None
+        return RetryTiming(attempts, scheduled_at, delay)
+
+    def schedule_retry(
+        self,
+        attempts: int,
+        retry_at: float,
+        *,
+        delay: float | None = None,
+        scheduled_at: float | None = None,
+    ) -> None:
+        if attempts < 0 or retry_at < 0 or not math.isfinite(retry_at):
+            raise ValueError("Retry state must be finite and non-negative")
+        if delay is not None and (not math.isfinite(delay) or delay < 0):
+            raise ValueError("Retry delay must be finite and non-negative")
+        if scheduled_at is not None and not math.isfinite(scheduled_at):
+            raise ValueError("Retry schedule time must be finite")
         with self.db:
             self._set("attempts", str(attempts))
             self._set("retry_at", str(retry_at))
+            self._set(
+                "retry_scheduled_at",
+                str((self.clock() if scheduled_at is None else scheduled_at) if attempts else 0),
+            )
+            self._set("retry_delay", str(delay or 0))
 
     def _load_schemas(self) -> None:
         for name, version, encoded in self.db.execute(

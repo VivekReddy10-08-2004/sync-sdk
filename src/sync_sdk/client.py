@@ -1,21 +1,24 @@
 """Bounded sync cycles and an optional reconnect loop."""
 
 import asyncio
+import math
 import random
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from .models import ChangeBatch, Mutation, MutationResult
 from .ports import (
     DispatchTracking,
     LocalStore,
+    ProtocolError,
     RecoveryRequired,
     RecoveryTracking,
     RetryableError,
+    RetryTimingTracking,
     SyncTransport,
     supports_epochs,
 )
@@ -30,6 +33,8 @@ class SyncReport:
     pushed: int = 0
     pulled: int = 0
     retry_at: float | None = None
+    retry_hint_capped: bool = False
+    retry_clock_adjusted: bool = False
 
 
 class SyncClient:
@@ -43,7 +48,9 @@ class SyncClient:
         max_batches: int = 10,
         backoff_base: float = 1,
         backoff_cap: float = 60,
+        max_retry_after: float = 3600,
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
         jitter: Callable[[], float] = random.random,
         telemetry: PipelineTelemetry | None = None,
     ):
@@ -51,6 +58,8 @@ class SyncClient:
             raise ValueError("Invalid batch limits")
         if backoff_base <= 0 or backoff_cap < backoff_base:
             raise ValueError("Invalid backoff limits")
+        if not math.isfinite(max_retry_after) or max_retry_after <= 0:
+            raise ValueError("max_retry_after must be a positive finite duration")
         if (http is None) == (transport is None):
             raise ValueError("Provide exactly one of transport or http")
         if http is not None:
@@ -61,9 +70,12 @@ class SyncClient:
         self.store, self.transport = store, transport
         self.batch_size, self.max_batches = batch_size, max_batches
         self.backoff_base, self.backoff_cap = backoff_base, backoff_cap
-        self.clock, self.jitter = clock, jitter
+        self.max_retry_after = max_retry_after
+        self.clock, self.monotonic, self.jitter = clock, monotonic, jitter
         self.telemetry = safe_telemetry(telemetry)
         self._lock = asyncio.Lock()
+        self._retry_attempts: int | None = None
+        self._retry_deadline: float | None = None
 
     def register_entity(
         self,
@@ -146,6 +158,54 @@ class SyncClient:
             )
         return await self.transport.pull(self.store.cursor, self.batch_size)
 
+    def _schedule_retry(self, attempts: int, retry_at: float, delay: float) -> None:
+        if isinstance(self.store, RetryTimingTracking):
+            self.store.schedule_retry(
+                attempts,
+                retry_at,
+                delay=delay,
+                scheduled_at=self.clock(),
+            )
+        else:
+            self.store.schedule_retry(attempts, retry_at)
+        self._retry_attempts = attempts
+        self._retry_deadline = self.monotonic() + delay
+
+    def _retry_wait(
+        self, attempts: int, retry_at: float
+    ) -> tuple[float, bool]:
+        now = self.clock()
+        adjusted = False
+        if isinstance(self.store, RetryTimingTracking):
+            timing = self.store.retry_timing
+        else:
+            timing = None
+        if timing is not None and timing.attempts == attempts:
+            if now < timing.scheduled_at:
+                remaining = timing.delay
+                adjusted = True
+                cast(RetryTimingTracking, self.store).schedule_retry(
+                    attempts,
+                    now + remaining,
+                    delay=remaining,
+                    scheduled_at=now,
+                )
+            else:
+                remaining = max(0.0, timing.delay - (now - timing.scheduled_at))
+        else:
+            raw = max(0.0, retry_at - now)
+            remaining = min(raw, max(self.backoff_cap, self.max_retry_after))
+            adjusted = remaining < raw
+
+        if self._retry_attempts != attempts or self._retry_deadline is None:
+            self._retry_attempts = attempts
+            self._retry_deadline = self.monotonic() + remaining
+        else:
+            remaining = min(
+                remaining, max(0.0, self._retry_deadline - self.monotonic())
+            )
+        return remaining, adjusted
+
     async def sync_once(self) -> SyncReport:
         """Push and pull bounded batches; save retry time after connection failures.
 
@@ -169,10 +229,18 @@ class SyncClient:
                         state = self.store.recovery_state
                         if state is not None:
                             raise state.error()
-                    if retry_at > self.clock():
+                    retry_wait, clock_adjusted = self._retry_wait(attempts, retry_at)
+                    if retry_wait > 0:
                         outcome = "waiting"
+                        retry_at = self.clock() + retry_wait
                         sync_span.set_attribute("sync.retry.at", retry_at)
-                        return SyncReport(retry_at=retry_at)
+                        if clock_adjusted:
+                            self.telemetry.count("sync.client.retry.clock_adjusted")
+                            sync_span.add_event("sync.retry.clock_adjusted")
+                        return SyncReport(
+                            retry_at=retry_at,
+                            retry_clock_adjusted=clock_adjusted,
+                        )
 
                     for _ in range(self.max_batches):
                         batch = self.store.pending(self.batch_size)
@@ -189,7 +257,7 @@ class SyncClient:
                         if len(results) != len(batch) or {
                             result.mutation_id for result in results
                         } != {mutation.mutation_id for mutation in batch}:
-                            raise ValueError(
+                            raise ProtocolError(
                                 "Mutation acknowledgements do not match submitted batch"
                             )
                         self.store.acknowledge(results)
@@ -205,7 +273,10 @@ class SyncClient:
                             "sync.client.pull", {"sync.cursor": self.store.cursor}
                         ):
                             page = await self._pull()
-                        self.store.apply_page(page)
+                        try:
+                            self.store.apply_page(page)
+                        except ValueError as error:
+                            raise ProtocolError("Invalid change-feed page") from error
                         pulled += len(page.changes)
                         self.telemetry.count(
                             "sync.client.changes.pulled", len(page.changes)
@@ -229,11 +300,22 @@ class SyncClient:
                     ceiling = min(
                         self.backoff_cap, self.backoff_base * 2 ** min(attempts, 30)
                     )
+                    raw_retry_hint = error.retry_after
+                    retry_hint = (
+                        max(0.0, raw_retry_hint)
+                        if math.isfinite(raw_retry_hint)
+                        else self.max_retry_after
+                    )
+                    hint_capped = (
+                        not math.isfinite(raw_retry_hint)
+                        or retry_hint > self.max_retry_after
+                    )
                     delay = max(
-                        error.retry_after, ceiling * (0.5 + 0.5 * self.jitter())
+                        min(retry_hint, self.max_retry_after),
+                        ceiling * (0.5 + 0.5 * self.jitter()),
                     )
                     retry_at = self.clock() + delay
-                    self.store.schedule_retry(attempts + 1, retry_at)
+                    self._schedule_retry(attempts + 1, retry_at, delay)
                     failure_attributes = {"sync.failure.type": error.reason}
                     self.telemetry.count(
                         "sync.client.transport.failures",
@@ -245,21 +327,29 @@ class SyncClient:
                         "sync.client.retries", attributes=failure_attributes
                     )
                     self.telemetry.record("sync.client.retry.delay", delay)
-                    sync_span.add_event(
-                        "sync.retry.scheduled",
-                        {
-                            "sync.retry.attempt": attempts + 1,
-                            "sync.retry.delay": delay,
-                            "sync.failure.type": error.reason,
-                        },
+                    if hint_capped:
+                        self.telemetry.count("sync.client.retry.hint_capped")
+                    event_attributes = {
+                        "sync.retry.attempt": attempts + 1,
+                        "sync.retry.delay": delay,
+                        "sync.failure.type": error.reason,
+                    }
+                    if hint_capped:
+                        event_attributes["sync.retry.hint_capped"] = True
+                    sync_span.add_event("sync.retry.scheduled", event_attributes)
+                    return SyncReport(
+                        pushed,
+                        pulled,
+                        retry_at,
+                        retry_hint_capped=hint_capped,
                     )
-                    return SyncReport(pushed, pulled, retry_at)
                 except Exception:
                     outcome = "error"
                     self.telemetry.count("sync.client.failures")
                     raise
                 else:
                     self.store.schedule_retry(0, 0)
+                    self._retry_attempts = self._retry_deadline = None
                     return SyncReport(pushed, pulled)
                 finally:
                     depth = self.store.pending_count()
@@ -285,7 +375,7 @@ class SyncClient:
         while True:
             report = await self.sync_once()
             delay = (
-                max(0, report.retry_at - self.clock())
+                max(0, (self._retry_deadline or self.monotonic()) - self.monotonic())
                 if report.retry_at is not None
                 else poll_interval
             )

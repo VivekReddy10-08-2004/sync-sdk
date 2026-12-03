@@ -8,6 +8,7 @@ write throughput. Schema initialization is an explicit application/setup action.
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
@@ -33,7 +34,7 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ..events.ports import CheckpointRegression
@@ -47,7 +48,7 @@ from ..models import (
     new_epoch,
     validate_epoch,
 )
-from ..ports import FeedHead, MutationIdentity, MutationRejected
+from ..ports import FeedHead, MutationIdentity, MutationRejected, RetryableError
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
 sync_metadata = MetaData()
@@ -122,6 +123,26 @@ _METADATA_NOT_INITIALIZED = (
     "Sync metadata is not initialized: run initialize_sync_metadata(engine) or "
     "the SDK migrations before serving traffic"
 )
+
+_TRANSIENT_SQLSTATES = frozenset({"40001", "40P01"})
+_TRANSIENT_MYSQL_CODES = frozenset({1205, 1213})
+
+
+def _is_transient_database_error(error: DBAPIError) -> bool:
+    if error.connection_invalidated:
+        return True
+    original = error.orig
+    if original is None:
+        return False
+    sqlstate = getattr(original, "sqlstate", None) or getattr(
+        original, "pgcode", None
+    )
+    if sqlstate in _TRANSIENT_SQLSTATES:
+        return True
+    code = original.args[0] if original.args else None
+    return code in _TRANSIENT_MYSQL_CODES or getattr(
+        original, "sqlite_errorcode", None
+    ) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 
 
 def _add_missing_metadata_columns(connection: Any) -> None:
@@ -568,7 +589,7 @@ class SQLAlchemyStore:
                     async with session.begin():
                         sequence, epoch = await _lock_clock(session)
                         yield _Transaction(session, self.bindings, sequence, epoch)
-                except BaseException:
+                except BaseException as error:
                     outcome = "error"
                     self.telemetry.count(
                         "sync.storage.failures",
@@ -576,6 +597,12 @@ class SQLAlchemyStore:
                             backend, operation="transaction", outcome=outcome
                         ),
                     )
+                    if isinstance(error, DBAPIError) and _is_transient_database_error(
+                        error
+                    ):
+                        raise RetryableError(
+                            str(error), reason="storage", retry_after=0.1
+                        ) from error
                     raise
                 finally:
                     attributes = self._metric_attributes(

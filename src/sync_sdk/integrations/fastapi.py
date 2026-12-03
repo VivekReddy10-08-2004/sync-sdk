@@ -3,10 +3,18 @@
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.routing import APIRoute
+from pydantic import Field
 
+from ..gateway import MAX_MUTATIONS_PER_BATCH
 from ..models import ChangeBatch, Mutation, MutationResult
-from ..ports import RecoveryRequired, RemoteStore, supports_epochs
+from ..ports import (
+    MutationIdentityConflict,
+    RecoveryRequired,
+    RemoteStore,
+    supports_epochs,
+)
 
 _EPOCH_QUERY = Query(
     min_length=1,
@@ -22,8 +30,44 @@ def _recovery_response(error: RecoveryRequired) -> HTTPException:
     return HTTPException(status_code=409, detail=error.to_wire())
 
 
+def _limited_route(max_request_bytes: int) -> type[APIRoute]:
+    class LimitedBodyRoute(APIRoute):
+        def get_route_handler(self):
+            handler = super().get_route_handler()
+
+            async def limited(request: Request):
+                length = request.headers.get("content-length")
+                if length is not None:
+                    try:
+                        if int(length) > max_request_bytes:
+                            raise HTTPException(413, "Sync request body is too large")
+                    except ValueError as error:
+                        raise HTTPException(400, "Invalid Content-Length") from error
+
+                receive = request.receive
+                received = 0
+
+                async def limited_receive():
+                    nonlocal received
+                    message = await receive()
+                    if message["type"] == "http.request":
+                        received += len(message.get("body", b""))
+                        if received > max_request_bytes:
+                            raise HTTPException(413, "Sync request body is too large")
+                    return message
+
+                return await handler(Request(request.scope, limited_receive))
+
+            return limited
+
+    return LimitedBodyRoute
+
+
 def create_sync_router(
-    get_gateway: Callable[..., RemoteStore], *, prefix: str = "/v1/sync"
+    get_gateway: Callable[..., RemoteStore],
+    *,
+    prefix: str = "/v1/sync",
+    max_request_bytes: int = 8 * 1024 * 1024,
 ) -> APIRouter:
     """Dependency providers may apply application authentication/tenant scoping.
 
@@ -32,11 +76,23 @@ def create_sync_router(
     divergence is answered with HTTP 409 and a ``sync.recovery_required``
     detail.
     """
-    router = APIRouter(prefix=prefix, tags=["sync"])
+    if (
+        isinstance(max_request_bytes, bool)
+        or not isinstance(max_request_bytes, int)
+        or max_request_bytes < 1
+    ):
+        raise ValueError("max_request_bytes must be a positive integer")
+    router = APIRouter(
+        prefix=prefix,
+        tags=["sync"],
+        route_class=_limited_route(max_request_bytes),
+    )
 
     @router.post("/mutations", response_model=list[MutationResult])
     async def push(
-        mutations: list[Mutation],
+        mutations: Annotated[
+            list[Mutation], Field(max_length=MAX_MUTATIONS_PER_BATCH)
+        ],
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
         epoch: Annotated[str | None, _EPOCH_QUERY] = None,
         cursor: Annotated[
@@ -53,6 +109,8 @@ def create_sync_router(
             return await gateway.apply_mutations(mutations)
         except RecoveryRequired as error:
             raise _recovery_response(error) from error
+        except MutationIdentityConflict as error:
+            raise HTTPException(status_code=409, detail=error.to_wire()) from error
 
     @router.get("/changes", response_model=ChangeBatch)
     async def pull(
