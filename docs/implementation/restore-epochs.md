@@ -19,7 +19,9 @@ as long as the client's cursor stays ahead of the restored head. On
 divergence the client stops with a typed, persisted `RecoveryRequired` and
 keeps all local state.
 
-Automatic recovery (milestone 2) is not part of this branch.
+Automatic recovery (milestone 2) is not part of this branch. Its proposed
+automatic/manual boundary and issue backlog are documented in
+[hybrid recovery](../hybrid-recovery.md).
 
 User documentation: [restores](../restores.md).
 
@@ -90,8 +92,8 @@ random UUID hex by default; operators may pass a readable label.
 - Milestone 2, divergence recovery: consistent snapshot download, local
   replica reconciliation, revalidation of pending and post-restore mutations,
   and controlled resumption. A stopped client currently needs a manual
-  decision; [restores](../restores.md#recovering-a-client) lists what is at
-  stake.
+  decision; [hybrid recovery](../hybrid-recovery.md) defines the planned safety
+  boundary and backlog.
 - A command-line tool for rotation. The runbook calls the Python functions.
 - Persisting the relay's epoch with its checkpoint. A relay checkpoint stored
   outside the gateway database is protected by the high-water check only.

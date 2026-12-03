@@ -13,7 +13,8 @@ client stops with `RecoveryRequired` instead of diverging.
 
 > Status: divergence detection (milestone 1) is implemented on the
 > `restore-epochs` branch and not yet released. Automatic recovery
-> (milestone 2) is not implemented; see [Recovering a client](#recovering-a-client).
+> (milestone 2) is not implemented; see [Recovering a client](#recovering-a-client)
+> and the proposed [hybrid recovery contract](hybrid-recovery.md).
 
 ## How it works
 
@@ -187,7 +188,12 @@ instead of retrying. See [events](events.md#delivery-guarantees).
 ## Recovering a client
 
 Automatic recovery is milestone 2 and is **not implemented**. It is expected
-to cover:
+to use a hybrid policy: automatically reconcile only outcomes the SDK can
+prove safe, and require an application or operator decision for ambiguous
+outcomes. The complete proposed behavior, safety invariants, exclusions, and
+issue-ready backlog are in [Hybrid recovery after database restoration](hybrid-recovery.md).
+
+At a minimum, milestone 2 is expected to cover:
 
 - a consistent snapshot download from the restored database;
 - reconciling local records against that snapshot;
