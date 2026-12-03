@@ -16,9 +16,18 @@ SCHEMA_VERSION: Final = "sync.change.v1"
 _EVENT_NAMESPACE = uuid5(UUID(int=0), "offline-sync-sdk/events")
 
 
-def event_id(dataset: str, sequence: int) -> UUID:
-    """Deterministic ID: republishing a change always yields the same ID."""
-    return uuid5(_EVENT_NAMESPACE, f"{dataset}:{sequence}")
+def event_id(dataset: str, sequence: int, epoch: str | None = None) -> UUID:
+    """Deterministic ID: republishing a change always yields the same ID.
+
+    ``epoch`` is the database epoch the change was committed under. A restored
+    database reuses sequence numbers, so after an epoch rotation a new change
+    with a reused sequence gets a new ID instead of colliding with an event
+    published from the discarded history. Changes committed before epochs
+    existed (``epoch=None``) keep the original ``dataset:sequence`` ID.
+    """
+    if epoch is None:
+        return uuid5(_EVENT_NAMESPACE, f"{dataset}:{sequence}")
+    return uuid5(_EVENT_NAMESPACE, f"{dataset}:{epoch}:{sequence}")
 
 
 class EventEnvelope(BaseModel):
@@ -41,6 +50,11 @@ class EventEnvelope(BaseModel):
     sequence: int
     committed_at: datetime
     payload: dict[str, Any] | None = None
+    epoch: str | None = None
+    """Database epoch the change was committed under; ``None`` before epochs.
+
+    ``sequence`` is unique only within one epoch.
+    """
 
 
 @dataclass(frozen=True)
@@ -88,7 +102,7 @@ class EventRules:
                 if name in rule.payload_fields
             }
         envelope = EventEnvelope(
-            event_id=event_id(self.dataset, change.sequence),
+            event_id=event_id(self.dataset, change.sequence, change.epoch),
             dataset=self.dataset,
             partition_key=f"{change.entity}:{change.entity_id}",
             entity=change.entity,
@@ -98,5 +112,6 @@ class EventRules:
             sequence=change.sequence,
             committed_at=change.created_at,
             payload=payload,
+            epoch=change.epoch,
         )
         return rule.topic or self.default_topic, envelope

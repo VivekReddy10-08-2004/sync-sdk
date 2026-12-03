@@ -143,7 +143,8 @@ what can reach a report.
 
 | ID | Matches |
 | --- | --- |
-| `metadata-not-initialized` | Gateway SDK tables, clock row, or clock document missing |
+| `metadata-not-initialized` | Gateway SDK tables, clock row, clock document, or database epoch missing |
+| `history-diverged` | `RecoveryRequired`: the gateway database was restored or replaced (see [restores](restores.md)) |
 | `client-id-mismatch` | Local file opened with another `client_id` |
 | `mutation-id-reused` | New body enqueued under an existing mutation ID |
 | `acknowledgement-mismatch` | Gateway results do not match the pushed batch |

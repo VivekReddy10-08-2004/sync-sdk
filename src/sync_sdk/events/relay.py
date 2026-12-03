@@ -10,7 +10,10 @@ acknowledges a page. Delivery is at least once.
 import asyncio
 import time
 from dataclasses import dataclass
+from typing import Any
 
+from ..models import ChangeBatch
+from ..ports import RecoveryRequired, page_divergence, supports_epochs
 from ..telemetry import PipelineTelemetry, safe_telemetry
 from .envelope import EventRules
 from .ports import (
@@ -73,6 +76,26 @@ class EventRelay:
         self.name, self.batch_size = name, batch_size
         self.telemetry = safe_telemetry(telemetry)
         self._lock = asyncio.Lock()
+        self.epoch: str | None = None
+        """Database epoch this relay has read under, learned from the source.
+
+        Kept in memory only: a restarted relay adopts the current epoch. Keep
+        relay checkpoints in the gateway database (the SDK's checkpoint stores
+        do) so a restore rewinds them together with the change log.
+        """
+
+    async def _read(self, cursor: int) -> ChangeBatch:
+        if supports_epochs(self.source):
+            source: Any = self.source
+            page = await source.get_changes(cursor, self.batch_size, epoch=self.epoch)
+        else:
+            page = await self.source.get_changes(cursor, self.batch_size)
+        divergence = page_divergence(page, epoch=self.epoch, cursor=cursor)
+        if divergence is not None:
+            raise divergence
+        if self.epoch is None and page.epoch is not None:
+            self.epoch = page.epoch
+        return page
 
     async def relay_once(self) -> RelayReport:
         """Publish one page of committed changes and save progress.
@@ -92,7 +115,7 @@ class EventRelay:
     async def _relay_page(self, attributes: dict[str, str]) -> RelayReport:
         started = time.perf_counter()
         cursor = await self.checkpoints.load(self.name)
-        page = await self.source.get_changes(cursor, self.batch_size)
+        page = await self._read(cursor)
         routed = [self.rules.route(change) for change in page.changes]
         events = [event for event in routed if event is not None]
         skipped = len(routed) - len(events)
@@ -133,7 +156,9 @@ class EventRelay:
 
         A full page is followed immediately by the next; an empty or partial
         page waits ``interval`` seconds. Errors are counted, never dropped
-        silently, and retried after an exponential delay.
+        silently, and retried after an exponential delay, except
+        ``RecoveryRequired``: the source's history no longer matches this
+        relay's checkpoint, so the relay stops by raising it.
         """
         if interval <= 0 or backoff_base <= 0 or backoff_cap < backoff_base:
             raise ValueError("Invalid relay timing")
@@ -141,6 +166,8 @@ class EventRelay:
         while True:
             try:
                 report = await self.relay_once()
+            except RecoveryRequired:
+                raise
             except Exception:  # noqa: BLE001 -- retry; the log keeps every change
                 failures += 1
                 delay = min(backoff_cap, backoff_base * 2 ** min(failures - 1, 30))

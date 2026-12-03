@@ -9,8 +9,16 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
-from .models import Mutation
-from .ports import DispatchTracking, LocalStore, RetryableError, SyncTransport
+from .models import ChangeBatch, Mutation, MutationResult
+from .ports import (
+    DispatchTracking,
+    LocalStore,
+    RecoveryRequired,
+    RecoveryTracking,
+    RetryableError,
+    SyncTransport,
+    supports_epochs,
+)
 from .telemetry import PipelineTelemetry, safe_telemetry
 
 if TYPE_CHECKING:
@@ -119,8 +127,33 @@ class SyncClient:
         self.telemetry.gauge("sync.client.queue.depth", self.store.pending_count())
         return mutation
 
+    def _epoch(self) -> str | None:
+        return self.store.epoch if isinstance(self.store, RecoveryTracking) else None
+
+    async def _push(self, batch: list[Mutation]) -> list[MutationResult]:
+        if supports_epochs(self.transport):
+            transport: Any = self.transport
+            return await transport.push(
+                batch, epoch=self._epoch(), cursor=self.store.cursor
+            )
+        return await self.transport.push(batch)
+
+    async def _pull(self) -> ChangeBatch:
+        if supports_epochs(self.transport):
+            transport: Any = self.transport
+            return await transport.pull(
+                self.store.cursor, self.batch_size, epoch=self._epoch()
+            )
+        return await self.transport.pull(self.store.cursor, self.batch_size)
+
     async def sync_once(self) -> SyncReport:
-        """Push and pull bounded batches; save retry time after connection failures."""
+        """Push and pull bounded batches; save retry time after connection failures.
+
+        Raises ``RecoveryRequired``, without retrying, when the gateway's
+        history no longer matches this client's checkpoint. A tracking store
+        persists it, and every later call raises it again without network
+        I/O until the client is recovered. Pending mutations are kept.
+        """
         async with self._lock:
             started = time.perf_counter()
             queue_depth = self.store.pending_count()
@@ -132,6 +165,10 @@ class SyncClient:
                 pushed = pulled = 0
                 outcome = "ok"
                 try:
+                    if isinstance(self.store, RecoveryTracking):
+                        state = self.store.recovery_state
+                        if state is not None:
+                            raise state.error()
                     if retry_at > self.clock():
                         outcome = "waiting"
                         sync_span.set_attribute("sync.retry.at", retry_at)
@@ -148,7 +185,7 @@ class SyncClient:
                         with self.telemetry.span(
                             "sync.client.push", {"sync.batch.size": len(batch)}
                         ):
-                            results = await self.transport.push(batch)
+                            results = await self._push(batch)
                         if len(results) != len(batch) or {
                             result.mutation_id for result in results
                         } != {mutation.mutation_id for mutation in batch}:
@@ -167,9 +204,7 @@ class SyncClient:
                         with self.telemetry.span(
                             "sync.client.pull", {"sync.cursor": self.store.cursor}
                         ):
-                            page = await self.transport.pull(
-                                self.store.cursor, self.batch_size
-                            )
+                            page = await self._pull()
                         self.store.apply_page(page)
                         pulled += len(page.changes)
                         self.telemetry.count(
@@ -177,6 +212,18 @@ class SyncClient:
                         )
                         if not page.has_more:
                             break
+                except RecoveryRequired as error:
+                    outcome = "recovery_required"
+                    if isinstance(self.store, RecoveryTracking):
+                        self.store.require_recovery(error)
+                    self.telemetry.count(
+                        "sync.client.recovery_required",
+                        attributes={"sync.recovery.reason": error.reason},
+                    )
+                    sync_span.add_event(
+                        "sync.recovery.required", {"sync.recovery.reason": error.reason}
+                    )
+                    raise
                 except RetryableError as error:
                     outcome = "retry"
                     ceiling = min(
@@ -228,7 +275,11 @@ class SyncClient:
                     sync_span.set_attribute("sync.queue.depth", depth)
 
     async def run(self, *, poll_interval: float = 1) -> None:
-        """Reconnect until cancelled; the caller owns HTTP and SQLite lifetimes."""
+        """Reconnect until cancelled; the caller owns HTTP and SQLite lifetimes.
+
+        Stops by raising on errors that retrying cannot fix, including
+        ``RecoveryRequired``.
+        """
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
         while True:

@@ -2,7 +2,8 @@
 
 This page records the guarantees Sync SDK provides and how each kind of
 failure behaves. It describes 0.2.0 plus the outbox scheduling on the
-`queueing-support` branch. Planned work (diagnostics, event streaming,
+`queueing-support` branch and the restore detection on the `restore-epochs`
+branch. Planned work (diagnostics, event streaming,
 partitioning) must keep these guarantees or change them explicitly
 in a versioned contract.
 
@@ -21,7 +22,9 @@ time of writing. File references point to the code that implements the rule.
 | Admission | With `max_pending`, a new mutation beyond the limit raises `QueueFull`; an accepted one can always be re-enqueued. | `SQLiteStore.enqueue` |
 | Atomic acknowledgement | All results of a batch are persisted in one transaction; only `pending` and `quarantined` rows change. | `SQLiteStore.acknowledge` |
 | Acknowledgement check | The result IDs must equal the submitted IDs, or the batch is not acknowledged. | `SyncClient.sync_once` |
-| Atomic pull page | Records, deletes, and the new cursor commit together. | `SQLiteStore.apply_page` |
+| Atomic pull page | Records, deletes, the new cursor, and (with the first page from an epoch-aware gateway) the gateway's epoch commit together. | `SQLiteStore.apply_page` |
+| History check | A pulled page must carry the saved epoch, and its `high_water` must not be below the cursor. Otherwise `RecoveryRequired` is persisted and raised and nothing is applied. See [restores](restores.md). | `SQLiteStore.apply_page`, `ports.page_divergence` |
+| Stopped on divergence | While a recovery state is persisted, `sync_once()` raises `RecoveryRequired` without network I/O. Pending mutations, records, the cursor, and the epoch are never reset. | `SyncClient.sync_once`, `SQLiteStore.require_recovery` |
 | Feed validation | Sequences must exceed the cursor and strictly increase; `page.cursor` must equal the last sequence; `has_more` with no changes is invalid. | `SQLiteStore.apply_page` |
 | Bounded work | One `sync_once()` sends at most `max_batches` batches of `batch_size` (1–1000) and pulls at most `max_batches` pages. | `SyncClient` |
 | Single worker | One `SyncClient` serializes its cycles with an `asyncio.Lock`; use one worker per local file. | `SyncClient`, `LocalStore` |
@@ -38,6 +41,8 @@ time of writing. File references point to the code that implements the rule.
 | Versions survive deletes | Version rows are kept after a delete, so a recreated row continues the version sequence. | SQL and MongoDB adapters |
 | Commit-ordered feed | A single clock row (SQL: `SELECT … FOR UPDATE`, SQLite: `BEGIN IMMEDIATE`) or clock document (MongoDB) serializes writers, so a later cursor never hides an earlier commit. | `_lock_clock`, `MongoDBStore.transaction` |
 | Pull bounds | `cursor >= 0` and `1 <= limit <= 1000`; `has_more` is computed by reading `limit + 1` rows. | `SyncGateway.get_changes`, adapters |
+| Database epoch | Stored in the clock row or document. Initialization sets it, restarts keep it, and only `rotate_sync_epoch` or `rotate_mongodb_epoch` replaces it. The gateway refuses to serve without one. | SQL and MongoDB adapters |
+| History check | A push or pull whose `epoch` differs from the database's, or whose `cursor` exceeds the latest committed sequence, raises `RecoveryRequired`. For pushes the check runs under the write lock before any mutation is applied. Every page carries `epoch` and `high_water`. | `SyncGateway`, `create_sync_router` |
 
 ## Retry policy
 
@@ -64,6 +69,7 @@ The HTTP transport maps failures as follows:
 | HTTP 408 | `timeout` | Yes, honoring `Retry-After` |
 | HTTP 429 | `rate_limit` | Yes, honoring `Retry-After` |
 | HTTP 5xx | `server` | Yes, honoring `Retry-After` |
+| HTTP 409 with `detail.code` `sync.recovery_required` | — (`RecoveryRequired` propagates and is persisted) | No |
 | Other HTTP 4xx | — (`httpx.HTTPStatusError` propagates) | No |
 
 `Retry-After` accepts seconds or an HTTP date. Invalid, negative, or
@@ -83,6 +89,7 @@ non-finite values count as zero.
 | F8 | Poison batch | A binding raises a non-`MutationRejected` error for one mutation (for example, a missing binding or custom constraint failure) | The whole batch rolls back on every attempt. `TableBinding` checks declared foreign-key targets first, so a missing target is instead an F6 rejection | Every later mutation is blocked behind an unclassified failure | Developer: `quarantine()` or `defer()` the mutation once identified; there is no automatic detection |
 | F9 | Configuration error | Metadata not initialized; wrong `client_id`; reused mutation ID with a new body | `RuntimeError` or `ValueError` | No changes | Developer |
 | F10 | Telemetry failure | Exporter raises | Suppressed by `SafeTelemetry` | None | Operator, if monitoring matters |
+| F11 | History divergence | Gateway database restored or replaced: epoch changed, cursor beyond the latest committed change, or epoch withdrawn | `RecoveryRequired`; sync stops, also across restarts, and is never retried | Recovery state persisted; outbox, records, cursor, and epoch unchanged | Operator rotates the epoch after every restore; application reconciles the client (see [restores](restores.md)) |
 
 ### Known gaps
 
@@ -101,3 +108,7 @@ These behaviors motivate the planned branches listed in
   structured, sanitized incident record.
 - **No downstream events.** Committed changes are only available to devices
   through the pull feed.
+- **Restores (F11).** A restore without an epoch rotation is detected only
+  while the client's cursor is beyond the restored head. Older transports,
+  stores, and servers get weaker checks. Recovery after detection is manual.
+  See [restores](restores.md#guarantees).

@@ -29,8 +29,15 @@ from pymongo.write_concern import WriteConcern
 
 from ..events.ports import CheckpointRegression
 from ..gateway import SyncGateway
-from ..models import Change, ChangeBatch, Mutation, MutationResult
-from ..ports import MutationRejected, RetryableError
+from ..models import (
+    Change,
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    new_epoch,
+    validate_epoch,
+)
+from ..ports import FeedHead, MutationRejected, RetryableError
 from ..registry import ConflictPolicy, Entity, EntityRegistry, optimistic_version
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
@@ -60,18 +67,71 @@ async def _ensure_collection(database: AsyncDatabase, name: str) -> None:
         pass
 
 
+_METADATA_NOT_INITIALIZED = (
+    "MongoDB sync metadata is not initialized: run "
+    "MongoDBConfig.create_collections(database) before serving traffic"
+)
+
+
+def _clock_values(document: Document | None) -> tuple[int, str]:
+    # ``epoch`` identifies the database's history. ``lock_epoch`` is unrelated:
+    # a counter every transaction increments to force write conflicts.
+    if document is None or not document.get("epoch"):
+        raise RuntimeError(_METADATA_NOT_INITIALIZED)
+    return int(document["sequence"]), str(document["epoch"])
+
+
 async def initialize_mongodb_metadata(
     database: AsyncDatabase, *, metadata_prefix: str = "sync_"
 ) -> None:
-    """Create SDK collections and the clock document before serving traffic."""
+    """Create SDK collections and the clock document before serving traffic.
+
+    Safe to run on every deployment. A clock document created by an earlier
+    version gets an epoch; an existing epoch is never changed (use
+    ``rotate_mongodb_epoch`` after a restore).
+    """
     names = _collection_names(metadata_prefix)
     for name in names.values():
         await _ensure_collection(database, name)
-    await database[names["clock"]].update_one(
+    clock = database[names["clock"]].with_options(
+        write_concern=WriteConcern("majority")
+    )
+    await clock.update_one(
         {"_id": "clock"},
-        {"$setOnInsert": {"sequence": 0, "lock_epoch": 0}},
+        {"$setOnInsert": {"sequence": 0, "lock_epoch": 0, "epoch": new_epoch()}},
         upsert=True,
     )
+    await clock.update_one(
+        {"_id": "clock", "epoch": None}, {"$set": {"epoch": new_epoch()}}
+    )
+
+
+async def rotate_mongodb_epoch(
+    database: AsyncDatabase,
+    *,
+    metadata_prefix: str = "sync_",
+    epoch: str | None = None,
+) -> str:
+    """Give the database a new epoch and return it.
+
+    Run this after restoring the database from a backup or snapshot, and
+    before any gateway, relay, or capture worker serves it again. Clients
+    that synced with the previous epoch then stop with ``RecoveryRequired``.
+    The update also increments ``lock_epoch``, so it conflicts with, and
+    is serialized against, in-flight gateway transactions.
+    """
+    replacement = new_epoch() if epoch is None else validate_epoch(epoch)
+    clock = database[_collection_names(metadata_prefix)["clock"]].with_options(
+        write_concern=WriteConcern("majority")
+    )
+    previous = await clock.find_one_and_update(
+        {"_id": "clock", "epoch": {"$exists": True, "$nin": [None, replacement]}},
+        {"$set": {"epoch": replacement}, "$inc": {"lock_epoch": 1}},
+    )
+    if previous is None:
+        _clock_values(await clock.find_one({"_id": "clock"}))
+        raise ValueError("The new epoch must differ from the current epoch")
+    return replacement
 
 
 class MongoDBBinding(Protocol):
@@ -223,16 +283,14 @@ class MongoDBStore:
                             return_document=ReturnDocument.AFTER,
                             session=session,
                         )
-                        if clock is None:
-                            raise RuntimeError(
-                                "MongoDB sync metadata is not initialized"
-                            )
+                        sequence, epoch = _clock_values(clock)
                         yield _MongoDBTransaction(
                             self.database,
                             self.bindings,
                             self.names,
                             session,
-                            int(clock["sequence"]),
+                            sequence,
+                            epoch,
                         )
             except (ConnectionFailure, PyMongoError) as exc:
                 outcome = "error"
@@ -297,15 +355,27 @@ class MongoDBStore:
                 self._attributes("pull", outcome),
             )
 
+    async def feed_head(self) -> FeedHead:
+        """The database epoch and latest committed sequence."""
+        sequence, epoch = _clock_values(
+            await self.database[self.names["clock"]].find_one({"_id": "clock"})
+        )
+        return FeedHead(epoch=epoch, sequence=sequence)
+
     async def health_check(self) -> bool:
         started = time.perf_counter()
         outcome = "ok"
         try:
             response = await self.database.command("ping")
             clock = await self.database[self.names["clock"]].find_one(
-                {"_id": "clock"}, projection={"_id": 1}
+                {"_id": "clock"}, projection={"epoch": 1}
             )
-            healthy = response.get("ok") == 1 and clock is not None
+            # Healthy only when the gateway can serve: clock and epoch set.
+            healthy = (
+                response.get("ok") == 1
+                and clock is not None
+                and bool(clock.get("epoch"))
+            )
             if not healthy:
                 outcome = "error"
             return healthy
@@ -355,12 +425,16 @@ class _MongoDBTransaction:
         names: Mapping[str, str],
         session: AsyncClientSession,
         sequence: int,
+        epoch: str,
     ):
         self.database = database
         self.bindings = bindings
         self.names = names
         self.session = session
         self.sequence = sequence
+        self.epoch = epoch
+        self.high_water = sequence
+        """Latest committed sequence when this transaction read the clock."""
 
     @staticmethod
     def _row_id(entity: str, entity_id: str) -> Document:
@@ -411,6 +485,7 @@ class _MongoDBTransaction:
                 "payload": mutation.payload,
                 "version": version,
                 "created_at": datetime.now(UTC),
+                "epoch": self.epoch,
             },
             session=self.session,
         )

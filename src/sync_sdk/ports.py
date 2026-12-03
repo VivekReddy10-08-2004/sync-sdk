@@ -1,8 +1,17 @@
 """Database and framework independent contracts for sync integrations."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Protocol, runtime_checkable
+from dataclasses import dataclass
+from typing import (
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    cast,
+    get_args,
+    runtime_checkable,
+)
 from uuid import UUID
 
 from .models import ChangeBatch, Mutation, MutationResult
@@ -39,6 +48,188 @@ class QueueFull(Exception):
     """
 
 
+RecoveryReason = Literal["epoch_changed", "cursor_ahead", "epoch_withdrawn"]
+"""Why a client's checkpoint no longer matches the gateway's history.
+
+``epoch_changed``: the gateway's database epoch differs from the one the
+client synced with, so the database was restored (or replaced) since.
+``cursor_ahead``: the client's cursor is beyond the latest committed change,
+so the gateway's history moved backwards without an epoch rotation.
+``epoch_withdrawn``: a gateway that reported epochs stopped reporting them, so
+the client can no longer verify the history.
+"""
+
+_DEFAULT_MESSAGES: Final[dict[str, str]] = {
+    "epoch_changed": "The gateway database epoch changed; its history was restored "
+    "or replaced since this client last synced",
+    "cursor_ahead": "The client cursor is beyond the gateway's latest committed "
+    "change; the gateway history moved backwards",
+    "epoch_withdrawn": "The gateway stopped reporting its database epoch, so its "
+    "history can no longer be verified",
+}
+
+
+class RecoveryRequired(Exception):
+    """The gateway's history no longer matches this client's durable checkpoint.
+
+    Syncing further could send writes based on obsolete server state or skip
+    changes, so synchronization stops until the client is recovered. It is
+    never retried automatically. Pending local mutations are kept.
+    """
+
+    WIRE_CODE: Final = "sync.recovery_required"
+    """``detail.code`` of the HTTP 409 response that carries this error."""
+
+    def __init__(
+        self,
+        reason: RecoveryReason,
+        *,
+        client_epoch: str | None = None,
+        server_epoch: str | None = None,
+        cursor: int | None = None,
+        high_water: int | None = None,
+        message: str | None = None,
+    ):
+        if reason not in get_args(RecoveryReason):
+            raise ValueError(f"Unknown recovery reason: {reason!r}")
+        self.reason: RecoveryReason = reason
+        self.client_epoch, self.server_epoch = client_epoch, server_epoch
+        self.cursor, self.high_water = cursor, high_water
+        self.message = message or _DEFAULT_MESSAGES[reason]
+        super().__init__(self.message)
+
+    def to_wire(self) -> dict[str, Any]:
+        """The JSON ``detail`` object a gateway sends with HTTP 409."""
+        return {
+            "code": self.WIRE_CODE,
+            "reason": self.reason,
+            "message": self.message,
+            "client_epoch": self.client_epoch,
+            "server_epoch": self.server_epoch,
+            "cursor": self.cursor,
+            "high_water": self.high_water,
+        }
+
+    @classmethod
+    def from_wire(cls, detail: object) -> "RecoveryRequired | None":
+        """Rebuild the error from a 409 ``detail``; ``None`` if it is not one."""
+        if not isinstance(detail, Mapping) or detail.get("code") != cls.WIRE_CODE:
+            return None
+        reason = detail.get("reason")
+        if reason not in get_args(RecoveryReason):
+            return None
+        known_reason = cast(RecoveryReason, reason)
+
+        def text(name: str) -> str | None:
+            value = detail.get(name)
+            return value if isinstance(value, str) and value else None
+
+        def number(name: str) -> int | None:
+            value = detail.get(name)
+            return (
+                value
+                if isinstance(value, int) and not isinstance(value, bool)
+                else None
+            )
+
+        return cls(
+            known_reason,
+            client_epoch=text("client_epoch"),
+            server_epoch=text("server_epoch"),
+            cursor=number("cursor"),
+            high_water=number("high_water"),
+            message=text("message"),
+        )
+
+
+@dataclass(frozen=True)
+class RecoveryState:
+    """A persisted ``RecoveryRequired`` and when the client first detected it."""
+
+    reason: RecoveryReason
+    message: str
+    detected_at: float
+    client_epoch: str | None = None
+    server_epoch: str | None = None
+    cursor: int | None = None
+    high_water: int | None = None
+
+    @classmethod
+    def from_error(
+        cls, error: RecoveryRequired, *, detected_at: float
+    ) -> "RecoveryState":
+        return cls(
+            reason=error.reason,
+            message=error.message,
+            detected_at=detected_at,
+            client_epoch=error.client_epoch,
+            server_epoch=error.server_epoch,
+            cursor=error.cursor,
+            high_water=error.high_water,
+        )
+
+    def error(self) -> RecoveryRequired:
+        return RecoveryRequired(
+            self.reason,
+            client_epoch=self.client_epoch,
+            server_epoch=self.server_epoch,
+            cursor=self.cursor,
+            high_water=self.high_water,
+            message=self.message,
+        )
+
+
+@dataclass(frozen=True)
+class FeedHead:
+    """A gateway database's identity and progress at one moment."""
+
+    epoch: str
+    sequence: int
+    """The latest committed change sequence (the high-water mark)."""
+
+
+def page_divergence(
+    page: ChangeBatch, *, epoch: str | None, cursor: int
+) -> RecoveryRequired | None:
+    """Return why ``page`` contradicts a reader's saved epoch and cursor, if it does.
+
+    ``epoch`` is the epoch the reader saved (``None`` if it never saw one) and
+    ``cursor`` the position it requested from. Pages from servers without
+    epochs carry neither field and are accepted while the reader has no epoch.
+    """
+    if epoch is not None and page.epoch is None:
+        return RecoveryRequired("epoch_withdrawn", client_epoch=epoch, cursor=cursor)
+    if epoch is not None and page.epoch != epoch:
+        return RecoveryRequired(
+            "epoch_changed",
+            client_epoch=epoch,
+            server_epoch=page.epoch,
+            cursor=cursor,
+            high_water=page.high_water,
+        )
+    if page.high_water is not None and cursor > page.high_water:
+        return RecoveryRequired(
+            "cursor_ahead",
+            client_epoch=epoch,
+            server_epoch=page.epoch,
+            cursor=cursor,
+            high_water=page.high_water,
+        )
+    return None
+
+
+def supports_epochs(component: object) -> bool:
+    """True when a transport or remote store accepts the epoch keywords.
+
+    Epoch-aware components set ``supports_epochs = True`` and accept
+    ``push(mutations, *, epoch, cursor)`` and ``pull(cursor, limit, *, epoch)``
+    (transports) or ``apply_mutations(mutations, *, epoch, cursor)`` and
+    ``get_changes(cursor, limit, *, epoch)`` (remote stores). Components
+    without the attribute are called exactly as before.
+    """
+    return getattr(component, "supports_epochs", False) is True
+
+
 class SyncTransport(Protocol):
     async def push(self, mutations: list[Mutation]) -> list[MutationResult]: ...
     async def pull(self, cursor: int, limit: int) -> ChangeBatch: ...
@@ -67,6 +258,23 @@ class LocalStore(Protocol):
 
 
 @runtime_checkable
+class RecoveryTracking(Protocol):
+    """Optional LocalStore capability: remember the gateway epoch and recovery.
+
+    A tracking store saves the gateway's epoch with the cursor and pulled
+    changes, refuses pages from a different history, and persists a
+    ``RecoveryRequired`` so that sync stays stopped across restarts. Stores
+    without it keep working, with only the gateway's own checks.
+    """
+
+    @property
+    def epoch(self) -> str | None: ...
+    @property
+    def recovery_state(self) -> RecoveryState | None: ...
+    def require_recovery(self, error: RecoveryRequired) -> RecoveryState: ...
+
+
+@runtime_checkable
 class DispatchTracking(Protocol):
     """Optional LocalStore capability: record that a batch is about to be sent.
 
@@ -85,6 +293,11 @@ class GatewayTransaction(Protocol):
     survive deletion. Changes have strictly increasing, commit-ordered sequences:
     a later cursor must never hide a change that commits subsequently. Aborting
     or cancellation rolls back entity writes, versions, changes AND results.
+
+    Epoch-aware adapters also expose ``epoch`` (the database epoch) and
+    ``high_water`` (the latest committed sequence when the transaction took
+    the write lock). ``SyncGateway`` checks a client's epoch and cursor
+    against them before applying anything.
     """
 
     async def get_result(self, mutation_id: UUID) -> MutationResult | None: ...
@@ -103,6 +316,17 @@ class GatewayStore(Protocol):
     def transaction(self) -> AbstractAsyncContextManager[GatewayTransaction]: ...
     async def get_changes(self, cursor: int, limit: int) -> ChangeBatch: ...
     async def health_check(self) -> bool: ...
+
+
+@runtime_checkable
+class EpochAwareStore(Protocol):
+    """Optional GatewayStore capability: report the database epoch and head.
+
+    The epoch is persisted in the database, so it survives restarts, and
+    changes only through an explicit rotation after a restore.
+    """
+
+    async def feed_head(self) -> FeedHead: ...
 
 
 class RemoteStore(Protocol):

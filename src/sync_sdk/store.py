@@ -11,7 +11,7 @@ from typing import Literal
 from uuid import UUID
 
 from .models import ChangeBatch, Mutation, MutationResult
-from .ports import QueueFull
+from .ports import QueueFull, RecoveryRequired, RecoveryState, page_divergence
 from .scheduling import (
     BlockedMutation,
     MutationDiagnostic,
@@ -897,14 +897,62 @@ class SQLiteStore:
                     (result.status, result.model_dump_json(), str(result.mutation_id)),
                 )
 
+    @property
+    def epoch(self) -> str | None:
+        """The gateway database epoch this client syncs with; ``None`` until known.
+
+        It is saved with the first page from an epoch-aware gateway, in the
+        same transaction as that page's changes and cursor, and never changes
+        afterwards.
+        """
+        return self._get("epoch", "") or None
+
+    @property
+    def recovery_state(self) -> RecoveryState | None:
+        """The persisted divergence that stopped sync, or ``None``."""
+        raw = self._get("recovery", "")
+        return RecoveryState(**json.loads(raw)) if raw else None
+
+    def require_recovery(self, error: RecoveryRequired) -> RecoveryState:
+        """Persist that sync must stop until this client is recovered.
+
+        The first detection is kept; later ones return it unchanged. Pending
+        and quarantined mutations, local records, and the cursor are not
+        touched, and ``enqueue()`` keeps working.
+        """
+        with self.db:
+            existing = self.recovery_state
+            if existing is not None:
+                return existing
+            state = RecoveryState.from_error(error, detected_at=self.clock())
+            self._set("recovery", json.dumps(asdict(state)))
+        return state
+
     def apply_page(self, page: ChangeBatch) -> None:
-        """Validate progress, then commit the entire page and checkpoint atomically."""
+        """Validate a pulled page, then commit it, the cursor, and the epoch atomically.
+
+        A page from a different history (another epoch, a withdrawn epoch, or
+        a high-water mark below the saved cursor) persists ``RecoveryRequired``
+        and raises it without applying anything. The cursor is never reset.
+        """
+        state = self.recovery_state
+        if state is not None:
+            raise state.error()
         cursor = self.cursor
+        divergence = page_divergence(page, epoch=self.epoch, cursor=cursor)
+        if divergence is not None:
+            self.require_recovery(divergence)
+            raise divergence
+        adopt_epoch = page.epoch is not None and self.epoch is None
         for change in page.changes:
             if change.sequence <= cursor:
                 raise ValueError("Change sequences must strictly increase")
             cursor = change.sequence
-        if page.cursor != cursor or (page.has_more and not page.changes):
+        if (
+            page.cursor != cursor
+            or (page.has_more and not page.changes)
+            or (page.high_water is not None and page.cursor > page.high_water)
+        ):
             raise ValueError("Invalid change feed checkpoint")
         with self.db:
             for change in page.changes:
@@ -924,6 +972,9 @@ class SQLiteStore:
                         ),
                     )
             self._set("cursor", str(page.cursor))
+            if adopt_epoch:
+                assert page.epoch is not None
+                self._set("epoch", page.epoch)
 
     def get_record(self, entity: str, entity_id: str) -> dict | None:
         row = self.db.execute(

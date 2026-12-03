@@ -140,3 +140,57 @@ async def test_mongodb_relay_checkpoints_only_move_forward():
     finally:
         await client.drop_database(database.name)
         await client.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("SYNC_TEST_MONGODB_URL"),
+    reason="SYNC_TEST_MONGODB_URL is not configured",
+)
+async def test_mongodb_epochs_persist_rotate_and_label_changes():
+    from sync_sdk import RecoveryRequired
+    from sync_sdk.adapters.mongodb import (
+        initialize_mongodb_metadata,
+        rotate_mongodb_epoch,
+    )
+
+    client = AsyncMongoClient(os.environ["SYNC_TEST_MONGODB_URL"])
+    database = client.get_default_database()
+    if "test" not in database.name.lower():
+        raise ValueError("Live adapter tests require a database name containing 'test'")
+    config = MongoDBConfig(metadata_prefix="sync_test_")
+    config.register_collection(
+        "tasks", "sync_adapter_test_tasks", fields={"title": "title"}
+    )
+    try:
+        await client.drop_database(database.name)
+        # A clock document from before epochs gets one on initialization.
+        await database["sync_test_clock"].insert_one(
+            {"_id": "clock", "sequence": 0, "lock_epoch": 0}
+        )
+        await config.create_collections(database)
+        gateway = config.build(database)
+        first = (await gateway.store.feed_head()).epoch
+        await initialize_mongodb_metadata(database, metadata_prefix="sync_test_")
+        assert (await gateway.store.feed_head()).epoch == first
+
+        await gateway.apply_mutations([mutation("1")], epoch=first, cursor=0)
+        page = await gateway.get_changes(0, epoch=first)
+        assert (page.epoch, page.high_water) == (first, 1)
+        assert [change.epoch for change in page.changes] == [first]
+
+        second = await rotate_mongodb_epoch(database, metadata_prefix="sync_test_")
+        assert second != first
+        with pytest.raises(RecoveryRequired) as raised:
+            await gateway.apply_mutations([mutation("2")], epoch=first, cursor=1)
+        assert raised.value.reason == "epoch_changed"
+        assert (await gateway.store.feed_head()).sequence == 1
+        with pytest.raises(RecoveryRequired) as raised:
+            await gateway.get_changes(5)
+        assert raised.value.reason == "cursor_ahead"
+        with pytest.raises(ValueError, match="differ"):
+            await rotate_mongodb_epoch(
+                database, metadata_prefix="sync_test_", epoch=second
+            )
+    finally:
+        await client.drop_database(database.name)
+        await client.close()

@@ -127,8 +127,10 @@ class SQLAlchemyConfig:
     async def create_tables(self, engine: AsyncEngine) -> None:
         """Explicit setup: create registered business tables and sync metadata.
 
-        Existing tables are left intact. This is not schema migration, ALTER,
-        backfill, or change capture. Use application migrations for schema changes.
+        Existing business tables are left intact: this is not schema migration,
+        ALTER, backfill, or change capture for them. Use application migrations
+        for schema changes. SDK tables are created or upgraded, and the database
+        epoch is set if missing, by ``initialize_sync_metadata``.
         Foreign-key prerequisites must be registered or already exist. Run setup
         once before serving traffic, rather than from concurrent workers.
         """

@@ -411,3 +411,26 @@ async def test_missing_sdk_tables_match_the_metadata_playbook(message, expected)
     incident = capture_incident(raised(RuntimeError(message)), stage="gateway.apply")
     report = await Investigator().investigate(incident)
     assert (report.playbook_id == "metadata-not-initialized") is expected
+
+
+async def test_recovery_required_maps_to_the_history_playbook():
+    from sync_sdk import RecoveryRequired
+
+    error = RecoveryRequired("epoch_changed", client_epoch="a", server_epoch="b")
+    incident = capture_incident(raised(error), stage="client.sync")
+    report = await Investigator().investigate(incident)
+    assert report.playbook_id == "history-diverged"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "(sqlite3.OperationalError) no such column: sync_clock.epoch",
+        "column sync_clock.epoch does not exist",
+        "Unknown column 'sync_clock.epoch' in 'field list'",
+    ],
+)
+async def test_missing_epoch_column_matches_the_metadata_playbook(message):
+    incident = capture_incident(raised(RuntimeError(message)), stage="gateway.apply")
+    report = await Investigator().investigate(incident)
+    assert report.playbook_id == "metadata-not-initialized"

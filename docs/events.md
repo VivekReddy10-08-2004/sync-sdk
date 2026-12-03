@@ -96,16 +96,18 @@ Events are JSON with schema version `sync.change.v1`:
   "version": 3,
   "sequence": 1081,
   "committed_at": "2026-12-01T12:00:00Z",
-  "payload": {"title": "Ship it", "done": true}
+  "payload": {"title": "Ship it", "done": true},
+  "epoch": "9f2c41d07a8e4b1c9a37c0e2d5f6b8a1"
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `event_id` | UUIDv5 of `dataset` and `sequence`. Republishing a change gives the same ID. |
+| `event_id` | UUIDv5 of `dataset`, `epoch`, and `sequence`; of `dataset` and `sequence` alone for changes committed before epochs. Republishing a change gives the same ID. |
 | `partition_key` | `entity:entity_id`. `KafkaPublisher` uses it as the message key. |
-| `sequence` | Position in the gateway's change log. |
+| `sequence` | Position in the gateway's change log. Unique within one `epoch`. |
 | `payload` | Only fields listed in `payload_fields`; `null` for deletes and reference-only rules. |
+| `epoch` | [Database epoch](restores.md) the change was committed under; `null` for changes committed before epochs. Added without a schema version change: consumers that ignore unknown fields are unaffected. |
 
 `KafkaPublisher` also sets the headers `event_id` and `schema_version`.
 
@@ -130,6 +132,7 @@ Events are JSON with schema version `sync.change.v1`:
 | No loss on outage | While the broker is down, the checkpoint does not move and the change log keeps every change. `run()` retries with exponential backoff (`backoff_base` to `backoff_cap`). |
 | Monotonic progress | Checkpoint stores refuse to move backwards (`CheckpointRegression`). |
 | One relay per name | Run one `EventRelay` per `name` at a time. Several names may read the same log independently. |
+| Restores | A restored database reuses sequence numbers, so `event_id` includes the epoch the change was committed under. After an [epoch rotation](restores.md), new changes get new IDs instead of colliding with events from the discarded history, and restored changes keep the IDs they were published with. `run()` stops with `RecoveryRequired` instead of retrying when the feed's history no longer matches the relay's checkpoint. |
 
 There is no end-to-end exactly-once effect. A consumer that causes external
 side effects should record processed `event_id`s in the same transaction as
@@ -165,3 +168,10 @@ while the gateway keeps committing.
   throughput. Batching with an idempotent producer is a possible later change.
 - The change log is never pruned, so a stopped relay can always catch up.
   Pruning the log in the future must respect every relay's checkpoint.
+- The relay remembers the epoch in memory only. Keep its checkpoints in the
+  gateway database (`SQLAlchemyRelayCheckpoints`, `MongoDBRelayCheckpoints`)
+  so that a restore rewinds them with the change log. A checkpoint kept
+  elsewhere is checked against the high-water mark only; see
+  [restores](restores.md#limits).
+- A database restored without an epoch rotation reuses sequences, and
+  therefore event IDs, for different changes. Always rotate after a restore.

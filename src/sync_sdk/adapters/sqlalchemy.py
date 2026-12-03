@@ -28,6 +28,7 @@ from sqlalchemy import (
     and_,
     delete,
     insert,
+    inspect,
     select,
     text,
     update,
@@ -36,8 +37,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ..events.ports import CheckpointRegression
-from ..models import Change, ChangeBatch, Mutation, MutationResult
-from ..ports import MutationRejected
+from ..models import (
+    Change,
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    new_epoch,
+    validate_epoch,
+)
+from ..ports import FeedHead, MutationRejected
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
 sync_metadata = MetaData()
@@ -46,6 +54,9 @@ clock = Table(
     sync_metadata,
     Column("id", Integer, primary_key=True),
     Column("sequence", Integer, nullable=False),
+    # Nullable only so the column can be added to existing tables; the SDK
+    # refuses to serve while it is empty (see initialize_sync_metadata).
+    Column("epoch", String(64), nullable=True),
 )
 versions = Table(
     "sync_versions",
@@ -72,6 +83,8 @@ changes = Table(
     Column("payload", JSON, nullable=False),
     Column("version", Integer, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    # Epoch the change was committed under; NULL for changes from before epochs.
+    Column("epoch", String(64), nullable=True),
 )
 capture_checkpoints = Table(
     "sync_capture_checkpoints",
@@ -95,16 +108,73 @@ relay_checkpoints = Table(
 )
 
 
-async def initialize_sync_metadata(engine: AsyncEngine) -> None:
-    """Create only SDK tables and the lock row. Run once before serving traffic.
+_EPOCH_COLUMNS = ((clock, "epoch"), (changes, "epoch"))
+_METADATA_NOT_INITIALIZED = (
+    "Sync metadata is not initialized: run initialize_sync_metadata(engine) or "
+    "the SDK migrations before serving traffic"
+)
 
-    Production applications may include sync_metadata in their own migrations.
-    This function never creates or alters business tables.
+
+def _add_missing_epoch_columns(connection: Any) -> None:
+    inspector = inspect(connection)
+    for table, name in _EPOCH_COLUMNS:
+        if name in {column["name"] for column in inspector.get_columns(table.name)}:
+            continue
+        column = table.c[name]
+        preparer = connection.dialect.identifier_preparer
+        connection.execute(
+            text(
+                f"ALTER TABLE {preparer.format_table(table)} ADD COLUMN "
+                f"{preparer.format_column(column)} "
+                f"{column.type.compile(dialect=connection.dialect)}"
+            )
+        )
+
+
+async def initialize_sync_metadata(engine: AsyncEngine) -> None:
+    """Create or upgrade only SDK tables and the lock row. Run before serving.
+
+    Safe to run on every deployment. It creates missing SDK tables, adds the
+    epoch columns to SDK tables created by earlier versions, and gives the
+    database its epoch if it has none. It never changes an existing epoch
+    (use ``rotate_sync_epoch`` after a restore) and never creates or alters
+    business tables. Production applications may include ``sync_metadata``
+    in their own migrations instead.
     """
     async with engine.begin() as connection:
         await connection.run_sync(sync_metadata.create_all)
+        await connection.run_sync(_add_missing_epoch_columns)
         if (await connection.scalar(select(clock.c.id).where(clock.c.id == 1))) is None:
-            await connection.execute(insert(clock).values(id=1, sequence=0))
+            await connection.execute(
+                insert(clock).values(id=1, sequence=0, epoch=new_epoch())
+            )
+        else:
+            await connection.execute(
+                update(clock)
+                .where(clock.c.id == 1, clock.c.epoch.is_(None))
+                .values(epoch=new_epoch())
+            )
+
+
+async def rotate_sync_epoch(engine: AsyncEngine, *, epoch: str | None = None) -> str:
+    """Give the database a new epoch and return it.
+
+    Run this after restoring the database from a backup or snapshot, and
+    before any gateway, relay, or capture worker serves it again. Clients
+    that synced with the previous epoch then stop with ``RecoveryRequired``
+    instead of silently diverging. It takes the gateway write lock, so it
+    waits for in-flight batches. ``epoch`` defaults to a random value; a
+    given one must be valid and differ from the current epoch.
+    """
+    replacement = new_epoch() if epoch is None else validate_epoch(epoch)
+    async with AsyncSession(engine) as session, session.begin():
+        _, current = await _lock_clock(session)
+        if current == replacement:
+            raise ValueError("The new epoch must differ from the current epoch")
+        await session.execute(
+            update(clock).where(clock.c.id == 1).values(epoch=replacement)
+        )
+    return replacement
 
 
 class SQLAlchemyBinding(Protocol):
@@ -328,8 +398,8 @@ class SQLAlchemyChangeCapture:
     async def capture_once(self) -> CaptureReport:
         scanned_rows = captured_count = initialized_count = 0
         async with self.session_factory() as session, session.begin():
-            sequence = await _lock_clock(session)
-            transaction = _Transaction(session, self.bindings, sequence)
+            sequence, epoch = await _lock_clock(session)
+            transaction = _Transaction(session, self.bindings, sequence, epoch)
             for entity, binding in self.bindings.items():
                 current = await binding.read_rows(session, self.normalizers[entity])
                 scanned_rows += len(current)
@@ -433,16 +503,25 @@ class SQLAlchemyChangeCapture:
             await cls._save_row(session, entity, entity_id, payload)
 
 
-async def _lock_clock(session: AsyncSession) -> int:
+def _clock_values(row: Any) -> tuple[int, str]:
+    if row is None or row.epoch is None:
+        raise RuntimeError(_METADATA_NOT_INITIALIZED)
+    return int(row.sequence), row.epoch
+
+
+async def _lock_clock(session: AsyncSession) -> tuple[int, str]:
+    """Take the gateway write lock; return the committed sequence and epoch."""
     backend = session.get_bind().dialect.name
     if backend == "sqlite":
         await session.execute(text("BEGIN IMMEDIATE"))
-    sequence = await session.scalar(
-        select(clock.c.sequence).where(clock.c.id == 1).with_for_update()
-    )
-    if sequence is None:
-        raise RuntimeError("Sync metadata is not initialized")
-    return sequence
+    row = (
+        await session.execute(
+            select(clock.c.sequence, clock.c.epoch)
+            .where(clock.c.id == 1)
+            .with_for_update()
+        )
+    ).one_or_none()
+    return _clock_values(row)
 
 
 class SQLAlchemyStore:
@@ -478,8 +557,8 @@ class SQLAlchemyStore:
             ) as span:
                 try:
                     async with session.begin():
-                        sequence = await _lock_clock(session)
-                        yield _Transaction(session, self.bindings, sequence)
+                        sequence, epoch = await _lock_clock(session)
+                        yield _Transaction(session, self.bindings, sequence, epoch)
                 except BaseException:
                     outcome = "error"
                     self.telemetry.count(
@@ -543,14 +622,27 @@ class SQLAlchemyStore:
                     self._metric_attributes(backend, operation="pull", outcome=outcome),
                 )
 
+    async def feed_head(self) -> FeedHead:
+        """The database epoch and latest committed sequence (no lock taken)."""
+        async with self.session_factory() as session:
+            row = (
+                await session.execute(
+                    select(clock.c.sequence, clock.c.epoch).where(clock.c.id == 1)
+                )
+            ).one_or_none()
+        sequence, epoch = _clock_values(row)
+        return FeedHead(epoch=epoch, sequence=sequence)
+
     async def health_check(self) -> bool:
         started = time.perf_counter()
         async with self.session_factory() as session:
             backend = session.get_bind().dialect.name
             outcome = "ok"
             try:
+                # Healthy only when the gateway can serve: lock row and epoch set.
                 healthy = (
-                    await session.scalar(select(clock.c.id).where(clock.c.id == 1)) == 1
+                    await session.scalar(select(clock.c.epoch).where(clock.c.id == 1))
+                    is not None
                 )
                 if not healthy:
                     outcome = "error"
@@ -617,8 +709,12 @@ class _Transaction:
         session: AsyncSession,
         bindings: Mapping[str, SQLAlchemyBinding],
         sequence: int,
+        epoch: str,
     ):
         self.session, self.bindings, self.sequence = session, bindings, sequence
+        self.epoch = epoch
+        self.high_water = sequence
+        """Latest committed sequence when this transaction took the lock."""
 
     async def get_result(self, mutation_id: UUID) -> MutationResult | None:
         result = await self.session.scalar(
@@ -707,6 +803,7 @@ class _Transaction:
                 payload=mutation.payload,
                 version=version,
                 created_at=datetime.now(UTC),
+                epoch=self.epoch,
             )
         )
         await self.session.execute(
@@ -745,6 +842,7 @@ class _Transaction:
                 payload=payload,
                 version=version,
                 created_at=datetime.now(UTC),
+                epoch=self.epoch,
             )
         )
         await self.session.execute(

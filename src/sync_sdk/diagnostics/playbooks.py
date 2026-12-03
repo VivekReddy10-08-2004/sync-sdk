@@ -57,16 +57,24 @@ def _any(*checks: Callable[[Incident], bool]) -> Callable[[Incident], bool]:
     return lambda incident: any(check(incident) for check in checks)
 
 
-# SDK tables missing entirely, as SQLite, PostgreSQL, and MySQL report it.
+# SDK tables missing entirely, or created before epochs (no epoch column), as
+# SQLite, PostgreSQL, and MySQL report it.
 _MISSING_SDK_TABLE = re.compile(
     r"no such table: (?:\w+\.)?sync_\w+"
     r"|relation \"(?:\w+\.)?sync_\w+\" does not exist"
     r"|Table '(?:\w+\.)?sync_\w+' doesn't exist"
+    r"|no such column: (?:\w+\.)?sync_\w+\.epoch"
+    r"|column (?:\w+\.)?sync_\w+\.epoch does not exist"
+    r"|Unknown column '(?:\w+\.)?sync_\w+\.epoch'"
 )
 
 
 def _missing_sdk_table(incident: Incident) -> bool:
     return _MISSING_SDK_TABLE.search(incident.error_message) is not None
+
+
+def _error_type(name: str) -> Callable[[Incident], bool]:
+    return lambda incident: incident.error_type.rsplit(".", 1)[-1] == name
 
 
 def _http(*statuses: int) -> Callable[[Incident], bool]:
@@ -85,8 +93,8 @@ DEFAULT_PLAYBOOKS: tuple[Playbook, ...] = (
             _missing_sdk_table,
         ),
         cause=(
-            "The gateway database has no SDK metadata (tables, clock row, or "
-            "clock document)."
+            "The gateway database has no SDK metadata (tables, clock row, clock "
+            "document, or database epoch)."
         ),
         next_steps=(
             (
@@ -97,6 +105,31 @@ DEFAULT_PLAYBOOKS: tuple[Playbook, ...] = (
             "If you manage schema with Alembic, run `alembic upgrade head`.",
         ),
         impact="Every gateway batch fails until the metadata exists.",
+    ),
+    Playbook(
+        id="history-diverged",
+        matches=_error_type("RecoveryRequired"),
+        cause=(
+            "The gateway's history no longer matches this client's checkpoint: "
+            "its database was restored or replaced (a new epoch, or a cursor "
+            "beyond the latest committed change)."
+        ),
+        next_steps=(
+            (
+                "Confirm with the gateway operator whether the database was "
+                "restored, and to which point."
+            ),
+            (
+                "Do not delete the local database: it holds pending mutations "
+                "that may need to be reconciled against the restored server."
+            ),
+            "Follow the client recovery procedure in docs/restores.md.",
+        ),
+        impact=(
+            "Sync is stopped and stays stopped across restarts. Pending "
+            "mutations, local records, and the cursor are kept unchanged."
+        ),
+        references=(f"{_DOCS}/restores.md",),
     ),
     Playbook(
         id="client-id-mismatch",

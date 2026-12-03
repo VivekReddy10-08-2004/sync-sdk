@@ -1,10 +1,34 @@
 """Wire contracts shared by the SDK and gateway."""
 
+import re
 from datetime import datetime
-from typing import Any, Literal
-from uuid import UUID
+from typing import Annotated, Any, Final, Literal
+from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+_EPOCH_PATTERN: Final = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+
+
+def validate_epoch(epoch: str) -> str:
+    """Return ``epoch`` if it is a valid database epoch, else raise ``ValueError``.
+
+    An epoch is an opaque label of 1 to 64 letters, digits, ``.``, ``_``,
+    ``:``, or ``-``, so it is safe in URLs, headers, and logs.
+    """
+    if not isinstance(epoch, str) or _EPOCH_PATTERN.fullmatch(epoch) is None:
+        raise ValueError(
+            "An epoch must be 1-64 characters of letters, digits, '.', '_', ':', or '-'"
+        )
+    return epoch
+
+
+def new_epoch() -> str:
+    """A fresh, random database epoch."""
+    return uuid4().hex
+
+
+Epoch = Annotated[str, AfterValidator(validate_epoch)]
 
 
 class Mutation(BaseModel):
@@ -33,9 +57,19 @@ class Change(BaseModel):
     payload: dict[str, Any]
     version: int
     created_at: datetime
+    epoch: Epoch | None = None
+    """Database epoch the change was committed under; ``None`` before epochs."""
 
 
 class ChangeBatch(BaseModel):
     cursor: int
     has_more: bool
     changes: list[Change]
+    epoch: Epoch | None = None
+    """The gateway database's current epoch. ``None`` from servers without epochs.
+
+    It stays the same across restarts and changes only when an operator
+    rotates it, which must happen after every restore from a backup.
+    """
+    high_water: int | None = Field(default=None, ge=0)
+    """The latest committed change sequence when the page was read."""
