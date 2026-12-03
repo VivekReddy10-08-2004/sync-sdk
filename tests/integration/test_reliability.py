@@ -243,6 +243,135 @@ store.apply_page(ChangeBatch.model_validate_json(open(sys.argv[2]).read()))
         assert len((await client.get("/v1/sync/changes")).json()["changes"]) == 1
 
 
+async def test_process_crashes_preserve_enqueue_and_dispatch_boundaries(tmp_path):
+    path = tmp_path / "crash.db"
+    async with httpx.AsyncClient() as unused_http:
+        with SQLiteStore(path, client_id="a") as store:
+            parent = enqueue(SyncClient(store, unused_http), "parent")
+
+    child_id = "11111111-1111-4111-8111-111111111111"
+    crash_during_enqueue = """
+import os, sys
+from datetime import UTC, datetime
+from uuid import UUID
+from sync_sdk import Mutation, SQLiteStore
+store = SQLiteStore(sys.argv[1], client_id='a')
+store.db.create_function('crash', 0, lambda: os._exit(31))
+store.db.execute('''CREATE TEMP TRIGGER crash_dependency
+BEFORE INSERT ON outbox_dependencies BEGIN SELECT crash(); END''')
+item = Mutation(mutation_id=UUID(sys.argv[2]), client_id='a', entity='task',
+                entity_id='child', operation='create', created_at=datetime.now(UTC))
+store.enqueue(item, depends_on=[UUID(sys.argv[3])])
+"""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [
+            sys.executable,
+            "-c",
+            crash_during_enqueue,
+            str(path),
+            child_id,
+            str(parent.mutation_id),
+        ],
+        env=os.environ.copy(),
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 31
+    with SQLiteStore(path, client_id="a") as store:
+        assert [item.mutation_id for item in store.pending(10)] == [parent.mutation_id]
+
+    committed_id = "22222222-2222-4222-8222-222222222222"
+    crash_after_commit = """
+import os, sys
+from datetime import UTC, datetime
+from uuid import UUID
+from sync_sdk import Mutation, SQLiteStore
+store = SQLiteStore(sys.argv[1], client_id='a')
+item = Mutation(mutation_id=UUID(sys.argv[2]), client_id='a', entity='task',
+                entity_id='committed', operation='create', created_at=datetime.now(UTC))
+store.enqueue(item)
+os._exit(32)
+"""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", crash_after_commit, str(path), committed_id],
+        env=os.environ.copy(),
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 32
+
+    crash_after_dispatch = """
+import os, sys
+from uuid import UUID
+from sync_sdk import SQLiteStore
+store = SQLiteStore(sys.argv[1], client_id='a')
+store.mark_dispatched([UUID(sys.argv[2])])
+os._exit(33)
+"""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", crash_after_dispatch, str(path), committed_id],
+        env=os.environ.copy(),
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 33
+    with SQLiteStore(path, client_id="a") as store:
+        diagnostic = next(
+            item
+            for item in store.diagnostics()
+            if str(item.mutation_id) == committed_id
+        )
+        assert diagnostic.status == "pending"
+        assert diagnostic.dispatch_count == 1
+
+
+async def test_process_crash_during_acknowledgement_rolls_back_all_results(tmp_path):
+    path = tmp_path / "ack-crash.db"
+    async with httpx.AsyncClient() as unused_http:
+        with SQLiteStore(path, client_id="a") as store:
+            sdk = SyncClient(store, unused_http)
+            first = enqueue(sdk, "first")
+            second = enqueue(sdk, "second")
+
+    script = """
+import os, sys
+from uuid import UUID
+from sync_sdk import MutationResult, SQLiteStore
+store = SQLiteStore(sys.argv[1], client_id='a')
+store.db.create_function('crash', 0, lambda: os._exit(34))
+store.db.execute('''CREATE TEMP TRIGGER crash_ack AFTER UPDATE OF status ON outbox
+WHEN NEW.status = 'applied' BEGIN SELECT crash(); END''')
+store.acknowledge([
+    MutationResult(mutation_id=UUID(sys.argv[2]), status='applied', server_version=1),
+    MutationResult(mutation_id=UUID(sys.argv[3]), status='applied', server_version=1),
+])
+"""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(path),
+            str(first.mutation_id),
+            str(second.mutation_id),
+        ],
+        env=os.environ.copy(),
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 34
+    with SQLiteStore(path, client_id="a") as store:
+        assert not store.results()
+        assert {item.mutation_id for item in store.pending(10)} == {
+            first.mutation_id,
+            second.mutation_id,
+        }
+
+
 async def test_bad_ack_does_not_drop_outbox(client, tmp_path):
     async def handle(request):
         await client.post(

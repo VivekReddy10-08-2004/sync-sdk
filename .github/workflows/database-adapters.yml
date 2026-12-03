@@ -136,19 +136,32 @@ jobs:
 
       - name: Start MongoDB replica set
         run: |
-          docker run --detach --name sync-mongodb --publish 27017:27017 \
-            mongo:8.0 --replSet rs0 --bind_ip_all
+          for port in 27017 27018 27019; do
+            docker run --detach --name "sync-mongodb-$port" --network host \
+              mongo:8.0 --replSet rs0 --bind_ip 127.0.0.1 --port "$port"
+          done
           for attempt in $(seq 1 60); do
-            docker exec sync-mongodb mongosh --quiet \
+            docker exec sync-mongodb-27017 mongosh --quiet --port 27017 \
               --eval 'db.adminCommand({ping: 1}).ok' >/dev/null 2>&1 && break
             test "$attempt" -lt 60 || exit 1
             sleep 1
           done
-          docker exec sync-mongodb mongosh --quiet --eval \
-            'rs.initiate({_id: "rs0", members: [{_id: 0, host: "localhost:27017"}]})'
+          docker exec sync-mongodb-27017 mongosh --quiet --port 27017 --eval \
+            'rs.initiate({_id: "rs0", members: [
+              {_id: 0, host: "localhost:27017"},
+              {_id: 1, host: "localhost:27018"},
+              {_id: 2, host: "localhost:27019"}
+            ]})'
           for attempt in $(seq 1 60); do
-            docker exec sync-mongodb mongosh --quiet \
+            docker exec sync-mongodb-27017 mongosh --quiet --port 27017 \
               --eval 'db.hello().isWritablePrimary' | grep -q true && break
+            test "$attempt" -lt 60 || exit 1
+            sleep 1
+          done
+          for attempt in $(seq 1 60); do
+            docker exec sync-mongodb-27017 mongosh --quiet --port 27017 \
+              --eval 'rs.status().members.filter(m => m.stateStr === "SECONDARY").length' \
+              | grep -q 2 && break
             test "$attempt" -lt 60 || exit 1
             sleep 1
           done
@@ -158,14 +171,14 @@ jobs:
 
       - name: Test MongoDB adapter
         env:
-          SYNC_TEST_MONGODB_URL: "mongodb://127.0.0.1:27017/sync_test?replicaSet=rs0&directConnection=true"
+          SYNC_TEST_MONGODB_URL: "mongodb://127.0.0.1:27017,127.0.0.1:27018,127.0.0.1:27019/sync_test?replicaSet=rs0"
         run: >-
           uv run pytest tests/integration/test_mongodb_adapter.py
           -q --junitxml=mongodb-adapter-tests.xml
 
       - name: Benchmark MongoDB throughput
         env:
-          SYNC_TEST_MONGODB_URL: "mongodb://127.0.0.1:27017/sync_test?replicaSet=rs0&directConnection=true"
+          SYNC_TEST_MONGODB_URL: "mongodb://127.0.0.1:27017,127.0.0.1:27018,127.0.0.1:27019/sync_test?replicaSet=rs0"
         run: |
           set -euo pipefail
           for concurrency in 1 2 4 8; do

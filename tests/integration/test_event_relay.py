@@ -168,6 +168,30 @@ async def test_broker_outage_keeps_checkpoint_and_republishes(gateway):
     assert await checkpoints.load("default") == 1
 
 
+async def test_checkpoint_failure_republishes_with_the_same_event_identity(gateway):
+    sync_gateway, _ = gateway
+    await sync_gateway.apply_mutations([mutation("1", title="t", owner_email="e")])
+    publisher = RecordingPublisher()
+
+    class FailingCheckpoint(InMemoryCheckpointStore):
+        async def save(self, relay, cursor):
+            if not getattr(self, "failed", False):
+                self.failed = True
+                raise ConnectionError("checkpoint unavailable")
+            await super().save(relay, cursor)
+
+    checkpoints = FailingCheckpoint()
+    relay = EventRelay(sync_gateway, publisher, checkpoints, RULES)
+    with pytest.raises(ConnectionError, match="checkpoint"):
+        await relay.relay_once()
+    assert await checkpoints.load("default") == 0
+
+    await relay.relay_once()
+    identities = [envelope.event_id for _, envelope in publisher.published]
+    assert identities[0] == identities[1]
+    assert await checkpoints.load("default") == 1
+
+
 async def test_skipped_entities_still_advance_the_checkpoint():
     class Source:
         async def get_changes(self, cursor, limit):

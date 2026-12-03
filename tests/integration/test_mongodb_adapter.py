@@ -11,6 +11,7 @@ import pytest
 pytest.importorskip("pymongo")
 
 from pymongo import AsyncMongoClient
+from pymongo.errors import PyMongoError
 
 from sync_sdk import Mutation, MutationIdentityConflict
 from sync_sdk.adapters.mongodb import MongoDBConfig
@@ -203,6 +204,45 @@ async def test_mongodb_epochs_persist_rotate_and_label_changes():
             await rotate_mongodb_epoch(
                 database, metadata_prefix="sync_test_", epoch=second
             )
+    finally:
+        await client.drop_database(database.name)
+        await client.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("SYNC_TEST_MONGODB_URL"),
+    reason="SYNC_TEST_MONGODB_URL is not configured",
+)
+async def test_majority_feed_survives_primary_stepdown():
+    client = AsyncMongoClient(os.environ["SYNC_TEST_MONGODB_URL"])
+    database = client.get_default_database()
+    config = MongoDBConfig(metadata_prefix="sync_test_")
+    config.register_collection(
+        "tasks", "sync_adapter_test_tasks", fields={"title": "title"}
+    )
+    try:
+        await client.drop_database(database.name)
+        await config.create_collections(database)
+        gateway = config.build(database)
+        await gateway.apply_mutations([mutation("stepdown")])
+        before = await gateway.get_changes(0)
+
+        try:
+            await client.admin.command({"replSetStepDown": 5, "force": True})
+        except PyMongoError:
+            pass  # The old primary normally closes this connection immediately.
+
+        deadline = asyncio.get_running_loop().time() + 30
+        while True:
+            try:
+                after = await gateway.get_changes(0)
+                break
+            except PyMongoError:
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise
+                await asyncio.sleep(0.25)
+        assert after.cursor == before.cursor
+        assert after.changes == before.changes
     finally:
         await client.drop_database(database.name)
         await client.close()
