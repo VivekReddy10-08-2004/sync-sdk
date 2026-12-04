@@ -19,6 +19,12 @@ branches never edit the same note.
 | `reliability-availability` | Reliability hardening, phase 2 | [reliability-availability.md](reliability-availability.md) | `reliability-correctness` | `reliability-correctness` |
 | `reliability-verification` | Reliability hardening, phase 3 | [reliability-verification.md](reliability-verification.md) | `reliability-availability` | `reliability-availability` |
 | `reliability-resources` | Reliability hardening, phase 4 | [reliability-resources.md](reliability-resources.md) | `reliability-verification` | `reliability-verification` |
+| `http-retry-signaling` | Scalability, phase 1 | — | `reliability-resources` | `reliability-resources` |
+| `relay-coordination` | Scalability, phase 2 | [relay-coordination.md](relay-coordination.md) | `http-retry-signaling` | `http-retry-signaling` |
+| `tenant-isolation` | Scalability, phase 3 | [tenant-isolation.md](tenant-isolation.md) | `relay-coordination` | `relay-coordination` |
+| `partitioned-storage` | Scalability, phase 4 | [partitioned-storage.md](partitioned-storage.md) | `tenant-isolation` | `tenant-isolation` |
+| `partitioned-runtime` | Scalability, phases 5–6 | [partitioned-runtime.md](partitioned-runtime.md) | `partitioned-storage` | `partitioned-storage` |
+| `scalability-verification` | Scalability, phase 7 and verification | [scalability-verification.md](scalability-verification.md) | `partitioned-runtime` | `partitioned-runtime` |
 
 A link resolves only on the branch that owns the note, or after that branch
 merges.
@@ -35,6 +41,12 @@ merges.
 8. `reliability-availability`
 9. `reliability-verification`
 10. `reliability-resources`
+11. `http-retry-signaling`
+12. `relay-coordination`
+13. `tenant-isolation`
+14. `partitioned-storage`
+15. `partitioned-runtime`
+16. `scalability-verification`
 
 Files that more than one branch changes, and how to resolve them, are listed in
 each branch's note under **Merge notes**.
