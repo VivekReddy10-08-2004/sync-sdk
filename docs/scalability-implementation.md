@@ -2,8 +2,8 @@
 
 This page records how the "Distributed Coordination and Functional
 Scalability" specification (v2) was implemented, how it was verified, and what
-it means for applications built on Sync SDK. The work is in the
-`tenant-isolation` working tree. It is not committed or merged.
+it means for applications built on Sync SDK. The consolidated work is on
+`release/distributed-scalability`. It has not been merged to `master`.
 
 ## Summary
 
@@ -24,10 +24,10 @@ clients, and relays need no changes.
 | 2. Relay leases with fencing | Already done, gaps closed | Commit `b483f26` added leases. This work added jittered relay retries, stops on permanent errors, and makes lease checks work in either mode. |
 | 3. Tenant isolation | Implemented; local tests pass | Host-provided `SyncContext`, tenant-scoped tables and documents, composite foreign keys. |
 | 4. Global mutation identity | Implemented; local tests pass | Mutation IDs are unique across all tenants. A replay from another tenant is refused without revealing the stored result. |
-| 5. Partitioned storage | Implemented; server backends unverified | SQL: shared/exclusive row locks. MongoDB: transactional partition-clock updates. Change capture routes rows by their tenant column. |
+| 5. Partitioned storage | Implemented; live server tests pass | SQL: shared/exclusive row locks. MongoDB: transactional partition-clock updates. Change capture routes rows by their tenant column. |
 | 6. Partitioned runtime | Implemented; local tests pass | Gateway, FastAPI router, HTTP and direct transports, client, local store, and per-partition Kafka relays. |
 | 7. Admission control and diagnostics | Implemented; local tests pass | Bounded gateway concurrency, lock-wait and refusal metrics. |
-| 8. Verification | Partial | SQLite tests pass, including six independent writer processes. PostgreSQL, MySQL, and MongoDB tests are written but have **not been run** (see [Verification](#verification)). |
+| 8. Verification | Complete | Local and live PostgreSQL, MySQL, and MongoDB suites pass; see [Verification](#verification). |
 
 ## How it works
 
@@ -176,9 +176,9 @@ This is a new deployment, not an in-place upgrade. The steps:
 
 ### Expected effect
 
-- **Design expectation:** throughput can grow with independent tenant writes
-  until database connections, I/O, or CPU become the limit. This has not yet
-  been measured on a server database.
+- **Measured result:** four partitions improved median throughput by 31.3% to
+  43.1% across PostgreSQL, MySQL, and MongoDB in the release workload. This is
+  evidence of concurrency, not a capacity promise.
 - **SQLite** gains nothing. It has one writer per file. Use PostgreSQL,
   MySQL, or MongoDB to get parallel writes.
 - **One hot tenant** does not slow others down, but its own writes are still
@@ -189,33 +189,26 @@ This is a new deployment, not an in-place upgrade. The steps:
 
 ## Verification
 
-`uv run pytest -q` gives 265 passed and 11 skipped. Changed files pass Ruff,
-and `uv run mypy src` is clean. Repository-wide Ruff still reports eight
-pre-existing issues in unchanged application and migration files.
+The full local suite passed with 265 tests and 11 environment-specific skips.
+[GitHub Actions run 47440481839](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47440481839)
+then verified clean PostgreSQL 16, MySQL 8.4, and MongoDB 8.0 services:
 
-| Test | SQLite | PostgreSQL / MySQL | MongoDB |
-| --- | --- | --- | --- |
-| `test_partitioned_sync.py`: isolation, trust boundary, global identity, duplicate-ID race, per-partition order, foreign keys, registry, mode exclusion, rotation, capture routing, admission, HTTP, direct transport, atomic scope adoption, per-partition relays | Pass (16) | Written, not run | — |
-| Partition A held open while partition B commits; rotation waits for writes in flight | Skipped (one writer) | Written, not run | — |
-| `test_multiprocess_gateways.py`: six independent gateway processes, four tenants, one contested mutation ID | Pass | Written, not run | Written, not run |
-| `test_mongodb_adapter.py::test_mongodb_tenant_partitions` | — | — | Written, not run |
+- SQL: 42 passed and 3 expected skips.
+- MongoDB: 7 passed and no skips.
+- All 18 benchmark runs passed their row and feed audits with zero failed
+  mutations and zero transaction retries.
 
-The live tests run when `SYNC_TEST_POSTGRES_URL`, `SYNC_TEST_MYSQL_URL`, or
-`SYNC_TEST_MONGODB_URL` is set. MongoDB needs a replica set. **Until they
-run, the parallel-write claims for server databases and the whole MongoDB
-partitioned path are unverified.**
+The repeated equivalent workload produced these median results:
 
-### Benchmark
+| Backend | Single partition | Four partitions | Change |
+| --- | ---: | ---: | ---: |
+| PostgreSQL 16 | 272.72 mutations/s | 390.24 mutations/s | +43.1% |
+| MySQL 8.4 | 251.70 mutations/s | 357.90 mutations/s | +42.2% |
+| MongoDB 8.0 | 353.67 mutations/s | 464.51 mutations/s | +31.3% |
 
-`benchmarks/sync_throughput.py` has two new options:
-
-- `--partitions N` spreads the workload over N tenants;
-- `--hot-share F` sends a fraction F of batches to one tenant.
-
-The correctness audit checks every partition's feed. A SQLite smoke run of
-400 mutations passed in both modes at about 85–89 mutations per second, as
-expected for one writer. No server-database numbers have been measured yet,
-so this page makes no throughput claim.
+See the [release-readiness report](releases/distributed-scalability.md) for
+the exact workload, latency medians, compatibility guarantees, limitations,
+and deferred issue links.
 
 ## Not implemented
 

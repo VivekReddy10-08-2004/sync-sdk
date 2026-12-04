@@ -1,5 +1,11 @@
 # Testing and verification report
 
+## Unreleased distributed scalability verification
+
+On December 4, 2026, [GitHub Actions run 47440481839](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47440481839) ran clean PostgreSQL 16, MySQL 8.4, and MongoDB 8.0 services. The SQL job passed 42 tests with 3 expected environment/backend skips; the MongoDB job passed 7 tests without skips. The suites cover adapter contracts, tenant isolation, partition ordering, epoch rotation, change capture, primary stepdown, and independent gateway processes.
+
+The same run executed three equivalent single-partition and four-partition benchmark repetitions per backend. All 18 correctness audits passed with zero failed mutations and zero transaction retries. Median throughput changed from 272.72 to 390.24 mutations/s on PostgreSQL, 251.70 to 357.90 on MySQL, and 353.67 to 464.51 on MongoDB. See the [release-readiness report](docs/releases/distributed-scalability.md) for workload details, latency, compatibility, and limitations.
+
 ## Release
 
 - Distribution: `offline-sync-sdk`
@@ -37,7 +43,7 @@ worked, and the installed version was `0.2.0`.
 | MongoDB | 8.0 CI target | PyMongo async | Passed in CI; local run skipped |
 
 The GitHub Actions database workflow is set to run PostgreSQL 16, MySQL 8.4, and
-MongoDB 8.0 as a single-node replica set. It starts clean database services for
+MongoDB 8.0 as a three-member replica set. It starts clean database services for
 every run.
 
 The same adapter contract runs against each database. The application table and
@@ -232,7 +238,7 @@ The workflow at `.github/workflows/database-adapters.yml`:
 1. Starts PostgreSQL, MySQL, and MongoDB.
 2. Installs the locked project dependencies.
 3. Runs the live database contract.
-4. Benchmarks PostgreSQL, MySQL, and MongoDB at concurrency 1, 2, 4, and 8.
+4. Benchmarks equivalent single-partition and four-partition workloads three times on each backend.
 5. Creates JSON timing and benchmark reports.
 6. Creates a JUnit test report.
 7. Adds the JSON reports to the GitHub Actions summary.
