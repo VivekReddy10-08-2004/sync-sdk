@@ -21,11 +21,13 @@ from sync_sdk import (
     Mutation,
     MutationIdentity,
     MutationIdentityConflict,
+    RetryableError,
     SQLiteStore,
     SyncClient,
     SyncGateway,
 )
 from sync_sdk.adapters.direct import DirectTransport
+from sync_sdk.adapters.http import HTTPTransport
 from sync_sdk.adapters.sqlalchemy import (
     SQLAlchemyStore,
     TableBinding,
@@ -177,9 +179,7 @@ def test_mutation_fingerprint_is_canonical_and_semantic():
     reordered = original.model_copy(
         update={"payload": {"nested": {"a": 1, "b": 2}, "title": "hello"}}
     )
-    later = original.model_copy(
-        update={"created_at": datetime(2030, 1, 1, tzinfo=UTC)}
-    )
+    later = original.model_copy(update={"created_at": datetime(2030, 1, 1, tzinfo=UTC)})
 
     assert mutation_fingerprint(original) == mutation_fingerprint(reordered)
     assert mutation_fingerprint(original) == mutation_fingerprint(later)
@@ -349,6 +349,61 @@ async def test_embedded_and_http_integrations_share_pipeline(backend, tmp_path):
         assert (await sdk.sync_once()).pulled == 1
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("post", "/v1/sync/mutations"), ("get", "/v1/sync/changes")],
+)
+async def test_http_preserves_retryable_gateway_hint(method, path):
+    class ContendedGateway:
+        async def apply_mutations(self, mutations):
+            raise RetryableError("internal database detail", retry_after=0.1)
+
+        async def get_changes(self, cursor, limit):
+            raise RetryableError("internal database detail", retry_after=0.1)
+
+    application = FastAPI()
+    application.include_router(create_sync_router(lambda: ContendedGateway()))
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as http:
+        kwargs = (
+            {"json": [mutation().model_dump(mode="json")]} if method == "post" else {}
+        )
+        response = await getattr(http, method)(path, **kwargs)
+        transport = HTTPTransport(http)
+        with pytest.raises(RetryableError) as caught:
+            if method == "post":
+                await transport.push([mutation()])
+            else:
+                await transport.pull(0, 100)
+
+    assert caught.value.retry_after == 1
+
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "1"
+    assert response.json() == {"detail": {"code": "retryable_error"}}
+    assert "database" not in response.text
+
+
+@pytest.mark.parametrize("hint", [-1, float("inf"), float("nan"), "later", True])
+async def test_http_omits_invalid_retry_hint(hint):
+    class ContendedGateway:
+        async def apply_mutations(self, mutations):
+            raise RetryableError("busy", retry_after=hint)
+
+    application = FastAPI()
+    application.include_router(create_sync_router(lambda: ContendedGateway()))
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as http:
+        response = await http.post(
+            "/v1/sync/mutations", json=[mutation().model_dump(mode="json")]
+        )
+
+    assert response.status_code == 503
+    assert "Retry-After" not in response.headers
+
+
 async def test_gateway_rejects_oversized_batch_before_opening_transaction(backend):
     gateway, store, _ = backend
     original_transaction = store.transaction
@@ -386,6 +441,7 @@ async def test_http_rejects_oversized_count_and_body(backend):
     async with AsyncClient(
         transport=ASGITransport(app=body_application), base_url="http://test"
     ) as http:
+
         async def chunks():
             yield b"["
             yield b" " * 1024
