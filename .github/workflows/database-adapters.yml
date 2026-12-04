@@ -51,45 +51,53 @@ jobs:
       - name: Install test dependencies
         run: uv sync --locked --group dev --extra postgres --extra mysql
 
-      - name: Test adapters and collect metrics
+      - name: Test SQL adapters, partitioning, and multi-process coordination
         env:
           SYNC_TEST_POSTGRES_URL: postgresql+asyncpg://sync:sync@127.0.0.1:5432/sync_test
           SYNC_TEST_MYSQL_URL: mysql+asyncmy://sync:sync@127.0.0.1:3306/sync_test
           SYNC_TEST_METRICS_PATH: database-adapter-metrics.json
         run: >-
           uv run pytest tests/integration/test_sql_database_adapters.py
+          tests/integration/test_partitioned_sync.py
+          tests/integration/test_multiprocess_gateways.py
           -q -s --junitxml=database-adapter-tests.xml
 
-      - name: Benchmark PostgreSQL throughput
+      - name: Benchmark PostgreSQL single and four-partition throughput
         env:
           SYNC_TEST_POSTGRES_URL: postgresql+asyncpg://sync:sync@127.0.0.1:5432/sync_test
         run: |
           set -euo pipefail
-          for concurrency in 1 2 4 8; do
-            uv run python benchmarks/sync_throughput.py \
-              --database-url "$SYNC_TEST_POSTGRES_URL" \
-              --mutations 1000 \
-              --warmup 100 \
-              --batch-size 100 \
-              --concurrency "$concurrency" \
-              --fail-on-errors \
-              --output "benchmark-postgresql-c${concurrency}.json"
+          for repeat in 1 2 3; do
+            for partitions in 0 4; do
+              uv run python benchmarks/sync_throughput.py \
+                --database-url "$SYNC_TEST_POSTGRES_URL" \
+                --mutations 1000 \
+                --warmup 100 \
+                --batch-size 100 \
+                --concurrency 8 \
+                --partitions "$partitions" \
+                --fail-on-errors \
+                --output "benchmark-postgresql-p${partitions}-r${repeat}.json"
+            done
           done
 
-      - name: Benchmark MySQL throughput
+      - name: Benchmark MySQL single and four-partition throughput
         env:
           SYNC_TEST_MYSQL_URL: mysql+asyncmy://sync:sync@127.0.0.1:3306/sync_test
         run: |
           set -euo pipefail
-          for concurrency in 1 2 4 8; do
-            uv run python benchmarks/sync_throughput.py \
-              --database-url "$SYNC_TEST_MYSQL_URL" \
-              --mutations 1000 \
-              --warmup 100 \
-              --batch-size 100 \
-              --concurrency "$concurrency" \
-              --fail-on-errors \
-              --output "benchmark-mysql-c${concurrency}.json"
+          for repeat in 1 2 3; do
+            for partitions in 0 4; do
+              uv run python benchmarks/sync_throughput.py \
+                --database-url "$SYNC_TEST_MYSQL_URL" \
+                --mutations 1000 \
+                --warmup 100 \
+                --batch-size 100 \
+                --concurrency 8 \
+                --partitions "$partitions" \
+                --fail-on-errors \
+                --output "benchmark-mysql-p${partitions}-r${repeat}.json"
+            done
           done
 
       - name: Show metric report
@@ -103,7 +111,7 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-          for report in benchmark-*-c*.json; do
+          for report in benchmark-*-p*-r*.json; do
             if test -f "$report"; then
               {
                 echo "## $report"
@@ -122,7 +130,7 @@ jobs:
           path: |
             database-adapter-metrics.json
             database-adapter-tests.xml
-            benchmark-*-c*.json
+            benchmark-*-p*-r*.json
           if-no-files-found: ignore
 
   live-mongodb:
@@ -169,33 +177,37 @@ jobs:
       - name: Install test dependencies
         run: uv sync --locked --group dev --extra mongodb
 
-      - name: Test MongoDB adapter
+      - name: Test MongoDB adapter and multi-process coordination
         env:
           SYNC_TEST_MONGODB_URL: "mongodb://127.0.0.1:27017,127.0.0.1:27018,127.0.0.1:27019/sync_test?replicaSet=rs0"
         run: >-
           uv run pytest tests/integration/test_mongodb_adapter.py
+          tests/integration/test_multiprocess_gateways.py
           -q --junitxml=mongodb-adapter-tests.xml
 
-      - name: Benchmark MongoDB throughput
+      - name: Benchmark MongoDB single and four-partition throughput
         env:
           SYNC_TEST_MONGODB_URL: "mongodb://127.0.0.1:27017,127.0.0.1:27018,127.0.0.1:27019/sync_test?replicaSet=rs0"
         run: |
           set -euo pipefail
-          for concurrency in 1 2 4 8; do
-            uv run python benchmarks/sync_throughput.py \
-              --mongodb-url "$SYNC_TEST_MONGODB_URL" \
-              --mutations 1000 \
-              --warmup 100 \
-              --batch-size 100 \
-              --concurrency "$concurrency" \
-              --fail-on-errors \
-              --output "benchmark-mongodb-c${concurrency}.json"
+          for repeat in 1 2 3; do
+            for partitions in 0 4; do
+              uv run python benchmarks/sync_throughput.py \
+                --mongodb-url "$SYNC_TEST_MONGODB_URL" \
+                --mutations 1000 \
+                --warmup 100 \
+                --batch-size 100 \
+                --concurrency 8 \
+                --partitions "$partitions" \
+                --fail-on-errors \
+                --output "benchmark-mongodb-p${partitions}-r${repeat}.json"
+            done
           done
 
       - name: Show MongoDB benchmark reports
         if: always()
         run: |
-          for report in benchmark-mongodb-c*.json; do
+          for report in benchmark-mongodb-p*-r*.json; do
             if test -f "$report"; then
               {
                 echo "## $report"
@@ -213,5 +225,5 @@ jobs:
           name: mongodb-adapter-report
           path: |
             mongodb-adapter-tests.xml
-            benchmark-mongodb-c*.json
+            benchmark-mongodb-p*-r*.json
           if-no-files-found: ignore
