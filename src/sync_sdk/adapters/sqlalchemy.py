@@ -1,9 +1,11 @@
 """SQLAlchemy adapter for developer-owned tables and SDK-owned sync metadata.
 
-All participating tables must use the same transactional database. A singleton
-metadata row serializes gateway writes, including sequence allocation, so a pull
-cursor can never skip a late-committing change. This prioritizes correctness over
-write throughput. Schema initialization is an explicit application/setup action.
+All participating tables must use the same transactional database. In the default
+single-partition mode a singleton metadata row serializes gateway writes,
+including sequence allocation, so a pull cursor can never skip a late-committing
+change. In partitioned mode each tenant partition has its own clock row, so writes
+to different partitions run concurrently while each partition's feed stays in
+commit order. Schema initialization is an explicit application/setup action.
 """
 
 import asyncio
@@ -16,7 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import (
@@ -35,9 +37,10 @@ from sqlalchemy import (
     inspect,
     select,
     text,
+    true,
     update,
 )
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ..events.ports import (
@@ -45,6 +48,7 @@ from ..events.ports import (
     CoordinatedRelayCheckpointStore,
     RelayLease,
     RelayOwnershipLost,
+    checkpoint_key,
 )
 from ..models import (
     MUTATION_FINGERPRINT_VERSION,
@@ -55,8 +59,16 @@ from ..models import (
     mutation_fingerprint,
     new_epoch,
     validate_epoch,
+    validate_partition_id,
 )
-from ..ports import FeedHead, MutationIdentity, MutationRejected, RetryableError
+from ..ports import (
+    FeedHead,
+    MutationIdentity,
+    MutationRejected,
+    PartitionRef,
+    RetryableError,
+    TenantAuthorizationError,
+)
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
 sync_metadata = MetaData()
@@ -83,6 +95,8 @@ processed = Table(
     Column("client_id", String(191), nullable=False),
     Column("fingerprint_version", Integer, nullable=True),
     Column("fingerprint", String(64), nullable=True),
+    # Tenant that executed the mutation; NULL in single-partition mode.
+    Column("tenant_id", String(191), nullable=True),
     Column("result", JSON, nullable=False),
     Column("processed_at", DateTime(timezone=True), nullable=False),
 )
@@ -132,15 +146,77 @@ relay_leases = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 
+# Partitioned mode. These tables stay empty in single-partition databases, and
+# a partitioned database has no ``sync_clock`` row, so a single-partition
+# gateway (of any version) refuses to write to it.
+layout = Table(
+    "sync_layout",
+    sync_metadata,
+    Column("id", Integer, primary_key=True),
+    Column("epoch", String(64), nullable=False),
+    Column("layout_version", Integer, nullable=False),
+    Column("max_partitions", Integer, nullable=False),
+)
+partitions = Table(
+    "sync_partitions",
+    sync_metadata,
+    Column("partition_id", String(64), primary_key=True),
+    Column("tenant_id", String(191), nullable=False, unique=True),
+    Column("layout_version", Integer, nullable=False),
+    Column("sequence", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+partition_versions = Table(
+    "sync_partition_versions",
+    sync_metadata,
+    Column("partition_id", String(64), primary_key=True),
+    Column("entity", String(191), primary_key=True),
+    Column("entity_id", String(191), primary_key=True),
+    Column("version", Integer, nullable=False),
+)
+partition_changes = Table(
+    "sync_partition_change_log",
+    sync_metadata,
+    Column("partition_id", String(64), primary_key=True),
+    Column("sequence", Integer, primary_key=True, autoincrement=False),
+    Column("entity", String(191), nullable=False),
+    Column("entity_id", String(191), nullable=False),
+    Column("operation", String(16), nullable=False),
+    Column("payload", JSON, nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("epoch", String(64), nullable=False),
+)
+partition_capture_checkpoints = Table(
+    "sync_partition_capture_checkpoints",
+    sync_metadata,
+    Column("partition_id", String(64), primary_key=True),
+    Column("entity", String(191), primary_key=True),
+    Column("scanned_at", DateTime(timezone=True), nullable=False),
+)
+partition_captured_rows = Table(
+    "sync_partition_captured_rows",
+    sync_metadata,
+    Column("partition_id", String(64), primary_key=True),
+    Column("entity", String(191), primary_key=True),
+    Column("entity_id", String(191), primary_key=True),
+    Column("payload", JSON, nullable=False),
+)
+
 _UPGRADE_COLUMNS = (
     (clock, "epoch"),
     (changes, "epoch"),
     (processed, "fingerprint_version"),
     (processed, "fingerprint"),
+    (processed, "tenant_id"),
 )
 _METADATA_NOT_INITIALIZED = (
     "Sync metadata is not initialized: run initialize_sync_metadata(engine) or "
     "the SDK migrations before serving traffic"
+)
+_LAYOUT_NOT_INITIALIZED = (
+    "Partitioned sync metadata is not initialized: run "
+    "initialize_sync_metadata(engine, partitioned=True) before serving traffic"
 )
 
 _TRANSIENT_SQLSTATES = frozenset({"40001", "40P01"})
@@ -180,7 +256,12 @@ def _add_missing_metadata_columns(connection: Any) -> None:
         )
 
 
-async def initialize_sync_metadata(engine: AsyncEngine) -> None:
+async def initialize_sync_metadata(
+    engine: AsyncEngine,
+    *,
+    partitioned: bool = False,
+    max_partitions: int = 1024,
+) -> None:
     """Create or upgrade only SDK tables and the lock row. Run before serving.
 
     Safe to run on every deployment. It creates missing SDK tables, adds the
@@ -189,11 +270,45 @@ async def initialize_sync_metadata(engine: AsyncEngine) -> None:
     (use ``rotate_sync_epoch`` after a restore) and never creates or alters
     business tables. Production applications may include ``sync_metadata``
     in their own migrations instead.
+
+    ``partitioned=True`` prepares a new database for partitioned mode: it
+    creates the layout row (epoch, layout version 1, and the registry bound
+    ``max_partitions``) instead of the single-partition clock. A database
+    never changes mode: initializing a database that already has the other
+    mode's metadata raises ``ValueError`` and changes nothing.
     """
+    if isinstance(max_partitions, bool) or max_partitions < 1:
+        raise ValueError("max_partitions must be a positive integer")
     async with engine.begin() as connection:
         await connection.run_sync(sync_metadata.create_all)
         await connection.run_sync(_add_missing_metadata_columns)
-        if (await connection.scalar(select(clock.c.id).where(clock.c.id == 1))) is None:
+        has_clock = (
+            await connection.scalar(select(clock.c.id).where(clock.c.id == 1))
+        ) is not None
+        has_layout = (
+            await connection.scalar(select(layout.c.id).where(layout.c.id == 1))
+        ) is not None
+        if partitioned:
+            if has_clock:
+                raise ValueError(
+                    "This database already holds a single-partition history; "
+                    "partitioned mode is supported only for new databases"
+                )
+            if not has_layout:
+                await connection.execute(
+                    insert(layout).values(
+                        id=1,
+                        epoch=new_epoch(),
+                        layout_version=1,
+                        max_partitions=max_partitions,
+                    )
+                )
+            return
+        if has_layout:
+            raise ValueError(
+                "This database is partitioned; initialize it with partitioned=True"
+            )
+        if not has_clock:
             await connection.execute(
                 insert(clock).values(id=1, sequence=0, epoch=new_epoch())
             )
@@ -205,19 +320,130 @@ async def initialize_sync_metadata(engine: AsyncEngine) -> None:
             )
 
 
+async def _begin_write(session: AsyncSession) -> None:
+    # SQLite has no row locks: take the database write lock up front instead.
+    if session.get_bind().dialect.name == "sqlite":
+        await session.execute(text("BEGIN IMMEDIATE"))
+
+
+async def _lock_layout(session: AsyncSession, *, exclusive: bool) -> Any:
+    """Lock the layout row: shared for writes, exclusive for rotation/provisioning.
+
+    Returns the row, or ``None`` in a single-partition database. Lock order is
+    always layout, then partition, then business rows.
+    """
+    return (
+        await session.execute(
+            select(layout.c.epoch, layout.c.layout_version, layout.c.max_partitions)
+            .where(layout.c.id == 1)
+            .with_for_update(read=not exclusive)
+        )
+    ).one_or_none()
+
+
+async def _lock_partition(
+    session: AsyncSession, partition_id: str, tenant_id: str | None = None
+) -> tuple[int, str, int]:
+    """Take a partition's write lock; return its sequence, the epoch, and layout.
+
+    The layout row is locked in shared mode first, so an epoch rotation (which
+    locks it exclusively) waits for in-flight partition writes, and writes to
+    different partitions never wait for each other.
+    """
+    await _begin_write(session)
+    head = await _lock_layout(session, exclusive=False)
+    if head is None:
+        raise RuntimeError(_LAYOUT_NOT_INITIALIZED)
+    query = (
+        select(partitions.c.sequence)
+        .where(partitions.c.partition_id == partition_id)
+        .with_for_update()
+    )
+    if tenant_id is not None:
+        query = query.where(partitions.c.tenant_id == tenant_id)
+    sequence = await session.scalar(query)
+    if sequence is None:
+        raise TenantAuthorizationError("The tenant has no provisioned partition")
+    return int(sequence), head.epoch, int(head.layout_version)
+
+
+async def provision_partition(
+    engine: AsyncEngine, tenant_id: str, *, partition_id: str | None = None
+) -> PartitionRef:
+    """Explicitly give a tenant its partition, and return it.
+
+    Idempotent: an already provisioned tenant gets its existing partition, and
+    a partition is never reassigned or reused. Takes the layout lock
+    exclusively, so it cannot interleave with an epoch rotation. Refuses when
+    the registry already holds ``max_partitions`` partitions. ``partition_id``
+    defaults to a random opaque ID, which keeps tenant names out of event IDs
+    and client checkpoints.
+    """
+    if not isinstance(tenant_id, str) or not 1 <= len(tenant_id) <= 191:
+        raise ValueError("tenant_id must contain 1 to 191 characters")
+    requested = validate_partition_id(partition_id or f"p{uuid4().hex}")
+    async with AsyncSession(engine) as session, session.begin():
+        await _begin_write(session)
+        head = await _lock_layout(session, exclusive=True)
+        if head is None:
+            raise RuntimeError(_LAYOUT_NOT_INITIALIZED)
+        existing = (
+            await session.execute(
+                select(partitions.c.partition_id, partitions.c.layout_version).where(
+                    partitions.c.tenant_id == tenant_id
+                )
+            )
+        ).one_or_none()
+        if existing is not None:
+            if partition_id is not None and existing.partition_id != partition_id:
+                raise ValueError("The tenant already has a different partition")
+            return PartitionRef(existing.partition_id, int(existing.layout_version))
+        count = await session.scalar(select(func.count()).select_from(partitions))
+        if int(count or 0) >= int(head.max_partitions):
+            raise ValueError(
+                f"The partition registry is full ({head.max_partitions} partitions)"
+            )
+        if await session.scalar(
+            select(partitions.c.partition_id).where(
+                partitions.c.partition_id == requested
+            )
+        ):
+            raise ValueError("The partition ID is already in use")
+        await session.execute(
+            insert(partitions).values(
+                partition_id=requested,
+                tenant_id=tenant_id,
+                layout_version=int(head.layout_version),
+                sequence=0,
+                created_at=datetime.now(UTC),
+            )
+        )
+        return PartitionRef(requested, int(head.layout_version))
+
+
 async def rotate_sync_epoch(engine: AsyncEngine, *, epoch: str | None = None) -> str:
     """Give the database a new epoch and return it.
 
     Run this after restoring the database from a backup or snapshot, and
     before any gateway, relay, or capture worker serves it again. Clients
     that synced with the previous epoch then stop with ``RecoveryRequired``
-    instead of silently diverging. It takes the gateway write lock, so it
-    waits for in-flight batches. ``epoch`` defaults to a random value; a
-    given one must be valid and differ from the current epoch.
+    instead of silently diverging. It takes the gateway write lock (in
+    partitioned mode, the layout lock exclusively), so it waits for in-flight
+    batches in every partition. ``epoch`` defaults to a random value; a given
+    one must be valid and differ from the current epoch.
     """
     replacement = new_epoch() if epoch is None else validate_epoch(epoch)
     async with AsyncSession(engine) as session, session.begin():
-        _, current = await _lock_clock(session)
+        await _begin_write(session)
+        head = await _lock_layout(session, exclusive=True)
+        if head is not None:
+            if head.epoch == replacement:
+                raise ValueError("The new epoch must differ from the current epoch")
+            await session.execute(
+                update(layout).where(layout.c.id == 1).values(epoch=replacement)
+            )
+            return replacement
+        _, current = await _lock_clock(session, begin=False)
         if current == replacement:
             raise ValueError("The new epoch must differ from the current epoch")
         await session.execute(
@@ -227,7 +453,11 @@ async def rotate_sync_epoch(engine: AsyncEngine, *, epoch: str | None = None) ->
 
 
 class SQLAlchemyBinding(Protocol):
-    """Custom entity mapping; MUST use this session and MUST NOT commit."""
+    """Custom entity mapping; MUST use this session and MUST NOT commit.
+
+    In partitioned mode ``write`` is also called with ``tenant_id=`` and must
+    read and write only that tenant's rows.
+    """
 
     async def write(
         self, session: AsyncSession, mutation: Mutation, version: int
@@ -240,6 +470,12 @@ class TableBinding:
     Scalar keys use canonical strings. Composite keys use a canonical JSON object
     of primary-key column names and string values, generated by encode_key().
     Complete mapped payloads are required; nonmapped columns remain untouched.
+
+    ``tenant_column`` makes the table tenant-scoped for partitioned mode. It must
+    be part of the primary key, so two tenants can use the same entity ID. It is
+    filled from the trusted context, never from the payload, and is not part of
+    the wire entity ID. Foreign keys to tables with the same tenant column must
+    include it, so a reference can never cross tenants.
     """
 
     def __init__(
@@ -250,8 +486,24 @@ class TableBinding:
         parse_key: Callable[[str], Any] | None = None,
         key_parsers: Mapping[str, Callable[[str], Any]] | None = None,
         value_decoders: Mapping[str, Callable[[Any], Any]] | None = None,
+        tenant_column: str | None = None,
     ):
-        self.keys = list(table.primary_key.columns)
+        primary_key = list(table.primary_key.columns)
+        self.tenant_column = tenant_column
+        if tenant_column is not None:
+            if tenant_column not in {column.name for column in primary_key}:
+                raise ValueError(
+                    "tenant_column must be part of the table's primary key"
+                )
+            for constraint in table.foreign_key_constraints:
+                local = {element.parent.name for element in constraint.elements}
+                remote = constraint.referred_table
+                if tenant_column in remote.c and tenant_column not in local:
+                    raise ValueError(
+                        f"Foreign key to {remote.name} must include {tenant_column} "
+                        "so references stay within one tenant"
+                    )
+        self.keys = [column for column in primary_key if column.name != tenant_column]
         if not self.keys:
             raise ValueError("A synced table needs a primary key")
         if parse_key is not None and (len(self.keys) != 1 or key_parsers is not None):
@@ -273,6 +525,8 @@ class TableBinding:
         )
         if len(set(self.fields.values())) != len(self.fields):
             raise ValueError("Payload fields must map to distinct columns")
+        if tenant_column is not None and tenant_column in self.fields.values():
+            raise ValueError("The tenant column cannot be a payload field")
         if any(
             column not in table.c or column in names for column in self.fields.values()
         ):
@@ -338,10 +592,27 @@ class TableBinding:
                 "Invalid entity ID; use the binding's encode_key() for canonical keys"
             ) from exc
 
+    def _scoped_keys(self, entity_id: str, tenant_id: str | None) -> dict[str, Any]:
+        keys = self._decode_key(entity_id)
+        if self.tenant_column is None:
+            if tenant_id is not None:
+                raise ValueError("This binding is not tenant-scoped")
+            return keys
+        if tenant_id is None:
+            raise ValueError(
+                "This binding is tenant-scoped; use it with a partitioned store"
+            )
+        return {self.tenant_column: tenant_id, **keys}
+
     async def write(
-        self, session: AsyncSession, mutation: Mutation, version: int
+        self,
+        session: AsyncSession,
+        mutation: Mutation,
+        version: int,
+        *,
+        tenant_id: str | None = None,
     ) -> None:
-        keys = self._decode_key(mutation.entity_id)
+        keys = self._scoped_keys(mutation.entity_id, tenant_id)
         predicate = and_(*(self.table.c[name] == value for name, value in keys.items()))
         if mutation.operation == "delete":
             await session.execute(delete(self.table).where(predicate))
@@ -384,7 +655,7 @@ class TableBinding:
                 .limit(1)
             ) is None:
                 raise MutationRejected("Referenced record does not exist")
-        exists = await session.scalar(select(self.keys[0]).where(predicate))
+        exists = await session.scalar(select(self.keys[0]).where(predicate).limit(1))
         if exists is None:
             await session.execute(insert(self.table).values(row))
         elif values:
@@ -394,15 +665,21 @@ class TableBinding:
         self,
         session: AsyncSession,
         normalize: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        tenant_id: str | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """Read the sync-visible projection used by change capture."""
+        """Read the sync-visible projection used by change capture.
+
+        A tenant-scoped binding reads only ``tenant_id``'s rows.
+        """
         selected = [*self.keys]
         selected.extend(self.table.c[name] for name in self.fields.values())
-        rows = (
-            (await session.execute(select(*selected).order_by(*self.keys)))
-            .mappings()
-            .all()
-        )
+        query = select(*selected).order_by(*self.keys)
+        if self.tenant_column is not None:
+            if tenant_id is None:
+                raise ValueError("A tenant-scoped binding reads one tenant at a time")
+            query = query.where(self.table.c[self.tenant_column] == tenant_id)
+        rows = (await session.execute(query)).mappings().all()
         result: dict[str, dict[str, Any]] = {}
         for row in rows:
             if len(self.keys) == 1:
@@ -416,6 +693,20 @@ class TableBinding:
             result[entity_id] = normalize(payload)
         return result
 
+    async def count_unrouted(self, session: AsyncSession) -> int:
+        """Rows whose tenant has no provisioned partition (not captured yet)."""
+        if self.tenant_column is None:
+            return 0
+        column = self.table.c[self.tenant_column]
+        return int(
+            await session.scalar(
+                select(func.count())
+                .select_from(self.table)
+                .where(column.not_in(select(partitions.c.tenant_id)))
+            )
+            or 0
+        )
+
 
 @dataclass(frozen=True)
 class CaptureReport:
@@ -424,6 +715,8 @@ class CaptureReport:
     scanned_rows: int = 0
     captured_changes: int = 0
     initialized_entities: int = 0
+    unrouted_rows: int = 0
+    """Partitioned mode: rows whose tenant has no partition yet; not captured."""
 
 
 class SQLAlchemyChangeCapture:
@@ -432,6 +725,13 @@ class SQLAlchemyChangeCapture:
     An entity's first scan stores a baseline without publishing its existing rows.
     Later scans publish creates, updates, and deletes. The durable snapshot and feed
     entries are committed together under the same clock lock as gateway writes.
+
+    In partitioned mode each provisioned partition is scanned in its own
+    transaction under that partition's lock, reading only its tenant's rows
+    (routing comes from the row's tenant column, never from a request). Rows of
+    tenants without a partition are counted in ``unrouted_rows`` and left
+    uncaptured, so they are not lost: a later scan after provisioning
+    baselines them. The baseline is per partition and entity.
     """
 
     def __init__(
@@ -439,88 +739,135 @@ class SQLAlchemyChangeCapture:
         session_factory: Callable[[], AsyncSession],
         bindings: Mapping[str, TableBinding],
         normalizers: Mapping[str, Callable[[dict[str, Any]], dict[str, Any]]],
+        *,
+        partitioned: bool = False,
     ):
         self.session_factory = session_factory
         self.bindings = dict(bindings)
         self.normalizers = dict(normalizers)
+        self.partitioned = partitioned
+        if any(
+            (binding.tenant_column is None) == partitioned
+            for binding in self.bindings.values()
+        ):
+            raise ValueError(
+                "Partitioned capture needs tenant-scoped bindings, and "
+                "single-partition capture needs unscoped ones"
+            )
 
     async def capture_once(self) -> CaptureReport:
-        scanned_rows = captured_count = initialized_count = 0
-        async with self.session_factory() as session, session.begin():
-            sequence, epoch = await _lock_clock(session)
-            transaction = _Transaction(session, self.bindings, sequence, epoch)
-            for entity, binding in self.bindings.items():
-                current = await binding.read_rows(session, self.normalizers[entity])
-                scanned_rows += len(current)
-                initialized = await session.scalar(
-                    select(capture_checkpoints.c.entity).where(
-                        capture_checkpoints.c.entity == entity
-                    )
-                )
-                if initialized is None:
-                    await session.execute(
-                        delete(captured_rows).where(captured_rows.c.entity == entity)
-                    )
-                    await self._save_rows(session, entity, current)
-                    await session.execute(
-                        insert(capture_checkpoints).values(
-                            entity=entity, scanned_at=datetime.now(UTC)
-                        )
-                    )
-                    initialized_count += 1
-                    continue
-
-                previous_rows = (
-                    (
-                        await session.execute(
-                            select(
-                                captured_rows.c.entity_id,
-                                captured_rows.c.payload,
-                            ).where(captured_rows.c.entity == entity)
-                        )
-                    )
-                    .mappings()
-                    .all()
-                )
-                previous = {row["entity_id"]: row["payload"] for row in previous_rows}
-                for entity_id in sorted(current.keys() | previous.keys()):
-                    payload = current.get(entity_id)
-                    old_payload = previous.get(entity_id)
-                    if payload is None:
-                        await transaction.append_captured_change(
-                            entity, entity_id, "delete", {}
-                        )
-                        await session.execute(
-                            delete(captured_rows).where(
-                                captured_rows.c.entity == entity,
-                                captured_rows.c.entity_id == entity_id,
-                            )
-                        )
-                    elif old_payload is None:
-                        await transaction.append_captured_change(
-                            entity, entity_id, "create", payload
-                        )
-                        await self._save_row(session, entity, entity_id, payload)
-                    elif payload != old_payload:
-                        await transaction.append_captured_change(
-                            entity, entity_id, "update", payload
-                        )
-                        await session.execute(
-                            update(captured_rows)
-                            .where(
-                                captured_rows.c.entity == entity,
-                                captured_rows.c.entity_id == entity_id,
-                            )
-                            .values(payload=payload)
-                        )
-                    else:
-                        continue
-                    captured_count += 1
+        if not self.partitioned:
+            async with self.session_factory() as session, session.begin():
+                sequence, epoch = await _lock_clock(session)
+                transaction = _Transaction(session, self.bindings, sequence, epoch)
+                return await self._capture(session, transaction)
+        async with self.session_factory() as session:
+            scopes = (
                 await session.execute(
-                    update(capture_checkpoints)
-                    .where(capture_checkpoints.c.entity == entity)
-                    .values(scanned_at=datetime.now(UTC))
+                    select(partitions.c.partition_id, partitions.c.tenant_id).order_by(
+                        partitions.c.partition_id
+                    )
                 )
+            ).all()
+            unrouted = 0
+            for binding in self.bindings.values():
+                unrouted += await binding.count_unrouted(session)
+        total = CaptureReport(unrouted_rows=unrouted)
+        for partition_id, tenant_id in scopes:
+            async with self.session_factory() as session, session.begin():
+                sequence, epoch, _ = await _lock_partition(
+                    session, partition_id, tenant_id
+                )
+                transaction = _Transaction(
+                    session,
+                    self.bindings,
+                    sequence,
+                    epoch,
+                    partition_id=partition_id,
+                    tenant_id=tenant_id,
+                )
+                report = await self._capture(session, transaction)
+            total = CaptureReport(
+                total.scanned_rows + report.scanned_rows,
+                total.captured_changes + report.captured_changes,
+                total.initialized_entities + report.initialized_entities,
+                unrouted,
+            )
+        return total
+
+    async def _capture(
+        self, session: AsyncSession, transaction: "_Transaction"
+    ) -> CaptureReport:
+        scanned_rows = captured_count = initialized_count = 0
+        checkpoints = transaction._capture_checkpoints
+        snapshot = transaction._captured
+        for entity, binding in self.bindings.items():
+            current = await binding.read_rows(
+                session, self.normalizers[entity], tenant_id=transaction.tenant_id
+            )
+            scanned_rows += len(current)
+            initialized = await session.scalar(
+                select(checkpoints.c.entity).where(
+                    transaction._where(checkpoints, entity=entity)
+                )
+            )
+            if initialized is None:
+                await session.execute(
+                    delete(snapshot).where(transaction._where(snapshot, entity=entity))
+                )
+                for baseline_id, baseline in current.items():
+                    await self._save_row(
+                        session, transaction, entity, baseline_id, baseline
+                    )
+                await session.execute(
+                    insert(checkpoints).values(
+                        transaction._row(entity=entity, scanned_at=datetime.now(UTC))
+                    )
+                )
+                initialized_count += 1
+                continue
+
+            previous_rows = (
+                (
+                    await session.execute(
+                        select(snapshot.c.entity_id, snapshot.c.payload).where(
+                            transaction._where(snapshot, entity=entity)
+                        )
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            previous = {row["entity_id"]: row["payload"] for row in previous_rows}
+            for entity_id in sorted(current.keys() | previous.keys()):
+                payload = current.get(entity_id)
+                old_payload = previous.get(entity_id)
+                where = transaction._where(snapshot, entity=entity, entity_id=entity_id)
+                if payload is None:
+                    await transaction.append_captured_change(
+                        entity, entity_id, "delete", {}
+                    )
+                    await session.execute(delete(snapshot).where(where))
+                elif old_payload is None:
+                    await transaction.append_captured_change(
+                        entity, entity_id, "create", payload
+                    )
+                    await self._save_row(session, transaction, entity, entity_id, payload)
+                elif payload != old_payload:
+                    await transaction.append_captured_change(
+                        entity, entity_id, "update", payload
+                    )
+                    await session.execute(
+                        update(snapshot).where(where).values(payload=payload)
+                    )
+                else:
+                    continue
+                captured_count += 1
+            await session.execute(
+                update(checkpoints)
+                .where(transaction._where(checkpoints, entity=entity))
+                .values(scanned_at=datetime.now(UTC))
+            )
         return CaptureReport(scanned_rows, captured_count, initialized_count)
 
     async def run(self, *, interval: float = 1.0) -> None:
@@ -533,23 +880,17 @@ class SQLAlchemyChangeCapture:
 
     @staticmethod
     async def _save_row(
-        session: AsyncSession, entity: str, entity_id: str, payload: dict[str, Any]
+        session: AsyncSession,
+        transaction: "_Transaction",
+        entity: str,
+        entity_id: str,
+        payload: dict[str, Any],
     ) -> None:
         await session.execute(
-            insert(captured_rows).values(
-                entity=entity, entity_id=entity_id, payload=payload
+            insert(transaction._captured).values(
+                transaction._row(entity=entity, entity_id=entity_id, payload=payload)
             )
         )
-
-    @classmethod
-    async def _save_rows(
-        cls,
-        session: AsyncSession,
-        entity: str,
-        rows: Mapping[str, dict[str, Any]],
-    ) -> None:
-        for entity_id, payload in rows.items():
-            await cls._save_row(session, entity, entity_id, payload)
 
 
 def _clock_values(row: Any) -> tuple[int, str]:
@@ -558,11 +899,10 @@ def _clock_values(row: Any) -> tuple[int, str]:
     return int(row.sequence), row.epoch
 
 
-async def _lock_clock(session: AsyncSession) -> tuple[int, str]:
+async def _lock_clock(session: AsyncSession, *, begin: bool = True) -> tuple[int, str]:
     """Take the gateway write lock; return the committed sequence and epoch."""
-    backend = session.get_bind().dialect.name
-    if backend == "sqlite":
-        await session.execute(text("BEGIN IMMEDIATE"))
+    if begin:
+        await _begin_write(session)
     row = (
         await session.execute(
             select(clock.c.sequence, clock.c.epoch)
@@ -571,6 +911,21 @@ async def _lock_clock(session: AsyncSession) -> tuple[int, str]:
         )
     ).one_or_none()
     return _clock_values(row)
+
+
+async def _coordination_epoch(session: AsyncSession) -> str:
+    """Lock against epoch rotation and return the epoch, in either mode.
+
+    Partitioned databases take the layout lock in shared mode, so relay lease
+    operations never wait for partition writes; single-partition databases
+    take the clock lock, as rotation does.
+    """
+    await _begin_write(session)
+    head = await _lock_layout(session, exclusive=False)
+    if head is not None:
+        return str(head.epoch)
+    _, epoch = await _lock_clock(session, begin=False)
+    return epoch
 
 
 async def _database_timestamp(session: AsyncSession) -> float:
@@ -589,15 +944,62 @@ async def _database_timestamp(session: AsyncSession) -> float:
 
 
 class SQLAlchemyStore:
+    """Gateway storage on SQLAlchemy, in single-partition or partitioned mode.
+
+    ``partitioned=True`` gives each provisioned tenant its own clock row and
+    change feed. Every ``TableBinding`` must then be tenant-scoped
+    (``tenant_column``). The database must have been initialized with
+    ``initialize_sync_metadata(engine, partitioned=True)``.
+    """
+
     def __init__(
         self,
         session_factory: Callable[[], AsyncSession],
         bindings: Mapping[str, SQLAlchemyBinding],
         *,
         telemetry: PipelineTelemetry | None = None,
+        partitioned: bool = False,
     ):
         self.session_factory, self.bindings = session_factory, dict(bindings)
         self.telemetry = safe_telemetry(telemetry)
+        self.partitioned = partitioned
+        unscoped = sorted(
+            name
+            for name, binding in self.bindings.items()
+            if isinstance(binding, TableBinding)
+            and (binding.tenant_column is None) == partitioned
+        )
+        if unscoped:
+            raise ValueError(
+                f"Bindings {unscoped} must "
+                + ("set tenant_column" if partitioned else "not set tenant_column")
+                + (" in partitioned mode" if partitioned else " without partitions")
+            )
+
+    async def partition_for(self, tenant_id: str) -> PartitionRef:
+        """Return the tenant's provisioned partition (partitioned mode only)."""
+        if not self.partitioned:
+            raise ValueError("partition_for() needs a partitioned store")
+        async with self.session_factory() as session:
+            row = (
+                await session.execute(
+                    select(partitions.c.partition_id, partitions.c.layout_version).where(
+                        partitions.c.tenant_id == tenant_id
+                    )
+                )
+            ).one_or_none()
+        if row is None:
+            raise TenantAuthorizationError("The tenant has no provisioned partition")
+        return PartitionRef(row.partition_id, int(row.layout_version))
+
+    async def partition_ids(self) -> list[str]:
+        """Every provisioned partition, for trusted relays and capture."""
+        async with self.session_factory() as session:
+            return list(
+                await session.scalars(
+                    select(partitions.c.partition_id).order_by(partitions.c.partition_id)
+                )
+            )
 
     @staticmethod
     def _metric_attributes(
@@ -610,7 +1012,16 @@ class SQLAlchemyStore:
         }
 
     @asynccontextmanager
-    async def transaction(self):
+    async def transaction(
+        self, partition_id: str | None = None, *, tenant_id: str | None = None
+    ):
+        if self.partitioned != (partition_id is not None) or (
+            (partition_id is None) != (tenant_id is None)
+        ):
+            raise ValueError(
+                "A partitioned store needs a partition and tenant; "
+                "a single-partition store takes neither"
+            )
         started = time.perf_counter()
         async with self.session_factory() as session:
             backend = session.get_bind().dialect.name
@@ -621,8 +1032,25 @@ class SQLAlchemyStore:
             ) as span:
                 try:
                     async with session.begin():
-                        sequence, epoch = await _lock_clock(session)
-                        yield _Transaction(session, self.bindings, sequence, epoch)
+                        if partition_id is None:
+                            sequence, epoch = await _lock_clock(session)
+                        else:
+                            sequence, epoch, _ = await _lock_partition(
+                                session, partition_id, tenant_id
+                            )
+                        self.telemetry.record(
+                            "sync.storage.lock_wait.duration",
+                            (time.perf_counter() - started) * 1000,
+                            {"db.system.name": backend},
+                        )
+                        yield _Transaction(
+                            session,
+                            self.bindings,
+                            sequence,
+                            epoch,
+                            partition_id=partition_id,
+                            tenant_id=tenant_id,
+                        )
                 except BaseException as error:
                     outcome = "error"
                     self.telemetry.count(
@@ -652,7 +1080,15 @@ class SQLAlchemyStore:
                     )
                     span.set_attribute("sync.outcome", outcome)
 
-    async def get_changes(self, cursor: int, limit: int) -> ChangeBatch:
+    async def get_changes(
+        self, cursor: int, limit: int, *, partition_id: str | None = None
+    ) -> ChangeBatch:
+        if self.partitioned != (partition_id is not None):
+            raise ValueError("A partitioned store reads one partition at a time")
+        table = changes if partition_id is None else partition_changes
+        query = select(table).where(table.c.sequence > cursor)
+        if partition_id is not None:
+            query = query.where(table.c.partition_id == partition_id)
         started = time.perf_counter()
         async with self.session_factory() as session:
             backend = session.get_bind().dialect.name
@@ -661,10 +1097,7 @@ class SQLAlchemyStore:
                 rows = (
                     (
                         await session.execute(
-                            select(changes)
-                            .where(changes.c.sequence > cursor)
-                            .order_by(changes.c.sequence)
-                            .limit(limit + 1)
+                            query.order_by(table.c.sequence).limit(limit + 1)
                         )
                     )
                     .mappings()
@@ -692,16 +1125,43 @@ class SQLAlchemyStore:
                     self._metric_attributes(backend, operation="pull", outcome=outcome),
                 )
 
-    async def feed_head(self) -> FeedHead:
-        """The database epoch and latest committed sequence (no lock taken)."""
+    async def feed_head(self, partition_id: str | None = None) -> FeedHead:
+        """The database epoch and latest committed sequence (no lock taken).
+
+        In partitioned mode, the sequence is ``partition_id``'s, read together
+        with the epoch and layout version in one statement.
+        """
+        if self.partitioned != (partition_id is not None):
+            raise ValueError("A partitioned store reports one partition's head")
         async with self.session_factory() as session:
-            row = (
+            if partition_id is None:
+                row = (
+                    await session.execute(
+                        select(clock.c.sequence, clock.c.epoch).where(clock.c.id == 1)
+                    )
+                ).one_or_none()
+                sequence, epoch = _clock_values(row)
+                return FeedHead(epoch=epoch, sequence=sequence)
+            head = (
                 await session.execute(
-                    select(clock.c.sequence, clock.c.epoch).where(clock.c.id == 1)
+                    select(
+                        layout.c.epoch, layout.c.layout_version, partitions.c.sequence
+                    )
+                    # One layout row joined to one partition row, in one snapshot.
+                    .select_from(layout.join(partitions, true()))
+                    .where(
+                        layout.c.id == 1, partitions.c.partition_id == partition_id
+                    )
                 )
             ).one_or_none()
-        sequence, epoch = _clock_values(row)
-        return FeedHead(epoch=epoch, sequence=sequence)
+        if head is None:
+            raise TenantAuthorizationError("The tenant has no provisioned partition")
+        return FeedHead(
+            epoch=head.epoch,
+            sequence=int(head.sequence),
+            partition_id=partition_id,
+            layout_version=int(head.layout_version),
+        )
 
     async def health_check(self) -> bool:
         started = time.perf_counter()
@@ -710,8 +1170,9 @@ class SQLAlchemyStore:
             outcome = "ok"
             try:
                 # Healthy only when the gateway can serve: lock row and epoch set.
+                head = layout if self.partitioned else clock
                 healthy = (
-                    await session.scalar(select(clock.c.epoch).where(clock.c.id == 1))
+                    await session.scalar(select(head.c.epoch).where(head.c.id == 1))
                     is not None
                 )
                 if not healthy:
@@ -732,7 +1193,8 @@ class SQLAlchemyStore:
     async def storage_growth(self) -> dict[str, int]:
         """Return server retention counters without changing retention."""
         async with self.session_factory() as session:
-            change_count = await session.scalar(select(func.count()).select_from(changes))
+            feed = partition_changes if self.partitioned else changes
+            change_count = await session.scalar(select(func.count()).select_from(feed))
             result_count = await session.scalar(select(func.count()).select_from(processed))
             checkpoint_count = await session.scalar(
                 select(func.count()).select_from(relay_checkpoints)
@@ -779,7 +1241,7 @@ class SQLAlchemyRelayCheckpoints(CoordinatedRelayCheckpointStore):
 
     @staticmethod
     async def _require(session: AsyncSession, lease: RelayLease) -> float:
-        _, epoch = await _lock_clock(session)
+        epoch = await _coordination_epoch(session)
         now = await _database_timestamp(session)
         row = (
             (
@@ -825,7 +1287,7 @@ class SQLAlchemyRelayCheckpoints(CoordinatedRelayCheckpointStore):
         ):
             raise ValueError("Invalid relay lease request")
         async with self.session_factory() as session, session.begin():
-            _, epoch = await _lock_clock(session)
+            epoch = await _coordination_epoch(session)
             now = await _database_timestamp(session)
             row = (
                 (
@@ -904,7 +1366,7 @@ class SQLAlchemyRelayCheckpoints(CoordinatedRelayCheckpointStore):
 
     async def release(self, lease: RelayLease) -> None:
         async with self.session_factory() as session, session.begin():
-            await _lock_clock(session)
+            await _coordination_epoch(session)
             now = await _database_timestamp(session)
             await session.execute(
                 update(relay_leases)
@@ -929,7 +1391,9 @@ class SQLAlchemyRelayCheckpoints(CoordinatedRelayCheckpointStore):
     async def save_fenced(self, lease: RelayLease, cursor: int) -> None:
         async with self.session_factory() as session, session.begin():
             await self._require(session, lease)
-            await self._save_cursor(session, lease.relay, cursor)
+            await self._save_cursor(
+                session, checkpoint_key(lease.relay, lease.partition_id), cursor
+            )
 
     async def load(self, relay: str) -> int:
         async with self.session_factory() as session:
@@ -946,17 +1410,45 @@ class SQLAlchemyRelayCheckpoints(CoordinatedRelayCheckpointStore):
 
 
 class _Transaction:
+    """One gateway batch, in the single feed or in one tenant partition.
+
+    In partitioned mode every key includes ``partition_id``, and business
+    rows are scoped to ``tenant_id``; processed mutations stay global.
+    """
+
     def __init__(
         self,
         session: AsyncSession,
         bindings: Mapping[str, SQLAlchemyBinding],
         sequence: int,
         epoch: str,
+        *,
+        partition_id: str | None = None,
+        tenant_id: str | None = None,
     ):
         self.session, self.bindings, self.sequence = session, bindings, sequence
         self.epoch = epoch
         self.high_water = sequence
         """Latest committed sequence when this transaction took the lock."""
+        self.partition_id, self.tenant_id = partition_id, tenant_id
+        partitioned = partition_id is not None
+        self._versions = partition_versions if partitioned else versions
+        self._changes = partition_changes if partitioned else changes
+        self._captured = partition_captured_rows if partitioned else captured_rows
+        self._capture_checkpoints = (
+            partition_capture_checkpoints if partitioned else capture_checkpoints
+        )
+
+    def _where(self, table: Table, **columns: Any) -> Any:
+        clauses = [table.c[name] == value for name, value in columns.items()]
+        if self.partition_id is not None:
+            clauses.append(table.c.partition_id == self.partition_id)
+        return and_(*clauses)
+
+    def _row(self, **values: Any) -> dict[str, Any]:
+        if self.partition_id is not None:
+            values["partition_id"] = self.partition_id
+        return values
 
     async def get_result(self, mutation_id: UUID) -> MutationResult | None:
         result = await self.session.scalar(
@@ -975,6 +1467,7 @@ class _Transaction:
                     processed.c.client_id,
                     processed.c.fingerprint_version,
                     processed.c.fingerprint,
+                    processed.c.tenant_id,
                 ).where(processed.c.mutation_id == str(mutation_id))
             )
         ).one_or_none()
@@ -983,12 +1476,28 @@ class _Transaction:
     async def get_version(self, entity: str, entity_id: str) -> int:
         return (
             await self.session.scalar(
-                select(versions.c.version).where(
-                    versions.c.entity == entity, versions.c.entity_id == entity_id
+                select(self._versions.c.version).where(
+                    self._where(self._versions, entity=entity, entity_id=entity_id)
                 )
             )
             or 0
         )
+
+    async def _set_version(self, entity: str, entity_id: str, version: int) -> None:
+        predicate = self._where(self._versions, entity=entity, entity_id=entity_id)
+        existing = await self.session.scalar(
+            select(self._versions.c.version).where(predicate)
+        )
+        if existing is None:
+            await self.session.execute(
+                insert(self._versions).values(
+                    self._row(entity=entity, entity_id=entity_id, version=version)
+                )
+            )
+        else:
+            await self.session.execute(
+                update(self._versions).where(predicate).values(version=version)
+            )
 
     async def write(self, mutation: Mutation, version: int) -> None:
         binding = self.bindings.get(mutation.entity)
@@ -996,74 +1505,90 @@ class _Transaction:
             raise ValueError(
                 f"No storage binding for registered entity: {mutation.entity}"
             )
-        await binding.write(self.session, mutation, version)
-        predicate = (versions.c.entity == mutation.entity) & (
-            versions.c.entity_id == mutation.entity_id
-        )
-        existing = await self.session.scalar(
-            select(versions.c.version).where(predicate)
-        )
-        if existing is None:
-            await self.session.execute(
-                insert(versions).values(
-                    entity=mutation.entity,
-                    entity_id=mutation.entity_id,
-                    version=version,
-                )
-            )
+        if self.tenant_id is None:
+            await binding.write(self.session, mutation, version)
         else:
-            await self.session.execute(
-                update(versions).where(predicate).values(version=version)
-            )
+            custom: Any = binding
+            await custom.write(self.session, mutation, version, tenant_id=self.tenant_id)
+        await self._set_version(mutation.entity, mutation.entity_id, version)
         if isinstance(binding, TableBinding):
             await self._sync_capture_snapshot(mutation)
 
     async def _sync_capture_snapshot(self, mutation: Mutation) -> None:
         initialized = await self.session.scalar(
-            select(capture_checkpoints.c.entity).where(
-                capture_checkpoints.c.entity == mutation.entity
+            select(self._capture_checkpoints.c.entity).where(
+                self._where(self._capture_checkpoints, entity=mutation.entity)
             )
         )
         if initialized is None:
             return
-        predicate = (captured_rows.c.entity == mutation.entity) & (
-            captured_rows.c.entity_id == mutation.entity_id
+        predicate = self._where(
+            self._captured, entity=mutation.entity, entity_id=mutation.entity_id
         )
         existing = await self.session.scalar(
-            select(captured_rows.c.entity_id).where(predicate)
+            select(self._captured.c.entity_id).where(predicate)
         )
         if mutation.operation == "delete":
             if existing is not None:
-                await self.session.execute(delete(captured_rows).where(predicate))
+                await self.session.execute(delete(self._captured).where(predicate))
         elif existing is None:
             await self.session.execute(
-                insert(captured_rows).values(
-                    entity=mutation.entity,
-                    entity_id=mutation.entity_id,
-                    payload=mutation.payload,
+                insert(self._captured).values(
+                    self._row(
+                        entity=mutation.entity,
+                        entity_id=mutation.entity_id,
+                        payload=mutation.payload,
+                    )
                 )
             )
         else:
             await self.session.execute(
-                update(captured_rows).where(predicate).values(payload=mutation.payload)
+                update(self._captured)
+                .where(predicate)
+                .values(payload=mutation.payload)
+            )
+
+    async def _append(
+        self,
+        entity: str,
+        entity_id: str,
+        operation: str,
+        payload: dict[str, Any],
+        version: int,
+    ) -> None:
+        self.sequence += 1
+        await self.session.execute(
+            insert(self._changes).values(
+                self._row(
+                    sequence=self.sequence,
+                    entity=entity,
+                    entity_id=entity_id,
+                    operation=operation,
+                    payload=payload,
+                    version=version,
+                    created_at=datetime.now(UTC),
+                    epoch=self.epoch,
+                )
+            )
+        )
+        if self.partition_id is None:
+            await self.session.execute(
+                update(clock).where(clock.c.id == 1).values(sequence=self.sequence)
+            )
+        else:
+            await self.session.execute(
+                update(partitions)
+                .where(partitions.c.partition_id == self.partition_id)
+                .values(sequence=self.sequence)
             )
 
     async def append_change(self, mutation: Mutation, version: int) -> None:
-        self.sequence += 1
-        await self.session.execute(
-            insert(changes).values(
-                sequence=self.sequence,
-                entity=mutation.entity,
-                entity_id=mutation.entity_id,
-                operation=mutation.operation,
-                payload=mutation.payload,
-                version=version,
-                created_at=datetime.now(UTC),
-                epoch=self.epoch,
-            )
-        )
-        await self.session.execute(
-            update(clock).where(clock.c.id == 1).values(sequence=self.sequence)
+        await self._append(
+            mutation.entity,
+            mutation.entity_id,
+            mutation.operation,
+            mutation.payload,
+            version,
         )
 
     async def append_captured_change(
@@ -1074,45 +1599,30 @@ class _Transaction:
         payload: dict[str, Any],
     ) -> None:
         version = await self.get_version(entity, entity_id) + 1
-        predicate = (versions.c.entity == entity) & (versions.c.entity_id == entity_id)
-        existing = await self.session.scalar(
-            select(versions.c.version).where(predicate)
-        )
-        if existing is None:
-            await self.session.execute(
-                insert(versions).values(
-                    entity=entity, entity_id=entity_id, version=version
-                )
-            )
-        else:
-            await self.session.execute(
-                update(versions).where(predicate).values(version=version)
-            )
-        self.sequence += 1
-        await self.session.execute(
-            insert(changes).values(
-                sequence=self.sequence,
-                entity=entity,
-                entity_id=entity_id,
-                operation=operation,
-                payload=payload,
-                version=version,
-                created_at=datetime.now(UTC),
-                epoch=self.epoch,
-            )
-        )
-        await self.session.execute(
-            update(clock).where(clock.c.id == 1).values(sequence=self.sequence)
-        )
+        await self._set_version(entity, entity_id, version)
+        await self._append(entity, entity_id, operation, payload, version)
 
     async def save_result(self, mutation: Mutation, result: MutationResult) -> None:
-        await self.session.execute(
-            insert(processed).values(
-                mutation_id=str(mutation.mutation_id),
-                client_id=mutation.client_id,
-                fingerprint_version=MUTATION_FINGERPRINT_VERSION,
-                fingerprint=mutation_fingerprint(mutation),
-                result=result.model_dump(mode="json"),
-                processed_at=datetime.now(UTC),
+        try:
+            await self.session.execute(
+                insert(processed).values(
+                    mutation_id=str(mutation.mutation_id),
+                    client_id=mutation.client_id,
+                    fingerprint_version=MUTATION_FINGERPRINT_VERSION,
+                    fingerprint=mutation_fingerprint(
+                        mutation, tenant_id=self.tenant_id
+                    ),
+                    tenant_id=self.tenant_id,
+                    result=result.model_dump(mode="json"),
+                    processed_at=datetime.now(UTC),
+                )
             )
-        )
+        except IntegrityError as error:
+            # Mutation IDs are global, but partitions do not share a lock: a
+            # concurrent batch in another partition committed this ID first.
+            # Retrying finds its result and checks the identity.
+            raise RetryableError(
+                "A concurrent request committed the same mutation ID",
+                reason="storage",
+                retry_after=0,
+            ) from error
