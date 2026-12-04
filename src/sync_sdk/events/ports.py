@@ -1,7 +1,8 @@
 """Contracts between the relay, the committed change feed, and a broker."""
 
 from collections.abc import Sequence
-from typing import Protocol
+from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 from ..models import ChangeBatch
 from .envelope import EventEnvelope
@@ -35,6 +36,42 @@ class RelayCheckpointStore(Protocol):
     async def save(self, relay: str, cursor: int) -> None:
         """Persist the cursor. Must refuse to move it backwards."""
         ...
+
+
+@dataclass(frozen=True)
+class RelayLease:
+    relay: str
+    partition_id: str
+    owner_id: str
+    fencing_token: int
+    database_epoch: str
+    lease_expires_at: float
+
+
+class RelayOwnershipLost(RuntimeError):
+    """A relay lease expired or was replaced by a newer owner."""
+
+
+@runtime_checkable
+class CoordinatedRelayCheckpointStore(RelayCheckpointStore, Protocol):
+    """Checkpoint persistence fenced by a database-authoritative lease."""
+
+    async def acquire(
+        self,
+        relay: str,
+        owner_id: str,
+        *,
+        partition_id: str,
+        lease_seconds: float,
+    ) -> RelayLease | None: ...
+
+    async def renew(self, lease: RelayLease, *, lease_seconds: float) -> RelayLease: ...
+
+    async def release(self, lease: RelayLease) -> None: ...
+
+    async def validate(self, lease: RelayLease) -> None: ...
+
+    async def save_fenced(self, lease: RelayLease, cursor: int) -> None: ...
 
 
 class PublishFailed(Exception):

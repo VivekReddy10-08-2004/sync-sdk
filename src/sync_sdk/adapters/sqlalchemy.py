@@ -8,6 +8,7 @@ write throughput. Schema initialization is an explicit application/setup action.
 
 import asyncio
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
@@ -22,6 +23,7 @@ from sqlalchemy import (
     JSON,
     Column,
     DateTime,
+    Float,
     Integer,
     MetaData,
     String,
@@ -38,7 +40,12 @@ from sqlalchemy import (
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from ..events.ports import CheckpointRegression
+from ..events.ports import (
+    CheckpointRegression,
+    CoordinatedRelayCheckpointStore,
+    RelayLease,
+    RelayOwnershipLost,
+)
 from ..models import (
     MUTATION_FINGERPRINT_VERSION,
     Change,
@@ -113,6 +120,17 @@ relay_checkpoints = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 
+relay_leases = Table(
+    "sync_relay_leases",
+    sync_metadata,
+    Column("relay", String(191), primary_key=True),
+    Column("partition_id", String(191), primary_key=True),
+    Column("owner_id", String(191), nullable=True),
+    Column("fencing_token", Integer, nullable=False),
+    Column("database_epoch", String(64), nullable=False),
+    Column("lease_expires_at", Float, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
 
 _UPGRADE_COLUMNS = (
     (clock, "epoch"),
@@ -555,6 +573,21 @@ async def _lock_clock(session: AsyncSession) -> tuple[int, str]:
     return _clock_values(row)
 
 
+async def _database_timestamp(session: AsyncSession) -> float:
+    backend = session.get_bind().dialect.name
+    queries = {
+        "postgresql": "SELECT EXTRACT(EPOCH FROM clock_timestamp())",
+        "mysql": "SELECT UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))",
+        "sqlite": "SELECT (julianday('now') - 2440587.5) * 86400.0",
+    }
+    if backend not in queries:
+        raise RuntimeError(f"Relay leases do not support SQL dialect {backend!r}")
+    value = await session.scalar(text(queries[backend]))
+    if value is None:
+        raise RuntimeError("Database did not return its current time")
+    return float(value)
+
+
 class SQLAlchemyStore:
     def __init__(
         self,
@@ -711,7 +744,7 @@ class SQLAlchemyStore:
         }
 
 
-class SQLAlchemyRelayCheckpoints:
+class SQLAlchemyRelayCheckpoints(CoordinatedRelayCheckpointStore):
     """Durable event-relay progress in ``sync_relay_checkpoints``.
 
     Lives in the gateway database next to the change log it tracks.
@@ -719,6 +752,184 @@ class SQLAlchemyRelayCheckpoints:
 
     def __init__(self, session_factory: Callable[[], AsyncSession]):
         self.session_factory = session_factory
+
+    @staticmethod
+    async def _save_cursor(session: AsyncSession, relay: str, cursor: int) -> None:
+        current = await session.scalar(
+            select(relay_checkpoints.c.cursor)
+            .where(relay_checkpoints.c.relay == relay)
+            .with_for_update()
+        )
+        if current is None:
+            await session.execute(
+                insert(relay_checkpoints).values(
+                    relay=relay, cursor=cursor, updated_at=datetime.now(UTC)
+                )
+            )
+        elif cursor < current:
+            raise CheckpointRegression(
+                f"Relay {relay} checkpoint cannot move from {current} to {cursor}"
+            )
+        elif cursor > current:
+            await session.execute(
+                update(relay_checkpoints)
+                .where(relay_checkpoints.c.relay == relay)
+                .values(cursor=cursor, updated_at=datetime.now(UTC))
+            )
+
+    @staticmethod
+    async def _require(session: AsyncSession, lease: RelayLease) -> float:
+        _, epoch = await _lock_clock(session)
+        now = await _database_timestamp(session)
+        row = (
+            (
+                await session.execute(
+                    select(relay_leases)
+                    .where(
+                        relay_leases.c.relay == lease.relay,
+                        relay_leases.c.partition_id == lease.partition_id,
+                    )
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if (
+            row is None
+            or row["owner_id"] != lease.owner_id
+            or row["fencing_token"] != lease.fencing_token
+            or row["database_epoch"] != lease.database_epoch
+            or epoch != lease.database_epoch
+            or row["lease_expires_at"] <= now
+        ):
+            raise RelayOwnershipLost(
+                f"Relay {lease.relay} no longer owns partition {lease.partition_id}"
+            )
+        return now
+
+    async def acquire(
+        self,
+        relay: str,
+        owner_id: str,
+        *,
+        partition_id: str = "default",
+        lease_seconds: float = 30.0,
+    ) -> RelayLease | None:
+        if (
+            not relay
+            or not owner_id
+            or not partition_id
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("Invalid relay lease request")
+        async with self.session_factory() as session, session.begin():
+            _, epoch = await _lock_clock(session)
+            now = await _database_timestamp(session)
+            row = (
+                (
+                    await session.execute(
+                        select(relay_leases)
+                        .where(
+                            relay_leases.c.relay == relay,
+                            relay_leases.c.partition_id == partition_id,
+                        )
+                        .with_for_update()
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            active = (
+                row is not None
+                and row["owner_id"] is not None
+                and row["database_epoch"] == epoch
+                and row["lease_expires_at"] > now
+            )
+            if active:
+                assert row is not None
+                if row["owner_id"] != owner_id:
+                    return None
+                token = int(row["fencing_token"])
+            else:
+                token = int(row["fencing_token"] if row is not None else 0) + 1
+            expires = now + lease_seconds
+            values = {
+                "owner_id": owner_id,
+                "fencing_token": token,
+                "database_epoch": epoch,
+                "lease_expires_at": expires,
+                "updated_at": datetime.now(UTC),
+            }
+            if row is None:
+                await session.execute(
+                    insert(relay_leases).values(
+                        relay=relay, partition_id=partition_id, **values
+                    )
+                )
+            else:
+                await session.execute(
+                    update(relay_leases)
+                    .where(
+                        relay_leases.c.relay == relay,
+                        relay_leases.c.partition_id == partition_id,
+                    )
+                    .values(**values)
+                )
+            return RelayLease(relay, partition_id, owner_id, token, epoch, expires)
+
+    async def renew(self, lease: RelayLease, *, lease_seconds: float) -> RelayLease:
+        if not math.isfinite(lease_seconds) or lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive and finite")
+        async with self.session_factory() as session, session.begin():
+            now = await self._require(session, lease)
+            expires = now + lease_seconds
+            await session.execute(
+                update(relay_leases)
+                .where(
+                    relay_leases.c.relay == lease.relay,
+                    relay_leases.c.partition_id == lease.partition_id,
+                )
+                .values(lease_expires_at=expires, updated_at=datetime.now(UTC))
+            )
+        return RelayLease(
+            lease.relay,
+            lease.partition_id,
+            lease.owner_id,
+            lease.fencing_token,
+            lease.database_epoch,
+            expires,
+        )
+
+    async def release(self, lease: RelayLease) -> None:
+        async with self.session_factory() as session, session.begin():
+            await _lock_clock(session)
+            now = await _database_timestamp(session)
+            await session.execute(
+                update(relay_leases)
+                .where(
+                    relay_leases.c.relay == lease.relay,
+                    relay_leases.c.partition_id == lease.partition_id,
+                    relay_leases.c.owner_id == lease.owner_id,
+                    relay_leases.c.fencing_token == lease.fencing_token,
+                    relay_leases.c.database_epoch == lease.database_epoch,
+                )
+                .values(
+                    owner_id=None,
+                    lease_expires_at=now,
+                    updated_at=datetime.now(UTC),
+                )
+            )
+
+    async def validate(self, lease: RelayLease) -> None:
+        async with self.session_factory() as session, session.begin():
+            await self._require(session, lease)
+
+    async def save_fenced(self, lease: RelayLease, cursor: int) -> None:
+        async with self.session_factory() as session, session.begin():
+            await self._require(session, lease)
+            await self._save_cursor(session, lease.relay, cursor)
 
     async def load(self, relay: str) -> int:
         async with self.session_factory() as session:
@@ -731,27 +942,7 @@ class SQLAlchemyRelayCheckpoints:
 
     async def save(self, relay: str, cursor: int) -> None:
         async with self.session_factory() as session, session.begin():
-            current = await session.scalar(
-                select(relay_checkpoints.c.cursor)
-                .where(relay_checkpoints.c.relay == relay)
-                .with_for_update()
-            )
-            if current is None:
-                await session.execute(
-                    insert(relay_checkpoints).values(
-                        relay=relay, cursor=cursor, updated_at=datetime.now(UTC)
-                    )
-                )
-            elif cursor < current:
-                raise CheckpointRegression(
-                    f"Relay {relay} checkpoint cannot move from {current} to {cursor}"
-                )
-            elif cursor > current:
-                await session.execute(
-                    update(relay_checkpoints)
-                    .where(relay_checkpoints.c.relay == relay)
-                    .values(cursor=cursor, updated_at=datetime.now(UTC))
-                )
+            await self._save_cursor(session, relay, cursor)
 
 
 class _Transaction:
