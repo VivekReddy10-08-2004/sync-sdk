@@ -131,7 +131,7 @@ Events are JSON with schema version `sync.change.v1`:
 | Order per record | Changes to one `entity:entity_id` are published in commit order with the same key. `KafkaPublisher` waits for each acknowledgement before the next send. There is no global order across keys. |
 | No loss on outage | While the broker is down, the checkpoint does not move and the change log keeps every change. `run()` retries with exponential backoff (`backoff_base` to `backoff_cap`). |
 | Monotonic progress | Checkpoint stores refuse to move backwards (`CheckpointRegression`). |
-| One relay per name | Run one `EventRelay` per `name` at a time. Several names may read the same log independently. |
+| One relay per name | SQL and MongoDB checkpoint stores acquire a renewable database lease per relay and partition. A second instance remains in standby, and a fencing token prevents an expired owner from advancing the checkpoint. In-memory and custom legacy stores remain process-local. |
 | Restores | A restored database reuses sequence numbers, so `event_id` includes the epoch the change was committed under. After an [epoch rotation](restores.md), new changes get new IDs instead of colliding with events from the discarded history, and restored changes keep the IDs they were published with. `run()` stops with `RecoveryRequired` instead of retrying when the feed's history no longer matches the relay's checkpoint. |
 
 There is no end-to-end exactly-once effect. A consumer that causes external
@@ -140,11 +140,13 @@ its own state change.
 
 ## Schema
 
-SQL gateways need the `sync_relay_checkpoints` table. `initialize_sync_metadata`
-and `SQLAlchemyConfig.create_tables` create it, and the reference app's
-Alembic revision `9b3e7d4a2c15` adds it to existing databases. MongoDB
-gateways use the `<prefix>relay_checkpoints` collection, which
-`initialize_mongodb_metadata` and `MongoDBConfig.create_collections` create.
+SQL gateways need the `sync_relay_checkpoints` and `sync_relay_leases`
+tables. `initialize_sync_metadata` and `SQLAlchemyConfig.create_tables`
+create them; Alembic revisions `9b3e7d4a2c15` and `d2b8a6f4c901` migrate
+existing databases. MongoDB gateways use the matching
+`<prefix>relay_checkpoints` and `<prefix>relay_leases` collections.
+Lease expiry uses database time. Ownership is renewed while broker
+acknowledgments are in flight.
 
 ## Telemetry
 
@@ -163,6 +165,9 @@ while the gateway keeps committing.
 ## Limits
 
 - Inbound writes do not go through Kafka; only committed changes go out.
+- Database fencing protects checkpoint progression but cannot revoke messages
+  already sent by an expired publisher. Delivery remains at least once, so
+  consumers must deduplicate stable event IDs.
 - The relay polls. Latency is about `interval` when idle.
 - Events are sent one at a time for strict per-key order, which limits
   throughput. Batching with an idempotent producer is a possible later change.

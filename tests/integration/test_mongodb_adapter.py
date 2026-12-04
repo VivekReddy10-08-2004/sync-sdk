@@ -133,8 +133,9 @@ async def test_mongodb_relay_checkpoints_only_move_forward():
     from sync_sdk.adapters.mongodb import (
         MongoDBRelayCheckpoints,
         initialize_mongodb_metadata,
+        rotate_mongodb_epoch,
     )
-    from sync_sdk.events import CheckpointRegression
+    from sync_sdk.events import CheckpointRegression, RelayOwnershipLost
 
     client = AsyncMongoClient(os.environ["SYNC_TEST_MONGODB_URL"])
     database = client.get_default_database()
@@ -153,6 +154,36 @@ async def test_mongodb_relay_checkpoints_only_move_forward():
         with pytest.raises(CheckpointRegression):
             await checkpoints.save("relay", 2)
         assert await checkpoints.load("relay") == 7
+        first = await checkpoints.acquire(
+            "relay", "owner-a", partition_id="default", lease_seconds=0.05
+        )
+        assert first is not None
+        assert (
+            await checkpoints.acquire(
+                "relay", "owner-b", partition_id="default", lease_seconds=1
+            )
+            is None
+        )
+        await asyncio.sleep(0.08)
+        replacement = await checkpoints.acquire(
+            "relay", "owner-b", partition_id="default", lease_seconds=1
+        )
+        assert replacement is not None
+        assert replacement.fencing_token == first.fencing_token + 1
+        with pytest.raises(RelayOwnershipLost):
+            await checkpoints.save_fenced(first, 8)
+        await checkpoints.save_fenced(replacement, 8)
+        assert await checkpoints.load("relay") == 8
+
+        await rotate_mongodb_epoch(database, metadata_prefix="sync_test_")
+        after_restore = await checkpoints.acquire(
+            "relay", "owner-c", partition_id="default", lease_seconds=1
+        )
+        assert after_restore is not None
+        assert after_restore.database_epoch != replacement.database_epoch
+        assert after_restore.fencing_token == replacement.fencing_token + 1
+        with pytest.raises(RelayOwnershipLost):
+            await checkpoints.validate(replacement)
     finally:
         await client.drop_database(database.name)
         await client.close()

@@ -7,10 +7,11 @@ metadata collections in the same database.
 """
 
 import asyncio
+import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -27,7 +28,12 @@ from pymongo.errors import (
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 
-from ..events.ports import CheckpointRegression
+from ..events.ports import (
+    CheckpointRegression,
+    CoordinatedRelayCheckpointStore,
+    RelayLease,
+    RelayOwnershipLost,
+)
 from ..gateway import SyncGateway
 from ..models import (
     MUTATION_FINGERPRINT_VERSION,
@@ -49,6 +55,7 @@ _METADATA_SUFFIXES = (
     "versions",
     "processed_mutations",
     "change_log",
+    "relay_leases",
     "relay_checkpoints",
 )
 
@@ -406,32 +413,240 @@ class MongoDBStore:
         }
 
 
-class MongoDBRelayCheckpoints:
+class MongoDBRelayCheckpoints(CoordinatedRelayCheckpointStore):
     """Durable event-relay progress in the ``<prefix>relay_checkpoints`` collection."""
 
     def __init__(self, database: AsyncDatabase, *, metadata_prefix: str = "sync_"):
-        self.collection = database.with_options(
+        self.database = database.with_options(
             read_concern=ReadConcern("majority"),
             write_concern=WriteConcern("majority"),
-        )[_collection_names(metadata_prefix)["relay_checkpoints"]]
+        )
+        names = _collection_names(metadata_prefix)
+        self.collection = self.database[names["relay_checkpoints"]]
+        self.leases = self.database[names["relay_leases"]]
+        self.clock = self.database[names["clock"]]
+
+    @staticmethod
+    def _lease_id(relay: str, partition_id: str) -> Document:
+        return {"relay": relay, "partition_id": partition_id}
+
+    @staticmethod
+    def _timestamp(value: datetime) -> float:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.timestamp()
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[AsyncClientSession]:
+        try:
+            async with self.database.client.start_session() as session:
+                transaction = await session.start_transaction(
+                    read_concern=ReadConcern("snapshot"),
+                    write_concern=WriteConcern("majority"),
+                )
+                async with transaction:
+                    yield session
+        except (ConnectionFailure, PyMongoError) as error:
+            if (
+                isinstance(error, ConnectionFailure)
+                or error.has_error_label("TransientTransactionError")
+                or error.has_error_label("UnknownTransactionCommitResult")
+            ):
+                raise RetryableError(
+                    str(error), reason="storage", retry_after=0.1
+                ) from error
+            raise
+
+    async def _clock_now(self, session: AsyncClientSession) -> tuple[str, datetime]:
+        document = await self.clock.find_one_and_update(
+            {"_id": "clock"},
+            {
+                "$inc": {"lock_epoch": 1},
+                "$currentDate": {"relay_checked_at": True},
+            },
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        if document is None:
+            raise RuntimeError(_METADATA_NOT_INITIALIZED)
+        _, epoch = _clock_values(document)
+        checked_at = document.get("relay_checked_at")
+        if not isinstance(checked_at, datetime):
+            raise TypeError("MongoDB did not return its current time")
+        return epoch, checked_at
+
+    async def _require(
+        self,
+        session: AsyncClientSession,
+        lease: RelayLease,
+        epoch: str,
+        now: datetime,
+    ) -> None:
+        if epoch != lease.database_epoch:
+            raise RelayOwnershipLost(
+                f"Relay {lease.relay} belongs to an obsolete database epoch"
+            )
+        document = await self.leases.find_one_and_update(
+            {
+                "_id": self._lease_id(lease.relay, lease.partition_id),
+                "owner_id": lease.owner_id,
+                "fencing_token": lease.fencing_token,
+                "database_epoch": lease.database_epoch,
+                "lease_expires_at": {"$gt": now},
+            },
+            {"$inc": {"lease_revision": 1}},
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        if document is None:
+            raise RelayOwnershipLost(
+                f"Relay {lease.relay} no longer owns partition {lease.partition_id}"
+            )
+
+    async def _save_cursor(
+        self,
+        relay: str,
+        cursor: int,
+        *,
+        session: AsyncClientSession | None = None,
+    ) -> None:
+        try:
+            await self.collection.update_one(
+                {"_id": relay, "cursor": {"$lte": cursor}},
+                {"$set": {"cursor": cursor, "updated_at": datetime.now(UTC)}},
+                upsert=True,
+                session=session,
+            )
+        except DuplicateKeyError as error:
+            raise CheckpointRegression(
+                f"Relay {relay} checkpoint cannot move back to {cursor}"
+            ) from error
+
+    async def acquire(
+        self,
+        relay: str,
+        owner_id: str,
+        *,
+        partition_id: str = "default",
+        lease_seconds: float = 30.0,
+    ) -> RelayLease | None:
+        if (
+            not relay
+            or not owner_id
+            or not partition_id
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("Invalid relay lease request")
+        async with self._transaction() as session:
+            epoch, now = await self._clock_now(session)
+            lease_id = self._lease_id(relay, partition_id)
+            document = await self.leases.find_one({"_id": lease_id}, session=session)
+            active = (
+                document is not None
+                and document.get("owner_id") is not None
+                and document.get("database_epoch") == epoch
+                and isinstance(document.get("lease_expires_at"), datetime)
+                and document["lease_expires_at"] > now
+            )
+            if active:
+                assert document is not None
+                if document["owner_id"] != owner_id:
+                    return None
+                token = int(document["fencing_token"])
+            else:
+                token = int(document.get("fencing_token", 0) if document else 0) + 1
+            expires = now + timedelta(seconds=lease_seconds)
+            await self.leases.update_one(
+                {"_id": lease_id},
+                {
+                    "$set": {
+                        "owner_id": owner_id,
+                        "fencing_token": token,
+                        "database_epoch": epoch,
+                        "lease_expires_at": expires,
+                        "updated_at": now,
+                    },
+                    "$inc": {"lease_revision": 1},
+                },
+                upsert=True,
+                session=session,
+            )
+            return RelayLease(
+                relay,
+                partition_id,
+                owner_id,
+                token,
+                epoch,
+                self._timestamp(expires),
+            )
+
+    async def renew(self, lease: RelayLease, *, lease_seconds: float) -> RelayLease:
+        if not math.isfinite(lease_seconds) or lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive and finite")
+        async with self._transaction() as session:
+            epoch, now = await self._clock_now(session)
+            await self._require(session, lease, epoch, now)
+            expires = now + timedelta(seconds=lease_seconds)
+            await self.leases.update_one(
+                {
+                    "_id": self._lease_id(lease.relay, lease.partition_id),
+                    "owner_id": lease.owner_id,
+                    "fencing_token": lease.fencing_token,
+                },
+                {
+                    "$set": {"lease_expires_at": expires, "updated_at": now},
+                    "$inc": {"lease_revision": 1},
+                },
+                session=session,
+            )
+            return RelayLease(
+                lease.relay,
+                lease.partition_id,
+                lease.owner_id,
+                lease.fencing_token,
+                lease.database_epoch,
+                self._timestamp(expires),
+            )
+
+    async def release(self, lease: RelayLease) -> None:
+        async with self._transaction() as session:
+            _, now = await self._clock_now(session)
+            await self.leases.update_one(
+                {
+                    "_id": self._lease_id(lease.relay, lease.partition_id),
+                    "owner_id": lease.owner_id,
+                    "fencing_token": lease.fencing_token,
+                    "database_epoch": lease.database_epoch,
+                },
+                {
+                    "$set": {
+                        "owner_id": None,
+                        "lease_expires_at": now,
+                        "updated_at": now,
+                    },
+                    "$inc": {"lease_revision": 1},
+                },
+                session=session,
+            )
+
+    async def validate(self, lease: RelayLease) -> None:
+        async with self._transaction() as session:
+            epoch, now = await self._clock_now(session)
+            await self._require(session, lease, epoch, now)
+
+    async def save_fenced(self, lease: RelayLease, cursor: int) -> None:
+        async with self._transaction() as session:
+            epoch, now = await self._clock_now(session)
+            await self._require(session, lease, epoch, now)
+            await self._save_cursor(lease.relay, cursor, session=session)
 
     async def load(self, relay: str) -> int:
         document = await self.collection.find_one({"_id": relay})
         return int(document["cursor"]) if document is not None else 0
 
     async def save(self, relay: str, cursor: int) -> None:
-        # The filter matches only when moving forward; otherwise the upsert
-        # collides with the existing _id, which signals a regression.
-        try:
-            await self.collection.update_one(
-                {"_id": relay, "cursor": {"$lte": cursor}},
-                {"$set": {"cursor": cursor, "updated_at": datetime.now(UTC)}},
-                upsert=True,
-            )
-        except DuplicateKeyError as error:
-            raise CheckpointRegression(
-                f"Relay {relay} checkpoint cannot move back to {cursor}"
-            ) from error
+        await self._save_cursor(relay, cursor)
 
 
 class _MongoDBTransaction:

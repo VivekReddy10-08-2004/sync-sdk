@@ -10,9 +10,12 @@ from .envelope import (
 from .ports import (
     ChangeSource,
     CheckpointRegression,
+    CoordinatedRelayCheckpointStore,
     EventPublisher,
     PublishFailed,
     RelayCheckpointStore,
+    RelayLease,
+    RelayOwnershipLost,
 )
 from .relay import EventRelay, InMemoryCheckpointStore, RelayReport
 
@@ -20,6 +23,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "ChangeSource",
     "CheckpointRegression",
+    "CoordinatedRelayCheckpointStore",
     "EntityEvents",
     "EventEnvelope",
     "EventPublisher",
@@ -28,6 +32,8 @@ __all__ = [
     "InMemoryCheckpointStore",
     "PublishFailed",
     "RelayCheckpointStore",
+    "RelayLease",
+    "RelayOwnershipLost",
     "RelayReport",
     "event_id",
 ]

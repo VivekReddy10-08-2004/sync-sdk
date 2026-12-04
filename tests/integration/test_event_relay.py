@@ -12,7 +12,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from sync_sdk import Change, ChangeBatch, Mutation
 from sync_sdk.adapters.kafka import KafkaPublisher
-from sync_sdk.adapters.sqlalchemy import SQLAlchemyRelayCheckpoints
+from sync_sdk.adapters.sqlalchemy import (
+    SQLAlchemyRelayCheckpoints,
+    rotate_sync_epoch,
+)
 from sync_sdk.adapters.sqlalchemy_config import SQLAlchemyConfig
 from sync_sdk.events import (
     CheckpointRegression,
@@ -21,6 +24,7 @@ from sync_sdk.events import (
     EventRules,
     InMemoryCheckpointStore,
     PublishFailed,
+    RelayOwnershipLost,
     event_id,
 )
 
@@ -149,6 +153,126 @@ async def test_relay_publishes_committed_changes_in_order(gateway):
     assert sequences == sorted(sequences) and len(sequences) == 5
     assert all("owner_email" not in (e.payload or {}) for _, e in publisher.published)
     assert await checkpoints.load("default") == sequences[-1]
+
+
+async def test_concurrent_relay_acquisition_has_one_owner(gateway):
+    _, sessions = gateway
+    stores = [SQLAlchemyRelayCheckpoints(sessions) for _ in range(2)]
+    leases = await asyncio.gather(
+        *(
+            store.acquire(
+                "race", f"owner-{index}", partition_id="default", lease_seconds=1
+            )
+            for index, store in enumerate(stores)
+        )
+    )
+    assert sum(lease is not None for lease in leases) == 1
+
+
+async def test_relay_lease_takeover_fences_the_previous_owner(gateway):
+    _, sessions = gateway
+    first = SQLAlchemyRelayCheckpoints(sessions)
+    second = SQLAlchemyRelayCheckpoints(sessions)
+    lease = await first.acquire(
+        "relay", "owner-a", partition_id="default", lease_seconds=0.05
+    )
+    assert lease is not None
+    assert (
+        await second.acquire(
+            "relay", "owner-b", partition_id="default", lease_seconds=1
+        )
+        is None
+    )
+    await first.save_fenced(lease, 3)
+
+    await asyncio.sleep(0.08)
+    replacement = await second.acquire(
+        "relay", "owner-b", partition_id="default", lease_seconds=1
+    )
+    assert replacement is not None
+    assert replacement.fencing_token == lease.fencing_token + 1
+    with pytest.raises(RelayOwnershipLost):
+        await first.save_fenced(lease, 4)
+    await second.save_fenced(replacement, 4)
+    assert await second.load("relay") == 4
+
+
+async def test_database_epoch_rotation_invalidates_relay_authority(gateway):
+    _, sessions = gateway
+    first = SQLAlchemyRelayCheckpoints(sessions)
+    lease = await first.acquire(
+        "relay", "owner-a", partition_id="default", lease_seconds=60
+    )
+    assert lease is not None
+    await rotate_sync_epoch(sessions.kw["bind"])
+
+    replacement = await first.acquire(
+        "relay", "owner-b", partition_id="default", lease_seconds=60
+    )
+    assert replacement is not None
+    assert replacement.database_epoch != lease.database_epoch
+    assert replacement.fencing_token == lease.fencing_token + 1
+    with pytest.raises(RelayOwnershipLost):
+        await first.validate(lease)
+
+
+async def test_second_relay_stays_standby(gateway):
+    sync_gateway, sessions = gateway
+    await sync_gateway.apply_mutations([mutation("1", title="t", owner_email="e")])
+    first_publisher = RecordingPublisher()
+    second_publisher = RecordingPublisher()
+    first = EventRelay(
+        sync_gateway,
+        first_publisher,
+        SQLAlchemyRelayCheckpoints(sessions),
+        RULES,
+        owner_id="owner-a",
+    )
+    second = EventRelay(
+        sync_gateway,
+        second_publisher,
+        SQLAlchemyRelayCheckpoints(sessions),
+        RULES,
+        owner_id="owner-b",
+    )
+
+    assert (await first.relay_once()).published == 1
+    report = await second.relay_once()
+    assert report.standby is True
+    assert not second_publisher.published
+
+
+async def test_relay_renews_while_broker_acknowledgment_is_slow(gateway):
+    sync_gateway, sessions = gateway
+    await sync_gateway.apply_mutations([mutation("1", title="t", owner_email="e")])
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    class SlowPublisher:
+        async def publish(self, events):
+            started.set()
+            await finish.wait()
+
+    relay = EventRelay(
+        sync_gateway,
+        SlowPublisher(),
+        SQLAlchemyRelayCheckpoints(sessions),
+        RULES,
+        owner_id="owner-a",
+        lease_seconds=0.15,
+    )
+    worker = asyncio.create_task(relay.relay_once())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.sleep(0.25)
+    contender = SQLAlchemyRelayCheckpoints(sessions)
+    assert (
+        await contender.acquire(
+            "default", "owner-b", partition_id="default", lease_seconds=1
+        )
+        is None
+    )
+    finish.set()
+    assert (await worker).published == 1
 
 
 async def test_broker_outage_keeps_checkpoint_and_republishes(gateway):
@@ -282,9 +406,13 @@ async def test_migration_creates_and_drops_relay_checkpoints(tmp_path):
             await engine.dispose()
 
     await asyncio.to_thread(alembic, "upgrade", "head")
-    assert "sync_relay_checkpoints" in await tables()
+    names = await tables()
+    assert "sync_relay_checkpoints" in names
+    assert "sync_relay_leases" in names
     await asyncio.to_thread(alembic, "downgrade", "6f0d71d96d1a")
-    assert "sync_relay_checkpoints" not in await tables()
+    names = await tables()
+    assert "sync_relay_checkpoints" not in names
+    assert "sync_relay_leases" not in names
 
 
 async def test_partial_publish_keeps_acknowledged_progress(gateway):

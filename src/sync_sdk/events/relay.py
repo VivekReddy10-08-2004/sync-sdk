@@ -8,9 +8,11 @@ acknowledges a page. Delivery is at least once.
 """
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from ..models import ChangeBatch
 from ..ports import RecoveryRequired, page_divergence, supports_epochs
@@ -19,9 +21,12 @@ from .envelope import EventRules
 from .ports import (
     ChangeSource,
     CheckpointRegression,
+    CoordinatedRelayCheckpointStore,
     EventPublisher,
     PublishFailed,
     RelayCheckpointStore,
+    RelayLease,
+    RelayOwnershipLost,
 )
 
 
@@ -31,6 +36,7 @@ class RelayReport:
     skipped: int
     cursor: int
     has_more: bool
+    standby: bool = False
 
 
 class InMemoryCheckpointStore:
@@ -64,16 +70,30 @@ class EventRelay:
         rules: EventRules,
         *,
         name: str = "default",
+        partition_id: str = "default",
+        owner_id: str | None = None,
+        lease_seconds: float = 30.0,
         batch_size: int = 100,
         telemetry: PipelineTelemetry | None = None,
     ):
-        if not name:
-            raise ValueError("Relay name must be nonempty")
+        if not name or not partition_id or owner_id == "":
+            raise ValueError("Relay name, partition, and owner must be nonempty")
+        if not math.isfinite(lease_seconds) or lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive and finite")
         if not 1 <= batch_size <= 1000:
             raise ValueError("batch_size must be between 1 and 1000")
         self.source, self.publisher = source, publisher
         self.checkpoints, self.rules = checkpoints, rules
         self.name, self.batch_size = name, batch_size
+        self.partition_id = partition_id
+        self.owner_id = owner_id or str(uuid4())
+        self.lease_seconds = float(lease_seconds)
+        self._coordinated = (
+            checkpoints
+            if isinstance(checkpoints, CoordinatedRelayCheckpointStore)
+            else None
+        )
+        self._lease: RelayLease | None = None
         self.telemetry = safe_telemetry(telemetry)
         self._lock = asyncio.Lock()
         self.epoch: str | None = None
@@ -83,6 +103,74 @@ class EventRelay:
         relay checkpoints in the gateway database (the SDK's checkpoint stores
         do) so a restore rewinds them together with the change log.
         """
+
+    async def _acquire(self) -> bool:
+        if self._coordinated is None:
+            return True
+        if self._lease is not None:
+            try:
+                self._lease = await self._coordinated.renew(
+                    self._lease, lease_seconds=self.lease_seconds
+                )
+                return True
+            except RelayOwnershipLost:
+                self._lease = None
+        self._lease = await self._coordinated.acquire(
+            self.name,
+            self.owner_id,
+            partition_id=self.partition_id,
+            lease_seconds=self.lease_seconds,
+        )
+        if self._lease is None:
+            return False
+        if self.epoch is None:
+            self.epoch = self._lease.database_epoch
+        return True
+
+    async def _save(self, cursor: int) -> None:
+        if self._coordinated is None:
+            await self.checkpoints.save(self.name, cursor)
+            return
+        if self._lease is None:
+            raise RelayOwnershipLost("Relay has no active lease")
+        await self._coordinated.save_fenced(self._lease, cursor)
+
+    async def _publish(self, events) -> None:
+        coordinated = self._coordinated
+        if coordinated is None:
+            await self.publisher.publish(events)
+            return
+
+        async def heartbeat() -> None:
+            while True:
+                await asyncio.sleep(self.lease_seconds / 3)
+                if self._lease is None:
+                    raise RelayOwnershipLost("Relay lease was released")
+                self._lease = await coordinated.renew(
+                    self._lease, lease_seconds=self.lease_seconds
+                )
+
+        publication = asyncio.create_task(self.publisher.publish(events))
+        renewal = asyncio.create_task(heartbeat())
+        try:
+            done, _ = await asyncio.wait(
+                {publication, renewal}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if publication in done:
+                await publication
+                return
+            publication.cancel()
+            await asyncio.gather(publication, return_exceptions=True)
+            await renewal
+        finally:
+            publication.cancel()
+            renewal.cancel()
+            await asyncio.gather(publication, renewal, return_exceptions=True)
+
+    async def _release(self) -> None:
+        if self._coordinated is not None and self._lease is not None:
+            lease, self._lease = self._lease, None
+            await self._coordinated.release(lease)
 
     async def _read(self, cursor: int) -> ChangeBatch:
         if supports_epochs(self.source):
@@ -107,6 +195,10 @@ class EventRelay:
         async with self._lock:
             attributes = {"sync.relay.name": self.name}
             try:
+                if not await self._acquire():
+                    cursor = await self.checkpoints.load(self.name)
+                    self.telemetry.count("sync.relay.standby", attributes=attributes)
+                    return RelayReport(0, 0, cursor, False, standby=True)
                 return await self._relay_page(attributes)
             except Exception:
                 self.telemetry.count("sync.relay.failures", attributes=attributes)
@@ -125,16 +217,14 @@ class EventRelay:
                 {**attributes, "sync.cursor": cursor, "sync.batch.size": len(events)},
             ):
                 try:
-                    await self.publisher.publish(events)
+                    await self._publish(events)
                 except PublishFailed as error:
                     # Keep acknowledged progress so a retry resends only the rest.
                     if 0 < error.acknowledged <= len(events):
-                        await self.checkpoints.save(
-                            self.name, events[error.acknowledged - 1][1].sequence
-                        )
+                        await self._save(events[error.acknowledged - 1][1].sequence)
                     raise
         if page.cursor != cursor:
-            await self.checkpoints.save(self.name, page.cursor)
+            await self._save(page.cursor)
         self.telemetry.count("sync.relay.events.published", len(events), attributes)
         self.telemetry.count("sync.relay.events.skipped", skipped, attributes)
         self.telemetry.gauge("sync.relay.cursor", page.cursor, attributes)
@@ -166,7 +256,7 @@ class EventRelay:
         while True:
             try:
                 report = await self.relay_once()
-            except RecoveryRequired:
+            except (RecoveryRequired, RelayOwnershipLost):
                 raise
             except Exception:  # noqa: BLE001 -- retry; the log keeps every change
                 failures += 1
