@@ -65,6 +65,12 @@ restore.
 | `epoch_changed` | The gateway has a different epoch: its database was restored or replaced since the client last synced. |
 | `cursor_ahead` | The client's cursor is beyond the gateway's latest committed change: the history moved backwards without an epoch rotation. |
 | `epoch_withdrawn` | A gateway that reported epochs stopped reporting them, for example after a downgrade, so the client can no longer verify its history. |
+| `scope_changed` | In [tenant-partitioned mode](scalability-implementation.md), the gateway serves this client a different partition than its local data belongs to: the user signed in to another tenant, or a cursor saved without a partition was sent to a partitioned gateway. |
+| `layout_changed` | The partition layout version the client saved no longer matches the gateway's. |
+
+In partitioned mode, `rotate_sync_epoch` and `rotate_mongodb_epoch` give every
+partition the new epoch in one transaction, so all tenants' clients detect the
+restore.
 
 ## Restore procedure
 

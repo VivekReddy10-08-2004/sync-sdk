@@ -90,6 +90,7 @@ class SQLiteStore:
         path: str | Path,
         *,
         client_id: str,
+        tenant_id: str | None = None,
         policy: SchedulingPolicy | None = None,
         max_pending: int | None = None,
         clock: Callable[[], float] = time.time,
@@ -98,7 +99,9 @@ class SQLiteStore:
         if max_pending is not None and max_pending < 1:
             raise ValueError("max_pending must be at least 1")
         raw_path = str(path)
-        shared_memory = raw_path.startswith("file:sync-sdk-") and "mode=memory" in raw_path
+        shared_memory = (
+            raw_path.startswith("file:sync-sdk-") and "mode=memory" in raw_path
+        )
         self._connect_path = (
             f"file:sync-sdk-{uuid4()}?mode=memory&cache=shared"
             if raw_path == ":memory:"
@@ -129,7 +132,10 @@ class SQLiteStore:
         if self._get("client_id") != client_id:
             self.db.close()
             raise ValueError("Database belongs to a different client_id")
+        if tenant_id is not None:
+            self.bind_tenant(tenant_id)
         self.client_id = client_id
+        self.tenant_id = self._get("tenant_id", "") or None
         self.policy = policy or SchedulingPolicy()
         self.max_pending = max_pending
         self.clock = clock
@@ -155,6 +161,7 @@ class SQLiteStore:
             self._worker_store = SQLiteStore(
                 self._connect_path,
                 client_id=self.client_id,
+                tenant_id=self.tenant_id,
                 policy=self.policy,
                 max_pending=self.max_pending,
                 clock=self.clock,
@@ -179,6 +186,18 @@ class SQLiteStore:
         future.add_done_callback(lambda _: self._worker_slots.release())
         return await asyncio.shield(asyncio.wrap_future(future))
 
+    def bind_tenant(self, tenant_id: str) -> None:
+        """Permanently bind this local database to one authenticated tenant."""
+        if not isinstance(tenant_id, str) or not tenant_id or "\x00" in tenant_id:
+            raise ValueError("tenant_id must be a nonempty string without NUL bytes")
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO metadata VALUES ('tenant_id', ?)", (tenant_id,)
+            )
+        if self._get("tenant_id") != tenant_id:
+            raise ValueError("Database belongs to a different tenant_id")
+        self.tenant_id = tenant_id
+
     def _migrate(self) -> None:
         """Upgrade a 0.2.0 outbox in one transaction.
 
@@ -191,9 +210,11 @@ class SQLiteStore:
                 "Database outbox was created by a newer SDK "
                 f"(schema {version}; this SDK supports {OUTBOX_SCHEMA_VERSION})"
             )
-        if version == OUTBOX_SCHEMA_VERSION and self.db.execute(
-            "SELECT 1 FROM outbox WHERE entity IS NULL"
-        ).fetchone() is None:
+        if (
+            version == OUTBOX_SCHEMA_VERSION
+            and self.db.execute("SELECT 1 FROM outbox WHERE entity IS NULL").fetchone()
+            is None
+        ):
             return
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -212,7 +233,8 @@ class SQLiteStore:
                 )
             """)
             dependency_columns = {
-                row[1] for row in self.db.execute("PRAGMA table_info(outbox_dependencies)")
+                row[1]
+                for row in self.db.execute("PRAGMA table_info(outbox_dependencies)")
             }
             if "kind" not in dependency_columns:
                 self.db.execute(
@@ -304,7 +326,11 @@ class SQLiteStore:
             self._set("retry_at", str(retry_at))
             self._set(
                 "retry_scheduled_at",
-                str((self.clock() if scheduled_at is None else scheduled_at) if attempts else 0),
+                str(
+                    (self.clock() if scheduled_at is None else scheduled_at)
+                    if attempts
+                    else 0
+                ),
             )
             self._set("retry_delay", str(delay or 0))
 
@@ -339,10 +365,16 @@ class SQLiteStore:
             parsed: list[ForeignKey] = []
             for field, target in foreign_keys.items():
                 entity, separator, target_field = target.rpartition(".")
-                if not field or not entity or not separator or target_field not in {
-                    "id",
-                    "entity_id",
-                }:
+                if (
+                    not field
+                    or not entity
+                    or not separator
+                    or target_field
+                    not in {
+                        "id",
+                        "entity_id",
+                    }
+                ):
                     raise ValueError(
                         "Foreign keys must map a payload field to '<entity>.id'"
                     )
@@ -353,7 +385,9 @@ class SQLiteStore:
             if not all(isinstance(item, ForeignKey) for item in normalized):
                 raise TypeError("foreign_keys must contain ForeignKey values")
         if len({item.fields for item in normalized}) != len(normalized):
-            raise ValueError("An entity cannot register the same foreign-key fields twice")
+            raise ValueError(
+                "An entity cannot register the same foreign-key fields twice"
+            )
         encoded = json.dumps(
             [asdict(item) for item in normalized], sort_keys=True, separators=(",", ":")
         )
@@ -403,9 +437,11 @@ class SQLiteStore:
     @staticmethod
     def _reference_values(payload: Mapping, relation: ForeignKey) -> tuple | None:
         values = SQLiteStore._values(payload, relation.fields)
-        if values is not None and len(relation.target_fields) == 1 and relation.target_fields[
-            0
-        ] in {"id", "entity_id"}:
+        if (
+            values is not None
+            and len(relation.target_fields) == 1
+            and relation.target_fields[0] in {"id", "entity_id"}
+        ):
             return (str(values[0]),)
         return values
 
@@ -491,7 +527,10 @@ class SQLiteStore:
         parent_payload = {**(local or {}).get("payload", {}), **mutation.payload}
         for child_entity, relations in self._foreign_keys.items():
             for relation in relations:
-                if relation.entity != mutation.entity or relation.on_delete != "restrict":
+                if (
+                    relation.entity != mutation.entity
+                    or relation.on_delete != "restrict"
+                ):
                     continue
                 parent_values = self._target_values(mutation, relation.target_fields)
                 if parent_values is None:
@@ -522,7 +561,8 @@ class SQLiteStore:
                         child = Mutation.model_validate_json(body)
                         before = (
                             payload is not None
-                            and self._reference_values(payload, relation) == parent_values
+                            and self._reference_values(payload, relation)
+                            == parent_values
                         )
                         if child.operation == "delete":
                             payload = None
@@ -532,7 +572,8 @@ class SQLiteStore:
                             payload = {**(payload or {}), **child.payload}
                         after = (
                             payload is not None
-                            and self._reference_values(payload, relation) == parent_values
+                            and self._reference_values(payload, relation)
+                            == parent_values
                         )
                         if before and not after:
                             cleanup = mutation_id
@@ -656,10 +697,7 @@ class SQLiteStore:
             self.db.executemany(
                 "INSERT INTO outbox_dependencies (mutation_id, depends_on, kind) "
                 "VALUES (?, ?, ?)",
-                [
-                    (mutation_id, prerequisite, "explicit")
-                    for prerequisite in explicit
-                ]
+                [(mutation_id, prerequisite, "explicit") for prerequisite in explicit]
                 + [
                     (mutation_id, prerequisite, "inferred")
                     for prerequisite in sorted(inferred)
@@ -782,7 +820,9 @@ class SQLiteStore:
         for row in rows:
             mutation_id = UUID(row[0])
             if row[2]:
-                reasons[mutation_id] = MutationResult.model_validate_json(row[2]).message
+                reasons[mutation_id] = MutationResult.model_validate_json(
+                    row[2]
+                ).message
             else:
                 reasons[mutation_id] = row[3]
         predecessors = {item.mutation_id: set(item.depends_on) for item in items}
@@ -875,9 +915,7 @@ class SQLiteStore:
                     effective_priority=priorities.get(mutation_id, row[3]),
                     explicit_dependencies=frozenset(kinds["explicit"]),
                     inferred_dependencies=frozenset(kinds["inferred"]),
-                    unresolved_prerequisites=prerequisite_statuses.get(
-                        mutation_id, {}
-                    ),
+                    unresolved_prerequisites=prerequisite_statuses.get(mutation_id, {}),
                     dependency_failures=failures.get(mutation_id, {}),
                     attempts=row[4],
                     dispatch_count=row[5],
@@ -1027,22 +1065,47 @@ class SQLiteStore:
             self._set("recovery", json.dumps(asdict(state)))
         return state
 
+    @property
+    def partition_id(self) -> str | None:
+        """The gateway partition this database's data belongs to; ``None`` if
+        unpartitioned or not yet known. Saved with the first page from a
+        partitioned gateway, atomically with it, and never changed: data and
+        pending mutations of one tenant never silently mix with another's.
+        """
+        return self._get("partition_id", "") or None
+
+    @property
+    def layout_version(self) -> int | None:
+        """The partition layout version saved with ``partition_id``."""
+        value = self._get("layout_version", "")
+        return int(value) if value else None
+
     def apply_page(self, page: ChangeBatch) -> None:
         """Validate a pulled page, then commit it, the cursor, and the epoch atomically.
 
         A page from a different history (another epoch, a withdrawn epoch, or
-        a high-water mark below the saved cursor) persists ``RecoveryRequired``
-        and raises it without applying anything. The cursor is never reset.
+        a high-water mark below the saved cursor) or another partition scope
+        persists ``RecoveryRequired`` and raises it without applying anything.
+        The cursor is never reset.
         """
         state = self.recovery_state
         if state is not None:
             raise state.error()
         cursor = self.cursor
-        divergence = page_divergence(page, epoch=self.epoch, cursor=cursor)
+        divergence = page_divergence(
+            page,
+            epoch=self.epoch,
+            cursor=cursor,
+            partition_id=self.partition_id,
+            layout_version=self.layout_version,
+        )
         if divergence is not None:
             self.require_recovery(divergence)
             raise divergence
         adopt_epoch = page.epoch is not None and self.epoch is None
+        adopt_scope = page.partition_id is not None and self.partition_id is None
+        if adopt_scope and page.layout_version is None:
+            raise ValueError("A partitioned page must carry its layout version")
         for change in page.changes:
             if change.sequence <= cursor:
                 raise ValueError("Change sequences must strictly increase")
@@ -1074,6 +1137,10 @@ class SQLiteStore:
             if adopt_epoch:
                 assert page.epoch is not None
                 self._set("epoch", page.epoch)
+            if adopt_scope:
+                assert page.partition_id is not None
+                self._set("partition_id", page.partition_id)
+                self._set("layout_version", str(page.layout_version))
 
     def get_record(self, entity: str, entity_id: str) -> dict | None:
         row = self.db.execute(

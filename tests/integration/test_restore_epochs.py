@@ -411,7 +411,11 @@ async def test_new_client_with_a_server_without_epochs(tmp_path):
             assert report.pushed == 1
             assert store.epoch is None and store.recovery_state is None
     # The unknown parameters are harmless to an old server: it ignores them.
-    assert sent == [{"cursor": "0"}, {"cursor": "0", "limit": "100"}]
+    assert sent == [
+        {"cursor": "0", "limit": "100", "layout": "0"},
+        {"cursor": "0", "layout": "0"},
+        {"cursor": "0", "limit": "100", "layout": "0"},
+    ]
 
 
 async def test_server_that_withdraws_epochs_stops_the_client(tmp_path):

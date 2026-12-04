@@ -103,8 +103,9 @@ Events are JSON with schema version `sync.change.v1`:
 
 | Field | Meaning |
 | --- | --- |
-| `event_id` | UUIDv5 of `dataset`, `epoch`, and `sequence`; of `dataset` and `sequence` alone for changes committed before epochs. Republishing a change gives the same ID. |
-| `partition_key` | `entity:entity_id`. `KafkaPublisher` uses it as the message key. |
+| `event_id` | UUIDv5 of `dataset`, `epoch`, and `sequence`; of `dataset` and `sequence` alone for changes committed before epochs. In tenant-partitioned mode the sync partition ID is included too, because every partition numbers its changes from 1. Republishing a change gives the same ID. |
+| `partition_key` | `entity:entity_id`; in tenant-partitioned mode `partition_id:entity:entity_id`. `KafkaPublisher` uses it as the message key. |
+| `partition_id` | The sync partition (tenant feed) the change belongs to; `null` in single-partition mode. Unrelated to Kafka topic partitions, which Kafka chooses from the message key. |
 | `sequence` | Position in the gateway's change log. Unique within one `epoch`. |
 | `payload` | Only fields listed in `payload_fields`; `null` for deletes and reference-only rules. |
 | `epoch` | [Database epoch](restores.md) the change was committed under; `null` for changes committed before epochs. Added without a schema version change: consumers that ignore unknown fields are unaffected. |
@@ -143,10 +144,15 @@ its own state change.
 SQL gateways need the `sync_relay_checkpoints` and `sync_relay_leases`
 tables. `initialize_sync_metadata` and `SQLAlchemyConfig.create_tables`
 create them; Alembic revisions `9b3e7d4a2c15` and `d2b8a6f4c901` migrate
-existing databases. MongoDB gateways use the matching
+existing databases (`5e9c3b7a1d24` adds the tenant-partition tables). MongoDB gateways use the matching
 `<prefix>relay_checkpoints` and `<prefix>relay_leases` collections.
 Lease expiry uses database time. Ownership is renewed while broker
 acknowledgments are in flight.
+
+In tenant-partitioned mode, run one relay per partition: pass
+`gateway.partition_feed(partition_id)` as the source and the same
+`partition_id` to `EventRelay`. Each partition gets its own checkpoint and
+lease, so relays for different tenants run in parallel.
 
 ## Telemetry
 

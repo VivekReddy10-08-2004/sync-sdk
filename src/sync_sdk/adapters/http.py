@@ -20,12 +20,14 @@ from ..ports import (
 class HTTPTransport:
     """Talk to ``create_sync_router`` over HTTP.
 
-    Sends the client's ``epoch`` and ``cursor`` as query parameters, which
-    servers without epoch support ignore, and turns a ``409`` with a
-    ``sync.recovery_required`` detail into ``RecoveryRequired``.
+    Sends the client's ``epoch``, ``cursor``, ``partition``, and ``layout`` as
+    query parameters, which older servers ignore, and turns a ``409`` with a
+    ``sync.recovery_required`` detail into ``RecoveryRequired``. The tenant is
+    never sent: the server derives it from the request's authentication.
     """
 
     supports_epochs = True
+    supports_partitions = True
 
     def __init__(
         self,
@@ -67,6 +69,10 @@ class HTTPTransport:
         detail = body.get("detail") if isinstance(body, dict) else None
         return MutationIdentityConflict.from_wire(detail)
 
+    @staticmethod
+    def _scope(**values: str | int | None) -> dict[str, str | int]:
+        return {name: value for name, value in values.items() if value is not None}
+
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         try:
             response = await self.client.request(method, self.prefix + path, **kwargs)
@@ -106,10 +112,10 @@ class HTTPTransport:
         *,
         epoch: str | None = None,
         cursor: int | None = None,
+        partition: str | None = None,
+        layout: int | None = None,
     ) -> list[MutationResult]:
-        params: dict[str, str | int] = {}
-        if epoch is not None:
-            params["epoch"] = epoch
+        params = self._scope(epoch=epoch, partition=partition, layout=layout)
         if cursor is not None:
             params["cursor"] = cursor
         response = await self._request(
@@ -124,11 +130,16 @@ class HTTPTransport:
             raise ProtocolError("Invalid mutation response from sync gateway") from error
 
     async def pull(
-        self, cursor: int, limit: int, *, epoch: str | None = None
+        self,
+        cursor: int,
+        limit: int,
+        *,
+        epoch: str | None = None,
+        partition: str | None = None,
+        layout: int | None = None,
     ) -> ChangeBatch:
-        params: dict[str, str | int] = {"cursor": cursor, "limit": limit}
-        if epoch is not None:
-            params["epoch"] = epoch
+        params = self._scope(epoch=epoch, partition=partition, layout=layout)
+        params.update(cursor=cursor, limit=limit)
         response = await self._request("GET", "/changes", params=params)
         try:
             return ChangeBatch.model_validate(response.json())

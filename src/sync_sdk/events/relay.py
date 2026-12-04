@@ -9,13 +9,14 @@ acknowledges a page. Delivery is at least once.
 
 import asyncio
 import math
+import random
 import time
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
 from ..models import ChangeBatch
-from ..ports import RecoveryRequired, page_divergence, supports_epochs
+from ..ports import RecoveryRequired, RetryableError, page_divergence, supports_epochs
 from ..telemetry import PipelineTelemetry, safe_telemetry
 from .envelope import EventRules
 from .ports import (
@@ -27,6 +28,7 @@ from .ports import (
     RelayCheckpointStore,
     RelayLease,
     RelayOwnershipLost,
+    checkpoint_key,
 )
 
 
@@ -86,6 +88,8 @@ class EventRelay:
         self.checkpoints, self.rules = checkpoints, rules
         self.name, self.batch_size = name, batch_size
         self.partition_id = partition_id
+        self.checkpoint_name = checkpoint_key(name, partition_id)
+        """Checkpoint key: the relay name alone for the default partition."""
         self.owner_id = owner_id or str(uuid4())
         self.lease_seconds = float(lease_seconds)
         self._coordinated = (
@@ -129,7 +133,7 @@ class EventRelay:
 
     async def _save(self, cursor: int) -> None:
         if self._coordinated is None:
-            await self.checkpoints.save(self.name, cursor)
+            await self.checkpoints.save(self.checkpoint_name, cursor)
             return
         if self._lease is None:
             raise RelayOwnershipLost("Relay has no active lease")
@@ -196,7 +200,7 @@ class EventRelay:
             attributes = {"sync.relay.name": self.name}
             try:
                 if not await self._acquire():
-                    cursor = await self.checkpoints.load(self.name)
+                    cursor = await self.checkpoints.load(self.checkpoint_name)
                     self.telemetry.count("sync.relay.standby", attributes=attributes)
                     return RelayReport(0, 0, cursor, False, standby=True)
                 return await self._relay_page(attributes)
@@ -206,9 +210,16 @@ class EventRelay:
 
     async def _relay_page(self, attributes: dict[str, str]) -> RelayReport:
         started = time.perf_counter()
-        cursor = await self.checkpoints.load(self.name)
+        cursor = await self.checkpoints.load(self.checkpoint_name)
         page = await self._read(cursor)
-        routed = [self.rules.route(change) for change in page.changes]
+        expected = None if self.partition_id == "default" else self.partition_id
+        if page.partition_id != expected:
+            raise ValueError(
+                "The relay's partition_id does not match the partition of its source"
+            )
+        routed = [
+            self.rules.route(change, page.partition_id) for change in page.changes
+        ]
         events = [event for event in routed if event is not None]
         skipped = len(routed) - len(events)
         if events:
@@ -241,27 +252,64 @@ class EventRelay:
         interval: float = 1.0,
         backoff_base: float = 1.0,
         backoff_cap: float = 60.0,
+        permanent_errors: tuple[type[BaseException], ...] = (),
     ) -> None:
-        """Relay until cancelled, backing off after failures.
+        """Relay until cancelled, backing off after temporary failures.
 
         A full page is followed immediately by the next; an empty or partial
-        page waits ``interval`` seconds. Errors are counted, never dropped
-        silently, and retried after an exponential delay, except
-        ``RecoveryRequired``: the source's history no longer matches this
-        relay's checkpoint, so the relay stops by raising it.
+        page waits ``interval`` seconds, and so does a standby relay whose
+        lease another process holds. Temporary failures (broker or database
+        outages, network errors) are counted and retried after a capped
+        exponential delay with jitter. The relay stops by raising:
+
+        - ``RecoveryRequired``: the source's history no longer matches this
+          relay's checkpoint (for example after a restore);
+        - ``RelayOwnershipLost``: another relay took over this lease;
+        - permanent errors, which retrying cannot fix: configuration and
+          programming errors (``ValueError``, ``TypeError``,
+          ``PermissionError``, ``NotImplementedError``) and any type in
+          ``permanent_errors``, such as your Kafka client's authentication
+          error. A ``PublishFailed`` is classified by its cause.
         """
         if interval <= 0 or backoff_base <= 0 or backoff_cap < backoff_base:
             raise ValueError("Invalid relay timing")
+        permanent = _PERMANENT_ERRORS + tuple(permanent_errors)
         failures = 0
         while True:
             try:
                 report = await self.relay_once()
             except (RecoveryRequired, RelayOwnershipLost):
                 raise
-            except Exception:  # noqa: BLE001 -- retry; the log keeps every change
+            except Exception as error:
+                if _is_permanent(error, permanent):
+                    raise
                 failures += 1
                 delay = min(backoff_cap, backoff_base * 2 ** min(failures - 1, 30))
-                await asyncio.sleep(delay)
+                # Jitter spreads retries of many relays after a shared outage.
+                await asyncio.sleep(random.uniform(delay / 2, delay))
                 continue
             failures = 0
             await asyncio.sleep(0 if report.has_more else interval)
+
+
+_PERMANENT_ERRORS: tuple[type[BaseException], ...] = (
+    ValueError,
+    TypeError,
+    PermissionError,
+    NotImplementedError,
+)
+
+
+def _is_permanent(
+    error: BaseException, permanent: tuple[type[BaseException], ...]
+) -> bool:
+    """Classify ``error``, looking through ``PublishFailed`` to its cause."""
+    seen = 0
+    current: BaseException | None = error
+    while current is not None and seen < 10:
+        if isinstance(current, permanent) and not isinstance(current, RetryableError):
+            return True
+        if not isinstance(current, PublishFailed):
+            return False
+        current, seen = current.__cause__, seen + 1
+    return False

@@ -15,13 +15,16 @@ from .ports import (
     AsyncStoreExecution,
     DispatchTracking,
     LocalStore,
+    PartitionTracking,
     ProtocolError,
     RecoveryRequired,
     RecoveryTracking,
     RetryableError,
     RetryTimingTracking,
     SyncTransport,
+    TenantAuthorizationError,
     supports_epochs,
+    supports_partitions,
 )
 from .telemetry import PipelineTelemetry, safe_telemetry
 
@@ -54,6 +57,7 @@ class SyncClient:
         monotonic: Callable[[], float] = time.monotonic,
         jitter: Callable[[], float] = random.random,
         telemetry: PipelineTelemetry | None = None,
+        tenant_id: str | None = None,
     ):
         if not 1 <= batch_size <= 1000 or max_batches < 1:
             raise ValueError("Invalid batch limits")
@@ -68,7 +72,14 @@ class SyncClient:
 
             transport = HTTPTransport(http, clock=clock)
         assert transport is not None
+        if tenant_id is None:
+            context = getattr(transport, "context", None)
+            tenant_id = getattr(context, "tenant_id", None)
+        bind_tenant = getattr(store, "bind_tenant", None)
+        if tenant_id is not None and bind_tenant is not None:
+            bind_tenant(tenant_id)
         self.store, self.transport = store, transport
+        self.tenant_id = tenant_id
         self.batch_size, self.max_batches = batch_size, max_batches
         self.backoff_base, self.backoff_cap = backoff_base, backoff_cap
         self.max_retry_after = max_retry_after
@@ -201,6 +212,38 @@ class SyncClient:
         target = getattr(self.store, operation)
         return target(*args, **kwargs) if callable(target) else target
 
+    async def _scope(self) -> dict[str, Any]:
+        """The partition scope to send: saved partition and layout (0 if none).
+
+        Sent only when both the transport and the store support partitions;
+        a partitioned gateway refuses clients that cannot remember a scope.
+        """
+        if not supports_partitions(self.transport) or not isinstance(
+            self.store, PartitionTracking
+        ):
+            return {}
+        return {
+            "partition": await self._store_call("partition_id"),
+            "layout": await self._store_call("layout_version") or 0,
+        }
+
+    async def _initialize_partition_scope(
+        self, *, epoch: str | None
+    ) -> ChangeBatch | None:
+        """Learn a partition before the first push, without trusting an unbound DB."""
+        if not supports_partitions(self.transport) or not isinstance(
+            self.store, PartitionTracking
+        ):
+            return None
+        if await self._store_call("partition_id") is not None:
+            return None
+        page = await self._pull(epoch=epoch, cursor=await self._store_call("cursor"))
+        if page.partition_id is not None and self.tenant_id is None:
+            raise TenantAuthorizationError(
+                "Bind the local database to its authenticated tenant before syncing"
+            )
+        return page
+
     async def _push(
         self,
         batch: list[Mutation],
@@ -210,13 +253,17 @@ class SyncClient:
     ) -> list[MutationResult]:
         if supports_epochs(self.transport):
             transport: Any = self.transport
-            return await transport.push(batch, epoch=epoch, cursor=cursor)
+            return await transport.push(
+                batch, epoch=epoch, cursor=cursor, **await self._scope()
+            )
         return await self.transport.push(batch)
 
     async def _pull(self, *, epoch: str | None, cursor: int) -> ChangeBatch:
         if supports_epochs(self.transport):
             transport: Any = self.transport
-            return await transport.pull(cursor, self.batch_size, epoch=epoch)
+            return await transport.pull(
+                cursor, self.batch_size, epoch=epoch, **await self._scope()
+            )
         return await self.transport.pull(cursor, self.batch_size)
 
     async def _schedule_retry(
@@ -235,9 +282,7 @@ class SyncClient:
         self._retry_attempts = attempts
         self._retry_deadline = self.monotonic() + delay
 
-    async def _retry_wait(
-        self, attempts: int, retry_at: float
-    ) -> tuple[float, bool]:
+    async def _retry_wait(self, attempts: int, retry_at: float) -> tuple[float, bool]:
         now = self.clock()
         adjusted = False
         if isinstance(self.store, RetryTimingTracking):
@@ -309,6 +354,23 @@ class SyncClient:
                             retry_clock_adjusted=clock_adjusted,
                         )
 
+                    epoch = (
+                        await self._store_call("epoch")
+                        if isinstance(self.store, RecoveryTracking)
+                        else None
+                    )
+                    first_page = (
+                        await self._initialize_partition_scope(epoch=epoch)
+                        if queue_depth
+                        else None
+                    )
+                    if first_page is not None and first_page.partition_id is not None:
+                        try:
+                            await self._store_call("apply_page", first_page)
+                        except ValueError as error:
+                            raise ProtocolError("Invalid change-feed page") from error
+                        pulled += len(first_page.changes)
+
                     for _ in range(self.max_batches):
                         batch = await self._store_call("pending", self.batch_size)
                         if not batch:
@@ -316,7 +378,7 @@ class SyncClient:
                         if isinstance(self.store, DispatchTracking):
                             await self._store_call(
                                 "mark_dispatched",
-                                [mutation.mutation_id for mutation in batch]
+                                [mutation.mutation_id for mutation in batch],
                             )
                         cursor = await self._store_call("cursor")
                         epoch = (

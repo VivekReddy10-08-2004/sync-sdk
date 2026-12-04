@@ -535,7 +535,7 @@ async def test_client_priority_and_dispatch_tracking(client, tmp_path):
     offline = [True]
 
     async def handle(request):
-        if offline[0]:
+        if offline[0] and request.method == "POST":
             raise httpx.ConnectError("offline", request=request)
         return await client.request(
             request.method,
