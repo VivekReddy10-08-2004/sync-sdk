@@ -51,6 +51,43 @@ class MutationIdentityConflict(Exception):
             return None
 
 
+class TenantAuthorizationError(PermissionError):
+    """The request has no trusted scope, or contradicts its trusted identity.
+
+    Raised before any read or write. The message never names another tenant
+    or partition.
+    """
+
+    WIRE_CODE: Final = "sync.tenant_authorization_failed"
+
+    def __init__(
+        self, message: str = "The request is not authorized for this sync scope"
+    ):
+        super().__init__(message)
+
+    def to_wire(self) -> dict[str, str]:
+        return {"code": self.WIRE_CODE, "message": str(self)}
+
+
+class PartitioningRequired(Exception):
+    """A client without partition support called a partitioned gateway.
+
+    Such a client cannot detect a change of tenant or partition layout, so it
+    is refused instead of being served with weaker guarantees.
+    """
+
+    WIRE_CODE: Final = "sync.partitioning_required"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This gateway is partitioned; upgrade the client to a version that "
+            "sends its partition and layout"
+        )
+
+    def to_wire(self) -> dict[str, str]:
+        return {"code": self.WIRE_CODE, "message": str(self)}
+
+
 class RetryableError(Exception):
     """A transport can be retried without changing mutation IDs."""
 
@@ -83,7 +120,13 @@ class QueueFull(Exception):
     """
 
 
-RecoveryReason = Literal["epoch_changed", "cursor_ahead", "epoch_withdrawn"]
+RecoveryReason = Literal[
+    "epoch_changed",
+    "cursor_ahead",
+    "epoch_withdrawn",
+    "scope_changed",
+    "layout_changed",
+]
 """Why a client's checkpoint no longer matches the gateway's history.
 
 ``epoch_changed``: the gateway's database epoch differs from the one the
@@ -92,6 +135,10 @@ client synced with, so the database was restored (or replaced) since.
 so the gateway's history moved backwards without an epoch rotation.
 ``epoch_withdrawn``: a gateway that reported epochs stopped reporting them, so
 the client can no longer verify the history.
+``scope_changed``: the client's saved partition differs from the partition the
+gateway now serves it (another tenant signed in, or partitioning was removed).
+``layout_changed``: the gateway's partition layout version differs from the
+one the client synced with, so its offsets cannot be trusted.
 """
 
 _DEFAULT_MESSAGES: Final[dict[str, str]] = {
@@ -101,6 +148,10 @@ _DEFAULT_MESSAGES: Final[dict[str, str]] = {
     "change; the gateway history moved backwards",
     "epoch_withdrawn": "The gateway stopped reporting its database epoch, so its "
     "history can no longer be verified",
+    "scope_changed": "The gateway serves this client a different partition than the "
+    "one its local data belongs to",
+    "layout_changed": "The gateway's partition layout changed since this client "
+    "last synced",
 }
 
 
@@ -221,6 +272,17 @@ class FeedHead:
     epoch: str
     sequence: int
     """The latest committed change sequence (the high-water mark)."""
+    partition_id: str | None = None
+    """The partition whose head this is; ``None`` for a single-partition feed."""
+    layout_version: int | None = None
+
+
+@dataclass(frozen=True)
+class PartitionRef:
+    """A provisioned partition, as resolved from a tenant."""
+
+    partition_id: str
+    layout_version: int
 
 
 @dataclass(frozen=True)
@@ -234,6 +296,8 @@ class MutationIdentity:
     client_id: str
     fingerprint_version: int | None = None
     fingerprint: str | None = None
+    tenant_id: str | None = None
+    """Tenant that executed the mutation; ``None`` in single-partition mode."""
 
 
 @dataclass(frozen=True)
@@ -246,14 +310,28 @@ class RetryTiming:
 
 
 def page_divergence(
-    page: ChangeBatch, *, epoch: str | None, cursor: int
+    page: ChangeBatch,
+    *,
+    epoch: str | None,
+    cursor: int,
+    partition_id: str | None = None,
+    layout_version: int | None = None,
 ) -> RecoveryRequired | None:
-    """Return why ``page`` contradicts a reader's saved epoch and cursor, if it does.
+    """Return why ``page`` contradicts a reader's saved checkpoint, if it does.
 
     ``epoch`` is the epoch the reader saved (``None`` if it never saw one) and
     ``cursor`` the position it requested from. Pages from servers without
     epochs carry neither field and are accepted while the reader has no epoch.
+    ``partition_id`` and ``layout_version`` are the partition scope the reader
+    saved; a reader without one adopts the scope of its first page.
     """
+    if partition_id is not None and page.partition_id != partition_id:
+        return RecoveryRequired("scope_changed", client_epoch=epoch, cursor=cursor)
+    if partition_id is None and page.partition_id is not None and cursor > 0:
+        # Progress saved before partitioning cannot belong to this partition.
+        return RecoveryRequired("scope_changed", client_epoch=epoch, cursor=cursor)
+    if layout_version is not None and page.layout_version != layout_version:
+        return RecoveryRequired("layout_changed", client_epoch=epoch, cursor=cursor)
     if epoch is not None and page.epoch is None:
         return RecoveryRequired("epoch_withdrawn", client_epoch=epoch, cursor=cursor)
     if epoch is not None and page.epoch != epoch:
@@ -285,6 +363,17 @@ def supports_epochs(component: object) -> bool:
     without the attribute are called exactly as before.
     """
     return getattr(component, "supports_epochs", False) is True
+
+
+def supports_partitions(component: object) -> bool:
+    """True when a transport or remote store accepts the partition keywords.
+
+    Partition-aware components set ``supports_partitions = True`` and also
+    accept ``partition`` (the saved partition ID or ``None``) and ``layout``
+    (the saved layout version, or ``0`` before the first page) on ``push``
+    and ``pull``, or on ``apply_mutations`` and ``get_changes``.
+    """
+    return getattr(component, "supports_partitions", False) is True
 
 
 class SyncTransport(Protocol):
@@ -329,6 +418,20 @@ class RecoveryTracking(Protocol):
     @property
     def recovery_state(self) -> RecoveryState | None: ...
     def require_recovery(self, error: RecoveryRequired) -> RecoveryState: ...
+
+
+@runtime_checkable
+class PartitionTracking(Protocol):
+    """Optional LocalStore capability: remember the partition scope of the data.
+
+    Saved with the first page from a partitioned gateway, in the same
+    transaction as that page, and never changed afterwards.
+    """
+
+    @property
+    def partition_id(self) -> str | None: ...
+    @property
+    def layout_version(self) -> int | None: ...
 
 
 @runtime_checkable
@@ -416,6 +519,31 @@ class EpochAwareStore(Protocol):
     """
 
     async def feed_head(self) -> FeedHead: ...
+
+
+@runtime_checkable
+class PartitionedStore(Protocol):
+    """GatewayStore in partitioned mode: one clock and feed per tenant partition.
+
+    Stores set ``partitioned = True``. ``transaction``, ``get_changes`` and
+    ``feed_head`` then take the partition to use, which the gateway resolves
+    from the trusted tenant with ``partition_for``.
+    """
+
+    partitioned: bool
+
+    async def partition_for(self, tenant_id: str) -> PartitionRef:
+        """Return the tenant's partition or raise ``TenantAuthorizationError``."""
+        ...
+
+    def transaction(
+        self, partition_id: str, *, tenant_id: str
+    ) -> AbstractAsyncContextManager[GatewayTransaction]: ...
+    async def get_changes(
+        self, cursor: int, limit: int, *, partition_id: str
+    ) -> ChangeBatch: ...
+    async def feed_head(self, partition_id: str) -> FeedHead: ...
+    async def health_check(self) -> bool: ...
 
 
 class RemoteStore(Protocol):

@@ -9,13 +9,16 @@ from fastapi.routing import APIRoute
 from pydantic import Field
 
 from ..gateway import MAX_MUTATIONS_PER_BATCH
-from ..models import ChangeBatch, Mutation, MutationResult
+from ..models import ChangeBatch, Mutation, MutationResult, SyncContext
 from ..ports import (
     MutationIdentityConflict,
+    PartitioningRequired,
     RecoveryRequired,
     RemoteStore,
     RetryableError,
+    TenantAuthorizationError,
     supports_epochs,
+    supports_partitions,
 )
 
 _EPOCH_QUERY = Query(
@@ -24,6 +27,39 @@ _EPOCH_QUERY = Query(
     pattern=r"^[A-Za-z0-9._:-]+$",
     description="Database epoch the client last synced with.",
 )
+
+
+_PARTITION_QUERY = Query(
+    min_length=1,
+    max_length=64,
+    pattern=r"^[A-Za-z0-9._:-]+$",
+    description="Partition the client's local data belongs to.",
+)
+_LAYOUT_QUERY = Query(
+    ge=0,
+    description="Partition layout version the client synced with; 0 before its "
+    "first page from a partitioned gateway.",
+)
+
+
+async def _no_context() -> None:
+    return None
+
+
+def _scope_arguments(
+    gateway: RemoteStore,
+    context: SyncContext | None,
+    partition: str | None,
+    layout: int | None,
+) -> dict[str, Any]:
+    if partition is not None and not layout:
+        raise HTTPException(422, "partition requires a positive layout")
+    if not supports_partitions(gateway):
+        if context is not None:
+            # Never let a host believe an unscoped gateway enforces its tenant.
+            raise HTTPException(500, "The gateway does not support a sync context")
+        return {}
+    return {"partition": partition, "layout": layout, "context": context}
 
 
 def _recovery_response(error: RecoveryRequired) -> HTTPException:
@@ -85,6 +121,7 @@ def _limited_route(max_request_bytes: int) -> type[APIRoute]:
 def create_sync_router(
     get_gateway: Callable[..., RemoteStore],
     *,
+    get_context: Callable[..., SyncContext | None] | None = None,
     prefix: str = "/v1/sync",
     max_request_bytes: int = 8 * 1024 * 1024,
 ) -> APIRouter:
@@ -94,6 +131,13 @@ def create_sync_router(
     optional ``cursor``. Requests without them behave exactly as before. A
     divergence is answered with HTTP 409 and a ``sync.recovery_required``
     detail.
+
+    ``get_context`` is a FastAPI dependency that authenticates the request and
+    returns its trusted ``SyncContext``; partitioned gateways require it. Its
+    tenant must come from authenticated state, never from client input. Both
+    routes then also accept ``partition`` and ``layout``. A request outside the
+    authenticated scope gets HTTP 403, and a client too old to send its
+    partition and layout to a partitioned gateway gets HTTP 426.
     """
     if (
         isinstance(max_request_bytes, bool)
@@ -111,40 +155,56 @@ def create_sync_router(
     async def push(
         mutations: Annotated[list[Mutation], Field(max_length=MAX_MUTATIONS_PER_BATCH)],
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
+        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
         epoch: Annotated[str | None, _EPOCH_QUERY] = None,
         cursor: Annotated[
             int | None,
             Query(ge=0, description="Cursor the client last synced to."),
         ] = None,
+        partition: Annotated[str | None, _PARTITION_QUERY] = None,
+        layout: Annotated[int | None, _LAYOUT_QUERY] = None,
     ):
+        scope = _scope_arguments(gateway, context, partition, layout)
         try:
             if supports_epochs(gateway):
                 aware: Any = gateway
                 return await aware.apply_mutations(
-                    mutations, epoch=epoch, cursor=cursor
+                    mutations, epoch=epoch, cursor=cursor, **scope
                 )
             return await gateway.apply_mutations(mutations)
         except RecoveryRequired as error:
             raise _recovery_response(error) from error
         except MutationIdentityConflict as error:
             raise HTTPException(status_code=409, detail=error.to_wire()) from error
+        except TenantAuthorizationError as error:
+            raise HTTPException(status_code=403, detail=error.to_wire()) from error
+        except PartitioningRequired as error:
+            raise HTTPException(status_code=426, detail=error.to_wire()) from error
         except RetryableError as error:
             raise _retryable_response(error) from error
 
     @router.get("/changes", response_model=ChangeBatch)
     async def pull(
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
+        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
         cursor: int = Query(0, ge=0),
         limit: int = Query(100, ge=1, le=1000),
         epoch: Annotated[str | None, _EPOCH_QUERY] = None,
+        partition: Annotated[str | None, _PARTITION_QUERY] = None,
+        layout: Annotated[int | None, _LAYOUT_QUERY] = None,
     ):
+        scope = _scope_arguments(gateway, context, partition, layout)
         try:
             if supports_epochs(gateway):
                 aware: Any = gateway
-                return await aware.get_changes(cursor, limit, epoch=epoch)
+                return await aware.get_changes(cursor, limit, epoch=epoch, **scope)
             return await gateway.get_changes(cursor, limit)
         except RecoveryRequired as error:
             raise _recovery_response(error) from error
+        except TenantAuthorizationError as error:
+            raise HTTPException(status_code=403, detail=error.to_wire()) from error
+        except PartitioningRequired as error:
+            raise HTTPException(status_code=426, detail=error.to_wire()) from error
         except RetryableError as error:
             raise _retryable_response(error) from error
 

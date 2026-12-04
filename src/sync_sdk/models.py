@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Annotated, Any, Final, Literal
 from uuid import UUID, uuid4
 
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 _EPOCH_PATTERN: Final = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 MUTATION_FINGERPRINT_VERSION: Final = 1
@@ -34,6 +34,37 @@ def new_epoch() -> str:
 Epoch = Annotated[str, AfterValidator(validate_epoch)]
 
 
+def validate_partition_id(partition_id: str) -> str:
+    """Return ``partition_id`` if valid, else raise ``ValueError``.
+
+    Partition IDs use the same safe alphabet as epochs: 1 to 64 letters,
+    digits, ``.``, ``_``, ``:``, or ``-``.
+    """
+    if not isinstance(partition_id, str) or _EPOCH_PATTERN.fullmatch(partition_id) is None:
+        raise ValueError(
+            "A partition ID must be 1-64 characters of letters, digits, "
+            "'.', '_', ':', or '-'"
+        )
+    return partition_id
+
+
+PartitionId = Annotated[str, AfterValidator(validate_partition_id)]
+
+
+class SyncContext(BaseModel):
+    """Trusted synchronization identity established by the host application.
+
+    Build it from authenticated request state, never from request fields the
+    client controls. Partitioned gateways require it; single-partition
+    gateways refuse it, so a host cannot believe a legacy gateway is scoped.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tenant_id: str = Field(min_length=1, max_length=191, pattern=r"^[^\x00]+$")
+    client_id: str = Field(min_length=1, max_length=191, pattern=r"^[^\x00]+$")
+
+
 class Mutation(BaseModel):
     mutation_id: UUID
     client_id: str
@@ -45,8 +76,12 @@ class Mutation(BaseModel):
     created_at: datetime
 
 
-def mutation_fingerprint(mutation: Mutation) -> str:
-    """Return the canonical identity of fields that affect remote execution."""
+def mutation_fingerprint(mutation: Mutation, *, tenant_id: str | None = None) -> str:
+    """Return the canonical identity of fields that affect remote execution.
+
+    In partitioned mode ``tenant_id`` binds the mutation to the tenant that
+    executed it, so the same ID replayed by another tenant cannot match.
+    """
     content = mutation.model_dump(
         mode="json",
         include={
@@ -58,8 +93,11 @@ def mutation_fingerprint(mutation: Mutation) -> str:
             "base_version",
         },
     )
+    canonical = {"version": MUTATION_FINGERPRINT_VERSION, **content}
+    if tenant_id is not None:
+        canonical["tenant_id"] = tenant_id
     encoded = json.dumps(
-        {"version": MUTATION_FINGERPRINT_VERSION, **content},
+        canonical,
         allow_nan=False,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -99,3 +137,11 @@ class ChangeBatch(BaseModel):
     """
     high_water: int | None = Field(default=None, ge=0)
     """The latest committed change sequence when the page was read."""
+    partition_id: PartitionId | None = None
+    """The partition this page belongs to; ``None`` from single-partition gateways.
+
+    In partitioned mode ``cursor``, ``high_water``, and change sequences are
+    positions in this partition's own feed.
+    """
+    layout_version: int | None = Field(default=None, ge=1)
+    """Version of the gateway's partition layout; ``None`` when unpartitioned."""

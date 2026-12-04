@@ -1,6 +1,6 @@
 from .client import SyncClient, SyncReport
 from .gateway import SyncGateway
-from .models import Change, ChangeBatch, Mutation, MutationResult
+from .models import Change, ChangeBatch, Mutation, MutationResult, SyncContext
 from .ports import (
     AsyncStoreExecution,
     DispatchTracking,
@@ -13,6 +13,10 @@ from .ports import (
     MutationIdentityConflict,
     MutationIdentityTracking,
     MutationRejected,
+    PartitionedStore,
+    PartitioningRequired,
+    PartitionRef,
+    PartitionTracking,
     ProtocolError,
     QueueFull,
     RecoveryRequired,
@@ -22,6 +26,7 @@ from .ports import (
     RetryTiming,
     RetryTimingTracking,
     SyncTransport,
+    TenantAuthorizationError,
 )
 from .registry import Entity, EntityRegistry
 from .scheduling import (
@@ -55,6 +60,10 @@ __all__ = [
     "MutationRejected",
     "MutationResult",
     "NoOpTelemetry",
+    "PartitionRef",
+    "PartitionTracking",
+    "PartitionedStore",
+    "PartitioningRequired",
     "PipelineTelemetry",
     "ProtocolError",
     "QueueFull",
@@ -68,9 +77,11 @@ __all__ = [
     "SQLiteStore",
     "SchedulingPolicy",
     "SyncClient",
+    "SyncContext",
     "SyncGateway",
     "SyncReport",
     "SyncTransport",
+    "TenantAuthorizationError",
 ]
 
 
