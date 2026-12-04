@@ -1,5 +1,6 @@
 """Mount sync routes in a developer's existing FastAPI application."""
 
+import math
 from collections.abc import Callable
 from typing import Annotated, Any
 
@@ -13,6 +14,7 @@ from ..ports import (
     MutationIdentityConflict,
     RecoveryRequired,
     RemoteStore,
+    RetryableError,
     supports_epochs,
 )
 
@@ -28,6 +30,23 @@ def _recovery_response(error: RecoveryRequired) -> HTTPException:
     # 409: the request conflicts with the database's current history. Clients
     # recognize the body by detail.code; older clients stop on any 409.
     return HTTPException(status_code=409, detail=error.to_wire())
+
+
+def _retryable_response(error: RetryableError) -> HTTPException:
+    headers = None
+    hint = error.retry_after
+    if (
+        not isinstance(hint, bool)
+        and isinstance(hint, (int, float))
+        and math.isfinite(hint)
+        and hint >= 0
+    ):
+        headers = {"Retry-After": str(math.ceil(hint))}
+    return HTTPException(
+        status_code=503,
+        detail={"code": "retryable_error"},
+        headers=headers,
+    )
 
 
 def _limited_route(max_request_bytes: int) -> type[APIRoute]:
@@ -90,9 +109,7 @@ def create_sync_router(
 
     @router.post("/mutations", response_model=list[MutationResult])
     async def push(
-        mutations: Annotated[
-            list[Mutation], Field(max_length=MAX_MUTATIONS_PER_BATCH)
-        ],
+        mutations: Annotated[list[Mutation], Field(max_length=MAX_MUTATIONS_PER_BATCH)],
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
         epoch: Annotated[str | None, _EPOCH_QUERY] = None,
         cursor: Annotated[
@@ -111,6 +128,8 @@ def create_sync_router(
             raise _recovery_response(error) from error
         except MutationIdentityConflict as error:
             raise HTTPException(status_code=409, detail=error.to_wire()) from error
+        except RetryableError as error:
+            raise _retryable_response(error) from error
 
     @router.get("/changes", response_model=ChangeBatch)
     async def pull(
@@ -126,5 +145,7 @@ def create_sync_router(
             return await gateway.get_changes(cursor, limit)
         except RecoveryRequired as error:
             raise _recovery_response(error) from error
+        except RetryableError as error:
+            raise _retryable_response(error) from error
 
     return router
