@@ -1,6 +1,10 @@
 """Reusable mutation pipeline with no database or web framework imports."""
 
+import asyncio
+import math
 import time
+from contextlib import asynccontextmanager
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -9,8 +13,10 @@ from .models import (
     ChangeBatch,
     Mutation,
     MutationResult,
+    SyncContext,
     mutation_fingerprint,
     validate_epoch,
+    validate_partition_id,
 )
 from .ports import (
     EpochAwareStore,
@@ -19,7 +25,11 @@ from .ports import (
     MutationIdentityConflict,
     MutationIdentityTracking,
     MutationRejected,
+    PartitioningRequired,
+    PartitionRef,
     RecoveryRequired,
+    RetryableError,
+    TenantAuthorizationError,
 )
 from .registry import EntityRegistry
 from .telemetry import PipelineTelemetry, safe_telemetry
@@ -56,16 +66,35 @@ def _check_history(
         )
 
 
-def _check_arguments(epoch: str | None, cursor: int | None) -> None:
+def _check_arguments(
+    epoch: str | None,
+    cursor: int | None,
+    partition: str | None = None,
+    layout: int | None = None,
+) -> None:
     if epoch is not None:
         validate_epoch(epoch)
     if cursor is not None and (isinstance(cursor, bool) or cursor < 0):
         raise ValueError("cursor must be a non-negative integer")
+    if partition is not None:
+        validate_partition_id(partition)
+    if layout is not None and (isinstance(layout, bool) or layout < 0):
+        raise ValueError("layout must be a non-negative integer")
+    if partition is not None and not layout:
+        raise ValueError("A client that sends its partition must send its layout")
 
 
 class SyncGateway:
     supports_epochs = True
     """Accepts the client's ``epoch`` and ``cursor`` (see ``supports_epochs``)."""
+    supports_partitions = True
+    """Accepts ``partition``, ``layout``, and a trusted ``context``.
+
+    A single-partition store serves clients exactly as before and refuses a
+    ``context``: it has no tenant boundary to enforce. A partitioned store
+    (``store.partitioned is True``) requires a context on every call and
+    serves only the context's tenant partition.
+    """
 
     def __init__(
         self,
@@ -73,9 +102,104 @@ class SyncGateway:
         entities: EntityRegistry,
         *,
         telemetry: PipelineTelemetry | None = None,
+        max_concurrency: int | None = None,
+        admission_timeout: float = 1.0,
     ):
+        """``max_concurrency`` bounds the pushes and pulls this process runs at
+        once. Requests that wait longer than ``admission_timeout`` seconds for a
+        slot fail with a retryable ``overloaded`` error instead of queueing
+        without limit. ``None`` (the default) admits everything.
+        """
+        if max_concurrency is not None and (
+            isinstance(max_concurrency, bool) or max_concurrency < 1
+        ):
+            raise ValueError("max_concurrency must be a positive integer")
+        if not math.isfinite(admission_timeout) or admission_timeout < 0:
+            raise ValueError("admission_timeout must be a non-negative number")
         self.store, self.entities = store, entities
         self.telemetry = safe_telemetry(telemetry)
+        self.admission_timeout = admission_timeout
+        self._slots = (
+            asyncio.Semaphore(max_concurrency) if max_concurrency is not None else None
+        )
+
+    @property
+    def partitioned(self) -> bool:
+        return getattr(self.store, "partitioned", False) is True
+
+    @asynccontextmanager
+    async def _admit(self):
+        if self._slots is None:
+            yield
+            return
+        try:
+            await asyncio.wait_for(self._slots.acquire(), self.admission_timeout)
+        except TimeoutError:
+            self.telemetry.count("sync.gateway.admission.rejected")
+            raise RetryableError(
+                "The gateway is at its concurrency limit",
+                reason="overloaded",
+                retry_after=1,
+            ) from None
+        try:
+            yield
+        finally:
+            self._slots.release()
+
+    async def _scope(
+        self,
+        context: SyncContext | None,
+        *,
+        partition: str | None,
+        layout: int | None,
+        cursor: int | None,
+        client_epoch: str | None,
+    ) -> PartitionRef | None:
+        """Resolve the partition a request may use, from trusted context only."""
+        if not self.partitioned:
+            if context is not None:
+                raise TenantAuthorizationError(
+                    "This gateway is not partitioned and cannot enforce a tenant "
+                    "scope; configure a partitioned store or omit the context"
+                )
+            if partition is not None:
+                raise RecoveryRequired(
+                    "scope_changed", client_epoch=client_epoch, cursor=cursor
+                )
+            return None
+        if context is None:
+            raise TenantAuthorizationError()
+        if layout is None:
+            raise PartitioningRequired()
+        store: Any = self.store
+        ref: PartitionRef = await store.partition_for(context.tenant_id)
+        if partition is None:
+            if cursor:
+                # Progress from before partitioning, or from another scope.
+                raise RecoveryRequired(
+                    "scope_changed", client_epoch=client_epoch, cursor=cursor
+                )
+        elif partition != ref.partition_id:
+            raise RecoveryRequired(
+                "scope_changed", client_epoch=client_epoch, cursor=cursor
+            )
+        elif layout != ref.layout_version:
+            raise RecoveryRequired(
+                "layout_changed", client_epoch=client_epoch, cursor=cursor
+            )
+        return ref
+
+    def _count_refusal(self, error: Exception) -> None:
+        if isinstance(error, RecoveryRequired):
+            self.telemetry.count(
+                "sync.gateway.recovery_required",
+                attributes={"sync.recovery.reason": error.reason},
+            )
+        elif isinstance(error, (TenantAuthorizationError, PartitioningRequired)):
+            self.telemetry.count(
+                "sync.gateway.scope_refused",
+                attributes={"sync.refusal": type(error).__name__},
+            )
 
     async def apply_mutations(
         self,
@@ -83,6 +207,9 @@ class SyncGateway:
         *,
         epoch: str | None = None,
         cursor: int | None = None,
+        partition: str | None = None,
+        layout: int | None = None,
+        context: SyncContext | None = None,
     ) -> list[MutationResult]:
         """Apply a batch atomically and return one result per mutation.
 
@@ -90,12 +217,23 @@ class SyncGateway:
         with. When given, they are checked under the write lock before
         anything is applied: a different epoch, or a cursor beyond the latest
         committed change, raises ``RecoveryRequired`` and applies nothing.
+
+        In partitioned mode the batch runs in the partition of
+        ``context.tenant_id`` under that partition's lock only, every mutation
+        must carry ``context.client_id``, and ``partition`` and ``layout`` are
+        checked against the partition the context resolves to.
         """
         if len(mutations) > MAX_MUTATIONS_PER_BATCH:
             raise ValueError(
                 f"A mutation batch cannot exceed {MAX_MUTATIONS_PER_BATCH} items"
             )
-        _check_arguments(epoch, cursor)
+        _check_arguments(epoch, cursor, partition, layout)
+        if context is not None and any(
+            mutation.client_id != context.client_id for mutation in mutations
+        ):
+            raise TenantAuthorizationError(
+                "Every mutation must carry the authenticated client ID"
+            )
         started = time.perf_counter()
         results: list[MutationResult] = []
         outcome = "ok"
@@ -103,26 +241,47 @@ class SyncGateway:
             "sync.gateway.apply", {"sync.batch.size": len(mutations)}
         ) as span:
             try:
-                async with self.store.transaction() as transaction:
-                    _check_history(
-                        client_epoch=epoch,
+                async with self._admit():
+                    ref = await self._scope(
+                        context,
+                        partition=partition,
+                        layout=layout,
                         cursor=cursor,
-                        server_epoch=getattr(transaction, "epoch", None),
-                        high_water=getattr(transaction, "high_water", None),
+                        client_epoch=epoch,
                     )
-                    for mutation in mutations:
-                        result, is_new = await self._apply_mutation(
-                            transaction, mutation
+                    store: Any = self.store
+                    opened = (
+                        store.transaction()
+                        if ref is None or context is None
+                        else store.transaction(
+                            ref.partition_id, tenant_id=context.tenant_id
                         )
-                        if is_new:
-                            await transaction.save_result(mutation, result)
-                        results.append(result)
-            except RecoveryRequired as error:
-                outcome = "recovery_required"
-                self.telemetry.count(
-                    "sync.gateway.recovery_required",
-                    attributes={"sync.recovery.reason": error.reason},
+                    )
+                    async with opened as transaction:
+                        _check_history(
+                            client_epoch=epoch,
+                            cursor=cursor,
+                            server_epoch=getattr(transaction, "epoch", None),
+                            high_water=getattr(transaction, "high_water", None),
+                        )
+                        for mutation in mutations:
+                            result, is_new = await self._apply_mutation(
+                                transaction, mutation, context
+                            )
+                            if is_new:
+                                await transaction.save_result(mutation, result)
+                            results.append(result)
+            except (
+                RecoveryRequired,
+                TenantAuthorizationError,
+                PartitioningRequired,
+            ) as error:
+                outcome = (
+                    "recovery_required"
+                    if isinstance(error, RecoveryRequired)
+                    else "refused"
                 )
+                self._count_refusal(error)
                 raise
             except Exception:
                 outcome = "error"
@@ -160,19 +319,28 @@ class SyncGateway:
             return results
 
     async def _apply_mutation(
-        self, transaction: GatewayTransaction, mutation: Mutation
+        self,
+        transaction: GatewayTransaction,
+        mutation: Mutation,
+        context: SyncContext | None = None,
     ) -> tuple[MutationResult, bool]:
+        tenant_id = context.tenant_id if context is not None else None
         existing = await transaction.get_result(mutation.mutation_id)
         if existing is not None:
             if isinstance(transaction, MutationIdentityTracking):
-                identity = await transaction.get_mutation_identity(
-                    mutation.mutation_id
-                )
-                if identity is None or identity.client_id != mutation.client_id:
+                identity = await transaction.get_mutation_identity(mutation.mutation_id)
+                # Mutation IDs are global: another tenant's ID is a conflict,
+                # and its saved result is never returned.
+                if (
+                    identity is None
+                    or identity.client_id != mutation.client_id
+                    or identity.tenant_id != tenant_id
+                ):
                     raise MutationIdentityConflict(mutation.mutation_id)
                 if identity.fingerprint is not None and (
                     identity.fingerprint_version != MUTATION_FINGERPRINT_VERSION
-                    or identity.fingerprint != mutation_fingerprint(mutation)
+                    or identity.fingerprint
+                    != mutation_fingerprint(mutation, tenant_id=tenant_id)
                 ):
                     raise MutationIdentityConflict(mutation.mutation_id)
                 if (
@@ -180,6 +348,9 @@ class SyncGateway:
                     and identity.fingerprint_version is not None
                 ):
                     raise MutationIdentityConflict(mutation.mutation_id)
+            elif tenant_id is not None:
+                # Without identity evidence a result cannot be scoped to a tenant.
+                raise MutationIdentityConflict(mutation.mutation_id)
             return existing, False
 
         entity = self.entities.get(mutation.entity)
@@ -240,7 +411,14 @@ class SyncGateway:
         )
 
     async def get_changes(
-        self, cursor: int, limit: int = 100, *, epoch: str | None = None
+        self,
+        cursor: int,
+        limit: int = 100,
+        *,
+        epoch: str | None = None,
+        partition: str | None = None,
+        layout: int | None = None,
+        context: SyncContext | None = None,
     ) -> ChangeBatch:
         """Return committed changes after ``cursor``.
 
@@ -249,43 +427,39 @@ class SyncGateway:
         ``RecoveryRequired`` if ``epoch`` differs from the database's or
         ``cursor`` is beyond the latest committed change. The cursor check
         applies even when the client sends no epoch.
+
+        In partitioned mode only the context tenant's partition is read, and
+        the page also carries ``partition_id`` and ``layout_version``.
         """
         if cursor < 0 or not 1 <= limit <= 1000:
             raise ValueError("Invalid cursor or page limit")
-        _check_arguments(epoch, None)
+        _check_arguments(epoch, None, partition, layout)
 
         started = time.perf_counter()
         with self.telemetry.span(
             "sync.gateway.pull", {"sync.cursor": cursor, "sync.page.limit": limit}
         ) as span:
             try:
-                page = await self.store.get_changes(cursor, limit)
-                if isinstance(self.store, EpochAwareStore):
-                    # Read after the page: the head only moves forward, so it
-                    # covers every change in the page and labels it with the
-                    # epoch current at the end of the read.
-                    head = await self.store.feed_head()
-                    _check_history(
-                        client_epoch=epoch,
+                async with self._admit():
+                    ref = await self._scope(
+                        context,
+                        partition=partition,
+                        layout=layout,
                         cursor=cursor,
-                        server_epoch=head.epoch,
-                        high_water=head.sequence,
-                    )
-                    page = page.model_copy(
-                        update={"epoch": head.epoch, "high_water": head.sequence}
-                    )
-                else:
-                    _check_history(
                         client_epoch=epoch,
-                        cursor=None,
-                        server_epoch=None,
-                        high_water=None,
                     )
-            except RecoveryRequired as error:
-                self.telemetry.count(
-                    "sync.gateway.recovery_required",
-                    attributes={"sync.recovery.reason": error.reason},
-                )
+                    page = await self._read_page(
+                        cursor,
+                        limit,
+                        epoch=epoch,
+                        partition_id=ref.partition_id if ref is not None else None,
+                    )
+            except (
+                RecoveryRequired,
+                TenantAuthorizationError,
+                PartitioningRequired,
+            ) as error:
+                self._count_refusal(error)
                 raise
             except Exception:
                 self.telemetry.count("sync.gateway.pull.failures")
@@ -300,5 +474,85 @@ class SyncGateway:
             self.telemetry.count("sync.gateway.changes.returned", len(page.changes))
             return page
 
+    async def _read_page(
+        self,
+        cursor: int,
+        limit: int,
+        *,
+        epoch: str | None,
+        partition_id: str | None,
+    ) -> ChangeBatch:
+        store: Any = self.store
+        if partition_id is not None:
+            before = await store.feed_head(partition_id)
+            page = await store.get_changes(cursor, limit, partition_id=partition_id)
+            head = await store.feed_head(partition_id)
+        elif isinstance(self.store, EpochAwareStore):
+            before = await self.store.feed_head()
+            page = await self.store.get_changes(cursor, limit)
+            head = await self.store.feed_head()
+        else:
+            page = await self.store.get_changes(cursor, limit)
+            _check_history(
+                client_epoch=epoch, cursor=None, server_epoch=None, high_water=None
+            )
+            return page
+        if before.epoch != head.epoch:
+            # A rotation landed during the read: the page may mix histories.
+            raise RetryableError(
+                "The database epoch changed during the read",
+                reason="storage",
+                retry_after=0,
+            )
+        # The head is read after the page and only moves forward, so it covers
+        # every change in the page and labels it with the current epoch.
+        _check_history(
+            client_epoch=epoch,
+            cursor=cursor,
+            server_epoch=head.epoch,
+            high_water=head.sequence,
+        )
+        return page.model_copy(
+            update={
+                "epoch": head.epoch,
+                "high_water": head.sequence,
+                "partition_id": head.partition_id,
+                "layout_version": head.layout_version,
+            }
+        )
+
+    def partition_feed(self, partition_id: str) -> "PartitionFeed":
+        """Administrative, unscoped reader of one partition's committed feed.
+
+        For trusted infrastructure such as ``EventRelay``; never expose it to
+        clients. Pages are labeled and history-checked like client pulls.
+        """
+        if not self.partitioned:
+            raise ValueError("partition_feed() needs a partitioned store")
+        return PartitionFeed(self, validate_partition_id(partition_id))
+
     async def health_check(self) -> bool:
         return await self.store.health_check()
+
+
+class PartitionFeed:
+    """One partition's committed change feed, for trusted relays.
+
+    Fits ``ChangeSource`` and supports epochs, so ``EventRelay`` validates it
+    like the single-partition feed.
+    """
+
+    supports_epochs = True
+
+    def __init__(self, gateway: SyncGateway, partition_id: str):
+        self.gateway, self.partition_id = gateway, partition_id
+
+    async def get_changes(
+        self, cursor: int, limit: int, *, epoch: str | None = None
+    ) -> ChangeBatch:
+        if cursor < 0 or not 1 <= limit <= 1000:
+            raise ValueError("Invalid cursor or page limit")
+        _check_arguments(epoch, None)
+        return await self.gateway._read_page(
+            cursor, limit, epoch=epoch, partition_id=self.partition_id
+        )
