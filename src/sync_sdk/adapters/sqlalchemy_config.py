@@ -24,9 +24,14 @@ class SQLAlchemyConfig:
 
     Native SQLAlchemy tables retain application-defined columns, indexes, foreign
     keys, constraints, and defaults. Registration and build() perform no I/O.
+
+    ``partitioned=True`` builds a gateway with one partition per tenant. Every
+    table must then name its ``tenant_column``, and every call needs a trusted
+    ``SyncContext``. Partitioned mode is for new databases.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, partitioned: bool = False) -> None:
+        self.partitioned = partitioned
         self._bindings: dict[str, TableBinding] = {}
         self._entities: dict[str, Entity] = {}
 
@@ -40,12 +45,20 @@ class SQLAlchemyConfig:
         key_parsers: Mapping[str, Callable[[str], Any]] | None = None,
         value_decoders: Mapping[str, Callable[[Any], Any]] | None = None,
         conflict_policy: ConflictPolicy = optimistic_version,
+        tenant_column: str | None = None,
     ) -> TableBinding:
         """Register a new or existing table and return its key encoder.
 
         Omit fields to sync every non-primary-key column, or explicitly select a
         subset. schema is application-owned validation (including defaults).
+        In partitioned mode ``tenant_column`` is required and must be part of
+        the primary key; it is filled from the trusted context.
         """
+        if self.partitioned != (tenant_column is not None):
+            raise ValueError(
+                "tenant_column is required in partitioned mode and not allowed "
+                "without it"
+            )
         if not name or len(name) > 191 or name in self._bindings:
             raise ValueError(
                 "Entity names must be unique and contain 1 to 191 characters"
@@ -68,7 +81,11 @@ class SQLAlchemyConfig:
                 if not column.primary_key
             }
         binding = TableBinding(
-            table, fields=fields, key_parsers=key_parsers, value_decoders=value_decoders
+            table,
+            fields=fields,
+            key_parsers=key_parsers,
+            value_decoders=value_decoders,
+            tenant_column=tenant_column,
         )
         if schema is None:
             schema = self._payload_schema(name, table, fields)
@@ -101,18 +118,33 @@ class SQLAlchemyConfig:
         session_factory: Callable[[], AsyncSession],
         *,
         telemetry: PipelineTelemetry | None = None,
+        max_concurrency: int | None = None,
+        admission_timeout: float = 1.0,
     ) -> SyncGateway:
-        """Snapshot this configuration into an embeddable gateway."""
+        """Snapshot this configuration into an embeddable gateway.
+
+        ``max_concurrency`` and ``admission_timeout`` bound in-flight requests
+        per process; keep ``max_concurrency`` at or below the engine's pool size.
+        """
+        self._validate_tenant_foreign_keys()
         return SyncGateway(
-            SQLAlchemyStore(session_factory, self._bindings, telemetry=telemetry),
+            SQLAlchemyStore(
+                session_factory,
+                self._bindings,
+                telemetry=telemetry,
+                partitioned=self.partitioned,
+            ),
             EntityRegistry(self._entities.values()),
             telemetry=telemetry,
+            max_concurrency=max_concurrency,
+            admission_timeout=admission_timeout,
         )
 
     def build_change_capture(
         self, session_factory: Callable[[], AsyncSession]
     ) -> SQLAlchemyChangeCapture:
         """Build a polling worker for writes made outside the sync gateway."""
+        self._validate_tenant_foreign_keys()
         normalizers = {
             name: (
                 lambda payload, schema=entity.schema: schema.model_validate(
@@ -122,7 +154,31 @@ class SQLAlchemyConfig:
             for name, entity in self._entities.items()
             if entity.schema is not None
         }
-        return SQLAlchemyChangeCapture(session_factory, self._bindings, normalizers)
+        return SQLAlchemyChangeCapture(
+            session_factory, self._bindings, normalizers, partitioned=self.partitioned
+        )
+
+    def _validate_tenant_foreign_keys(self) -> None:
+        if not self.partitioned:
+            return
+        tenants = {
+            binding.table.fullname: binding.tenant_column
+            for binding in self._bindings.values()
+        }
+        for binding in self._bindings.values():
+            for constraint in binding.table.foreign_key_constraints:
+                remote_tenant = tenants.get(constraint.referred_table.fullname)
+                if remote_tenant is None:
+                    continue
+                pairs = {
+                    (element.parent.name, element.column.name)
+                    for element in constraint.elements
+                }
+                if (binding.tenant_column, remote_tenant) not in pairs:
+                    raise ValueError(
+                        f"Foreign key to {constraint.referred_table.name} must map "
+                        f"{binding.tenant_column} to {remote_tenant}"
+                    )
 
     async def create_tables(self, engine: AsyncEngine) -> None:
         """Explicit setup: create registered business tables and sync metadata.
@@ -137,7 +193,7 @@ class SQLAlchemyConfig:
         tables = [binding.table for binding in self._bindings.values()]
         async with engine.begin() as connection:
             await connection.run_sync(self._create_tables, tables)
-        await initialize_sync_metadata(engine)
+        await initialize_sync_metadata(engine, partitioned=self.partitioned)
 
     @staticmethod
     def _create_tables(connection: Connection, tables: list[Table]) -> None:

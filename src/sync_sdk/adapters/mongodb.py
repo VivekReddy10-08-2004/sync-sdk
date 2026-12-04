@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, create_model
 from pymongo import ReturnDocument
@@ -33,6 +33,7 @@ from ..events.ports import (
     CoordinatedRelayCheckpointStore,
     RelayLease,
     RelayOwnershipLost,
+    checkpoint_key,
 )
 from ..gateway import SyncGateway
 from ..models import (
@@ -44,8 +45,16 @@ from ..models import (
     mutation_fingerprint,
     new_epoch,
     validate_epoch,
+    validate_partition_id,
 )
-from ..ports import FeedHead, MutationIdentity, MutationRejected, RetryableError
+from ..ports import (
+    FeedHead,
+    MutationIdentity,
+    MutationRejected,
+    PartitionRef,
+    RetryableError,
+    TenantAuthorizationError,
+)
 from ..registry import ConflictPolicy, Entity, EntityRegistry, optimistic_version
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
@@ -57,6 +66,11 @@ _METADATA_SUFFIXES = (
     "change_log",
     "relay_leases",
     "relay_checkpoints",
+    # Partitioned mode; empty in single-partition databases.
+    "layout",
+    "partitions",
+    "partition_versions",
+    "partition_change_log",
 )
 
 
@@ -90,21 +104,92 @@ def _clock_values(document: Document | None) -> tuple[int, str]:
     return int(document["sequence"]), str(document["epoch"])
 
 
+_LAYOUT_NOT_INITIALIZED = (
+    "MongoDB partitioned sync metadata is not initialized: run "
+    "MongoDBConfig(partitioned=True).create_collections(database) first"
+)
+
+
+@asynccontextmanager
+async def _majority_transaction(
+    database: AsyncDatabase,
+) -> AsyncIterator[AsyncClientSession]:
+    try:
+        async with database.client.start_session() as session:
+            transaction = await session.start_transaction(
+                read_concern=ReadConcern("snapshot"),
+                write_concern=WriteConcern("majority"),
+            )
+            async with transaction:
+                yield session
+    except (ConnectionFailure, PyMongoError) as error:
+        if (
+            isinstance(error, ConnectionFailure)
+            or error.has_error_label("TransientTransactionError")
+            or error.has_error_label("UnknownTransactionCommitResult")
+        ):
+            raise RetryableError(str(error), reason="storage", retry_after=0.1) from error
+        raise
+
+
 async def initialize_mongodb_metadata(
-    database: AsyncDatabase, *, metadata_prefix: str = "sync_"
+    database: AsyncDatabase,
+    *,
+    metadata_prefix: str = "sync_",
+    partitioned: bool = False,
+    max_partitions: int = 1024,
 ) -> None:
     """Create SDK collections and the clock document before serving traffic.
 
     Safe to run on every deployment. A clock document created by an earlier
     version gets an epoch; an existing epoch is never changed (use
     ``rotate_mongodb_epoch`` after a restore).
+
+    ``partitioned=True`` prepares a new database for partitioned mode: a
+    layout document (epoch, layout version 1, registry bound) instead of the
+    single clock. A database never changes mode; initializing one that has the
+    other mode's metadata raises ``ValueError``.
     """
+    if isinstance(max_partitions, bool) or max_partitions < 1:
+        raise ValueError("max_partitions must be a positive integer")
     names = _collection_names(metadata_prefix)
     for name in names.values():
         await _ensure_collection(database, name)
+    await database[names["partitions"]].create_index("tenant_id", unique=True)
+    await database[names["partition_change_log"]].create_index(
+        [("partition_id", 1), ("sequence", 1)], unique=True
+    )
     clock = database[names["clock"]].with_options(
         write_concern=WriteConcern("majority")
     )
+    layout = database[names["layout"]].with_options(
+        write_concern=WriteConcern("majority")
+    )
+    has_clock = await clock.find_one({"_id": "clock"}) is not None
+    has_layout = await layout.find_one({"_id": "layout"}) is not None
+    if partitioned:
+        if has_clock:
+            raise ValueError(
+                "This database already holds a single-partition history; "
+                "partitioned mode is supported only for new databases"
+            )
+        await layout.update_one(
+            {"_id": "layout"},
+            {
+                "$setOnInsert": {
+                    "epoch": new_epoch(),
+                    "layout_version": 1,
+                    "max_partitions": max_partitions,
+                    "lock_epoch": 0,
+                }
+            },
+            upsert=True,
+        )
+        return
+    if has_layout:
+        raise ValueError(
+            "This database is partitioned; initialize it with partitioned=True"
+        )
     await clock.update_one(
         {"_id": "clock"},
         {"$setOnInsert": {"sequence": 0, "lock_epoch": 0, "epoch": new_epoch()}},
@@ -113,6 +198,62 @@ async def initialize_mongodb_metadata(
     await clock.update_one(
         {"_id": "clock", "epoch": None}, {"$set": {"epoch": new_epoch()}}
     )
+
+
+async def provision_mongodb_partition(
+    database: AsyncDatabase,
+    tenant_id: str,
+    *,
+    metadata_prefix: str = "sync_",
+    partition_id: str | None = None,
+) -> PartitionRef:
+    """Explicitly give a tenant its partition, and return it.
+
+    Idempotent, never reassigns or reuses a partition, and refuses beyond the
+    registry bound. It writes the layout document in the same transaction, so
+    it conflicts with a concurrent epoch rotation instead of escaping it, and
+    the new partition starts with the current epoch.
+    """
+    if not isinstance(tenant_id, str) or not 1 <= len(tenant_id) <= 191:
+        raise ValueError("tenant_id must contain 1 to 191 characters")
+    requested = validate_partition_id(partition_id or f"p{uuid4().hex}")
+    names = _collection_names(metadata_prefix)
+    async with _majority_transaction(database) as session:
+        layout = await database[names["layout"]].find_one_and_update(
+            {"_id": "layout"},
+            {"$inc": {"lock_epoch": 1}},
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        if layout is None:
+            raise RuntimeError(_LAYOUT_NOT_INITIALIZED)
+        registry = database[names["partitions"]]
+        existing = await registry.find_one({"tenant_id": tenant_id}, session=session)
+        if existing is not None:
+            if partition_id is not None and existing["_id"] != partition_id:
+                raise ValueError("The tenant already has a different partition")
+            return PartitionRef(str(existing["_id"]), int(existing["layout_version"]))
+        if await registry.count_documents({}, session=session) >= int(
+            layout["max_partitions"]
+        ):
+            raise ValueError(
+                f"The partition registry is full ({layout['max_partitions']} partitions)"
+            )
+        if await registry.find_one({"_id": requested}, session=session) is not None:
+            raise ValueError("The partition ID is already in use")
+        await registry.insert_one(
+            {
+                "_id": requested,
+                "tenant_id": tenant_id,
+                "layout_version": int(layout["layout_version"]),
+                "epoch": str(layout["epoch"]),
+                "sequence": 0,
+                "lock_epoch": 0,
+                "created_at": datetime.now(UTC),
+            },
+            session=session,
+        )
+        return PartitionRef(requested, int(layout["layout_version"]))
 
 
 async def rotate_mongodb_epoch(
@@ -128,9 +269,30 @@ async def rotate_mongodb_epoch(
     that synced with the previous epoch then stop with ``RecoveryRequired``.
     The update also increments ``lock_epoch``, so it conflicts with, and
     is serialized against, in-flight gateway transactions.
+
+    In partitioned mode the layout document and every partition clock get the
+    new epoch in one transaction. Partition writes modify their clock
+    document, so they conflict with the rotation rather than committing under
+    the old epoch; a failed rotation changes nothing.
     """
     replacement = new_epoch() if epoch is None else validate_epoch(epoch)
-    clock = database[_collection_names(metadata_prefix)["clock"]].with_options(
+    names = _collection_names(metadata_prefix)
+    if await database[names["layout"]].find_one({"_id": "layout"}) is not None:
+        async with _majority_transaction(database) as session:
+            previous = await database[names["layout"]].find_one_and_update(
+                {"_id": "layout", "epoch": {"$ne": replacement}},
+                {"$set": {"epoch": replacement}, "$inc": {"lock_epoch": 1}},
+                session=session,
+            )
+            if previous is None:
+                raise ValueError("The new epoch must differ from the current epoch")
+            await database[names["partitions"]].update_many(
+                {},
+                {"$set": {"epoch": replacement}, "$inc": {"lock_epoch": 1}},
+                session=session,
+            )
+        return replacement
+    clock = database[names["clock"]].with_options(
         read_concern=ReadConcern("majority"),
         write_concern=WriteConcern("majority")
     )
@@ -168,7 +330,14 @@ class MongoCollectionBinding:
         fields: Mapping[str, str],
         parse_key: Callable[[str], Any] = str,
         value_decoders: Mapping[str, Callable[[Any], Any]] | None = None,
+        tenant_field: str | None = None,
     ):
+        """``tenant_field`` makes the collection tenant-scoped (partitioned mode).
+
+        Documents then use ``_id: {"tenant_id": <tenant>, "id": <key>}``, so two
+        tenants can use the same entity ID, and the tenant is also stored in
+        the top-level ``tenant_field``. Both come from the trusted context.
+        """
         if (
             not collection_name
             or "\0" in collection_name
@@ -189,6 +358,15 @@ class MongoCollectionBinding:
         overrides = dict(value_decoders or {})
         if not set(overrides).issubset(fields):
             raise ValueError("value_decoders must refer to registered payload fields")
+        if tenant_field is not None and (
+            not tenant_field
+            or tenant_field == "_id"
+            or tenant_field.startswith("$")
+            or "." in tenant_field
+            or tenant_field in fields.values()
+        ):
+            raise ValueError("tenant_field must be a top-level non-payload field")
+        self.tenant_field = tenant_field
         self.collection_name = collection_name
         self.fields = dict(fields)
         self.parse_key = parse_key
@@ -216,12 +394,19 @@ class MongoCollectionBinding:
         session: AsyncClientSession,
         mutation: Mutation,
         version: int,
+        *,
+        tenant_id: str | None = None,
     ) -> None:
         del version
+        if (self.tenant_field is None) != (tenant_id is None):
+            raise ValueError(
+                "A tenant-scoped binding needs a tenant; an unscoped one refuses it"
+            )
         key = self._decode_key(mutation.entity_id)
+        document_id = key if tenant_id is None else {"tenant_id": tenant_id, "id": key}
         collection = database[self.collection_name]
         if mutation.operation == "delete":
-            await collection.delete_one({"_id": key}, session=session)
+            await collection.delete_one({"_id": document_id}, session=session)
             return
         if set(mutation.payload) != set(self.fields):
             raise MutationRejected(
@@ -238,13 +423,21 @@ class MongoCollectionBinding:
             raise MutationRejected(
                 "Payload value is incompatible with the registered MongoDB field"
             ) from exc
+        if self.tenant_field is not None:
+            values[self.tenant_field] = tenant_id
         await collection.update_one(
-            {"_id": key}, {"$set": values}, upsert=True, session=session
+            {"_id": document_id}, {"$set": values}, upsert=True, session=session
         )
 
 
 class MongoDBStore:
-    """Transactional MongoDB implementation of the gateway storage contract."""
+    """Transactional MongoDB implementation of the gateway storage contract.
+
+    ``partitioned=True`` gives each provisioned tenant its own clock document
+    and feed. Correctness across processes comes from transactional write
+    conflicts on that document; the per-partition ``asyncio.Lock`` only queues
+    writers of one process so they do not abort each other.
+    """
 
     def __init__(
         self,
@@ -253,12 +446,47 @@ class MongoDBStore:
         *,
         metadata_prefix: str = "sync_",
         telemetry: PipelineTelemetry | None = None,
+        partitioned: bool = False,
     ):
         self.database = database.with_options(read_concern=ReadConcern("majority"))
         self.bindings = dict(bindings)
         self.names = _collection_names(metadata_prefix)
         self.telemetry = safe_telemetry(telemetry)
+        self.partitioned = partitioned
+        mismatched = sorted(
+            name
+            for name, binding in self.bindings.items()
+            if isinstance(binding, MongoCollectionBinding)
+            and (binding.tenant_field is None) == partitioned
+        )
+        if mismatched:
+            raise ValueError(
+                f"Bindings {mismatched} must "
+                + ("set tenant_field" if partitioned else "not set tenant_field")
+            )
         self._writer_lock = asyncio.Lock()
+        # shortcut: one lock per partition ever written by this process; the
+        # registry is bounded by max_partitions, so this map is too.
+        self._partition_locks: dict[str, asyncio.Lock] = {}
+
+    async def partition_for(self, tenant_id: str) -> PartitionRef:
+        if not self.partitioned:
+            raise ValueError("partition_for() needs a partitioned store")
+        document = await self.database[self.names["partitions"]].find_one(
+            {"tenant_id": tenant_id}, projection={"layout_version": 1}
+        )
+        if document is None:
+            raise TenantAuthorizationError("The tenant has no provisioned partition")
+        return PartitionRef(str(document["_id"]), int(document["layout_version"]))
+
+    async def partition_ids(self) -> list[str]:
+        documents = await (
+            self.database[self.names["partitions"]]
+            .find({}, projection={"_id": 1})
+            .sort("_id", 1)
+            .to_list(length=None)
+        )
+        return [str(document["_id"]) for document in documents]
 
     @staticmethod
     def _attributes(operation: str, outcome: str) -> dict[str, str]:
@@ -269,7 +497,24 @@ class MongoDBStore:
         }
 
     @asynccontextmanager
-    async def transaction(self):
+    async def transaction(
+        self, partition_id: str | None = None, *, tenant_id: str | None = None
+    ):
+        if self.partitioned != (partition_id is not None) or (
+            (partition_id is None) != (tenant_id is None)
+        ):
+            raise ValueError(
+                "A partitioned store needs a partition and tenant; "
+                "a single-partition store takes neither"
+            )
+        clock_filter: Document
+        if partition_id is None:
+            writer_lock = self._writer_lock
+            clock_name, clock_filter = self.names["clock"], {"_id": "clock"}
+        else:
+            writer_lock = self._partition_locks.setdefault(partition_id, asyncio.Lock())
+            clock_name = self.names["partitions"]
+            clock_filter = {"_id": partition_id, "tenant_id": tenant_id}
         started = time.perf_counter()
         outcome = "ok"
         with self.telemetry.span(
@@ -277,7 +522,7 @@ class MongoDBStore:
         ) as span:
             try:
                 async with (
-                    self._writer_lock,
+                    writer_lock,
                     self.database.client.start_session() as session,
                 ):
                     transaction = await session.start_transaction(
@@ -285,15 +530,24 @@ class MongoDBStore:
                         write_concern=WriteConcern("majority"),
                     )
                     async with transaction:
-                        clock = await self.database[
-                            self.names["clock"]
-                        ].find_one_and_update(
-                            {"_id": "clock"},
+                        # Writing the clock document makes concurrent writers of
+                        # this partition, and epoch rotation, conflict.
+                        clock = await self.database[clock_name].find_one_and_update(
+                            clock_filter,
                             {"$inc": {"lock_epoch": 1}},
                             return_document=ReturnDocument.AFTER,
                             session=session,
                         )
+                        if clock is None and partition_id is not None:
+                            raise TenantAuthorizationError(
+                                "The tenant has no provisioned partition"
+                            )
                         sequence, epoch = _clock_values(clock)
+                        self.telemetry.record(
+                            "sync.storage.lock_wait.duration",
+                            (time.perf_counter() - started) * 1000,
+                            {"db.system.name": "mongodb"},
+                        )
                         yield _MongoDBTransaction(
                             self.database,
                             self.bindings,
@@ -301,6 +555,8 @@ class MongoDBStore:
                             session,
                             sequence,
                             epoch,
+                            partition_id=partition_id,
+                            tenant_id=tenant_id,
                         )
             except (ConnectionFailure, PyMongoError) as exc:
                 outcome = "error"
@@ -334,14 +590,25 @@ class MongoDBStore:
                 )
                 span.set_attribute("sync.outcome", outcome)
 
-    async def get_changes(self, cursor: int, limit: int) -> ChangeBatch:
+    async def get_changes(
+        self, cursor: int, limit: int, *, partition_id: str | None = None
+    ) -> ChangeBatch:
+        if self.partitioned != (partition_id is not None):
+            raise ValueError("A partitioned store reads one partition at a time")
+        if partition_id is None:
+            collection = self.database[self.names["change_log"]]
+            query: Document = {"_id": {"$gt": cursor}}
+            order = "_id"
+        else:
+            collection = self.database[self.names["partition_change_log"]]
+            query = {"partition_id": partition_id, "sequence": {"$gt": cursor}}
+            order = "sequence"
         started = time.perf_counter()
         outcome = "ok"
         try:
             documents = await (
-                self.database[self.names["change_log"]]
-                .find({"_id": {"$gt": cursor}})
-                .sort("_id", 1)
+                collection.find(query)
+                .sort(order, 1)
                 .limit(limit + 1)
                 .to_list(length=limit + 1)
             )
@@ -365,20 +632,40 @@ class MongoDBStore:
                 self._attributes("pull", outcome),
             )
 
-    async def feed_head(self) -> FeedHead:
-        """The database epoch and latest committed sequence."""
-        sequence, epoch = _clock_values(
-            await self.database[self.names["clock"]].find_one({"_id": "clock"})
+    async def feed_head(self, partition_id: str | None = None) -> FeedHead:
+        """The database epoch and latest committed sequence.
+
+        In partitioned mode one partition document holds both its sequence and
+        the epoch it writes under, so they are read together.
+        """
+        if self.partitioned != (partition_id is not None):
+            raise ValueError("A partitioned store reports one partition's head")
+        if partition_id is None:
+            sequence, epoch = _clock_values(
+                await self.database[self.names["clock"]].find_one({"_id": "clock"})
+            )
+            return FeedHead(epoch=epoch, sequence=sequence)
+        document = await self.database[self.names["partitions"]].find_one(
+            {"_id": partition_id}
         )
-        return FeedHead(epoch=epoch, sequence=sequence)
+        if document is None:
+            raise TenantAuthorizationError("The tenant has no provisioned partition")
+        sequence, epoch = _clock_values(document)
+        return FeedHead(
+            epoch=epoch,
+            sequence=sequence,
+            partition_id=partition_id,
+            layout_version=int(document["layout_version"]),
+        )
 
     async def health_check(self) -> bool:
         started = time.perf_counter()
         outcome = "ok"
         try:
             response = await self.database.command("ping")
-            clock = await self.database[self.names["clock"]].find_one(
-                {"_id": "clock"}, projection={"epoch": 1}
+            name, key = ("layout", "layout") if self.partitioned else ("clock", "clock")
+            clock = await self.database[self.names[name]].find_one(
+                {"_id": key}, projection={"epoch": 1}
             )
             # Healthy only when the gateway can serve: clock and epoch set.
             healthy = (
@@ -401,8 +688,9 @@ class MongoDBStore:
 
     async def storage_growth(self) -> dict[str, int]:
         """Return server retention counters using majority-committed reads."""
+        feed = "partition_change_log" if self.partitioned else "change_log"
         change_count, result_count, checkpoint_count = await asyncio.gather(
-            self.database[self.names["change_log"]].count_documents({}),
+            self.database[self.names[feed]].count_documents({}),
             self.database[self.names["processed_mutations"]].count_documents({}),
             self.database[self.names["relay_checkpoints"]].count_documents({}),
         )
@@ -425,6 +713,7 @@ class MongoDBRelayCheckpoints(CoordinatedRelayCheckpointStore):
         self.collection = self.database[names["relay_checkpoints"]]
         self.leases = self.database[names["relay_leases"]]
         self.clock = self.database[names["clock"]]
+        self.layout = self.database[names["layout"]]
 
     @staticmethod
     def _lease_id(relay: str, partition_id: str) -> Document:
@@ -458,15 +747,25 @@ class MongoDBRelayCheckpoints(CoordinatedRelayCheckpointStore):
             raise
 
     async def _clock_now(self, session: AsyncClientSession) -> tuple[str, datetime]:
+        # Writing the clock (or, partitioned, the layout) document conflicts
+        # with epoch rotation; partition writes never touch the layout.
+        update = {
+            "$inc": {"lock_epoch": 1},
+            "$currentDate": {"relay_checked_at": True},
+        }
         document = await self.clock.find_one_and_update(
             {"_id": "clock"},
-            {
-                "$inc": {"lock_epoch": 1},
-                "$currentDate": {"relay_checked_at": True},
-            },
+            update,
             return_document=ReturnDocument.AFTER,
             session=session,
         )
+        if document is None:
+            document = await self.layout.find_one_and_update(
+                {"_id": "layout"},
+                update,
+                return_document=ReturnDocument.AFTER,
+                session=session,
+            )
         if document is None:
             raise RuntimeError(_METADATA_NOT_INITIALIZED)
         _, epoch = _clock_values(document)
@@ -639,7 +938,9 @@ class MongoDBRelayCheckpoints(CoordinatedRelayCheckpointStore):
         async with self._transaction() as session:
             epoch, now = await self._clock_now(session)
             await self._require(session, lease, epoch, now)
-            await self._save_cursor(lease.relay, cursor, session=session)
+            await self._save_cursor(
+                checkpoint_key(lease.relay, lease.partition_id), cursor, session=session
+            )
 
     async def load(self, relay: str) -> int:
         document = await self.collection.find_one({"_id": relay})
@@ -658,6 +959,9 @@ class _MongoDBTransaction:
         session: AsyncClientSession,
         sequence: int,
         epoch: str,
+        *,
+        partition_id: str | None = None,
+        tenant_id: str | None = None,
     ):
         self.database = database
         self.bindings = bindings
@@ -667,10 +971,21 @@ class _MongoDBTransaction:
         self.epoch = epoch
         self.high_water = sequence
         """Latest committed sequence when this transaction read the clock."""
+        self.partition_id, self.tenant_id = partition_id, tenant_id
 
-    @staticmethod
-    def _row_id(entity: str, entity_id: str) -> Document:
-        return {"entity": entity, "entity_id": entity_id}
+    def _row_id(self, entity: str, entity_id: str) -> Document:
+        if self.partition_id is None:
+            return {"entity": entity, "entity_id": entity_id}
+        return {
+            "partition_id": self.partition_id,
+            "entity": entity,
+            "entity_id": entity_id,
+        }
+
+    @property
+    def _versions(self) -> Any:
+        name = "versions" if self.partition_id is None else "partition_versions"
+        return self.database[self.names[name]]
 
     async def get_result(self, mutation_id: UUID) -> MutationResult | None:
         document = await self.database[self.names["processed_mutations"]].find_one(
@@ -687,7 +1002,12 @@ class _MongoDBTransaction:
     ) -> MutationIdentity | None:
         document = await self.database[self.names["processed_mutations"]].find_one(
             {"_id": str(mutation_id)},
-            projection={"client_id": 1, "fingerprint_version": 1, "fingerprint": 1},
+            projection={
+                "client_id": 1,
+                "fingerprint_version": 1,
+                "fingerprint": 1,
+                "tenant_id": 1,
+            },
             session=self.session,
         )
         if document is None:
@@ -696,10 +1016,11 @@ class _MongoDBTransaction:
             client_id=str(document["client_id"]),
             fingerprint_version=document.get("fingerprint_version"),
             fingerprint=document.get("fingerprint"),
+            tenant_id=document.get("tenant_id"),
         )
 
     async def get_version(self, entity: str, entity_id: str) -> int:
-        document = await self.database[self.names["versions"]].find_one(
+        document = await self._versions.find_one(
             {"_id": self._row_id(entity, entity_id)}, session=self.session
         )
         return int(document["version"]) if document is not None else 0
@@ -710,58 +1031,86 @@ class _MongoDBTransaction:
             raise ValueError(
                 f"No MongoDB binding for registered entity: {mutation.entity}"
             )
-        await binding.write(self.database, self.session, mutation, version)
-        await self.database[self.names["versions"]].replace_one(
-            {"_id": self._row_id(mutation.entity, mutation.entity_id)},
-            {
-                "_id": self._row_id(mutation.entity, mutation.entity_id),
-                "version": version,
-            },
+        if self.tenant_id is None:
+            await binding.write(self.database, self.session, mutation, version)
+        else:
+            custom: Any = binding
+            await custom.write(
+                self.database,
+                self.session,
+                mutation,
+                version,
+                tenant_id=self.tenant_id,
+            )
+        row_id = self._row_id(mutation.entity, mutation.entity_id)
+        await self._versions.replace_one(
+            {"_id": row_id},
+            {"_id": row_id, "version": version},
             upsert=True,
             session=self.session,
         )
 
     async def append_change(self, mutation: Mutation, version: int) -> None:
         self.sequence += 1
-        await self.database[self.names["change_log"]].insert_one(
-            {
-                "_id": self.sequence,
-                "sequence": self.sequence,
-                "entity": mutation.entity,
-                "entity_id": mutation.entity_id,
-                "operation": mutation.operation,
-                "payload": mutation.payload,
-                "version": version,
-                "created_at": datetime.now(UTC),
-                "epoch": self.epoch,
-            },
-            session=self.session,
+        change = {
+            "sequence": self.sequence,
+            "entity": mutation.entity,
+            "entity_id": mutation.entity_id,
+            "operation": mutation.operation,
+            "payload": mutation.payload,
+            "version": version,
+            "created_at": datetime.now(UTC),
+            "epoch": self.epoch,
+        }
+        if self.partition_id is None:
+            await self.database[self.names["change_log"]].insert_one(
+                {"_id": self.sequence, **change}, session=self.session
+            )
+            await self.database[self.names["clock"]].update_one(
+                {"_id": "clock"},
+                {"$set": {"sequence": self.sequence}},
+                session=self.session,
+            )
+            return
+        await self.database[self.names["partition_change_log"]].insert_one(
+            {"partition_id": self.partition_id, **change}, session=self.session
         )
-        await self.database[self.names["clock"]].update_one(
-            {"_id": "clock"},
+        await self.database[self.names["partitions"]].update_one(
+            {"_id": self.partition_id},
             {"$set": {"sequence": self.sequence}},
             session=self.session,
         )
 
     async def save_result(self, mutation: Mutation, result: MutationResult) -> None:
-        await self.database[self.names["processed_mutations"]].insert_one(
-            {
-                "_id": str(mutation.mutation_id),
-                "client_id": mutation.client_id,
-                "fingerprint_version": MUTATION_FINGERPRINT_VERSION,
-                "fingerprint": mutation_fingerprint(mutation),
-                "result": result.model_dump(mode="json"),
-                "processed_at": datetime.now(UTC),
-            },
-            session=self.session,
-        )
+        document = {
+            "_id": str(mutation.mutation_id),
+            "client_id": mutation.client_id,
+            "fingerprint_version": MUTATION_FINGERPRINT_VERSION,
+            "fingerprint": mutation_fingerprint(mutation, tenant_id=self.tenant_id),
+            "result": result.model_dump(mode="json"),
+            "processed_at": datetime.now(UTC),
+        }
+        if self.tenant_id is not None:
+            document["tenant_id"] = self.tenant_id
+        try:
+            await self.database[self.names["processed_mutations"]].insert_one(
+                document, session=self.session
+            )
+        except DuplicateKeyError as error:
+            # Mutation IDs are global; another partition committed it first.
+            raise RetryableError(
+                "A concurrent request committed the same mutation ID",
+                reason="storage",
+                retry_after=0,
+            ) from error
 
 
 class MongoDBConfig:
     """Register MongoDB collections without performing database I/O."""
 
-    def __init__(self, *, metadata_prefix: str = "sync_"):
+    def __init__(self, *, metadata_prefix: str = "sync_", partitioned: bool = False):
         self.metadata_prefix = metadata_prefix
+        self.partitioned = partitioned
         self._metadata_names = set(_collection_names(metadata_prefix).values())
         self._bindings: dict[str, MongoCollectionBinding] = {}
         self._entities: dict[str, Entity] = {}
@@ -776,10 +1125,16 @@ class MongoDBConfig:
         parse_key: Callable[[str], Any] = str,
         value_decoders: Mapping[str, Callable[[Any], Any]] | None = None,
         conflict_policy: ConflictPolicy = optimistic_version,
+        tenant_field: str | None = None,
     ) -> MongoCollectionBinding:
         if not name or len(name) > 191 or name in self._bindings:
             raise ValueError(
                 "Entity names must be unique and contain 1 to 191 characters"
+            )
+        if self.partitioned != (tenant_field is not None):
+            raise ValueError(
+                "tenant_field is required in partitioned mode and not allowed "
+                "without it"
             )
         if collection_name in self._metadata_names:
             raise ValueError("Sync metadata collections cannot store business data")
@@ -799,6 +1154,7 @@ class MongoDBConfig:
             fields=fields,
             parse_key=parse_key,
             value_decoders=value_decoders,
+            tenant_field=tenant_field,
         )
         if schema is None:
             definitions: dict[str, Any] = {field: (Any, ...) for field in fields}
@@ -816,6 +1172,8 @@ class MongoDBConfig:
         database: AsyncDatabase,
         *,
         telemetry: PipelineTelemetry | None = None,
+        max_concurrency: int | None = None,
+        admission_timeout: float = 1.0,
     ) -> SyncGateway:
         return SyncGateway(
             MongoDBStore(
@@ -823,9 +1181,12 @@ class MongoDBConfig:
                 self._bindings,
                 metadata_prefix=self.metadata_prefix,
                 telemetry=telemetry,
+                partitioned=self.partitioned,
             ),
             EntityRegistry(self._entities.values()),
             telemetry=telemetry,
+            max_concurrency=max_concurrency,
+            admission_timeout=admission_timeout,
         )
 
     async def create_collections(self, database: AsyncDatabase) -> None:
@@ -833,5 +1194,7 @@ class MongoDBConfig:
         for binding in self._bindings.values():
             await _ensure_collection(database, binding.collection_name)
         await initialize_mongodb_metadata(
-            database, metadata_prefix=self.metadata_prefix
+            database,
+            metadata_prefix=self.metadata_prefix,
+            partitioned=self.partitioned,
         )

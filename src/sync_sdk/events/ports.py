@@ -38,6 +38,13 @@ class RelayCheckpointStore(Protocol):
         ...
 
 
+def checkpoint_key(relay: str, partition_id: str = "default") -> str:
+    """Return the durable checkpoint name for one relay partition."""
+    if "\x1f" in relay or "\x1f" in partition_id:
+        raise ValueError("Relay and partition names cannot contain \\x1f")
+    return relay if partition_id == "default" else f"{relay}\x1f{partition_id}"
+
+
 @dataclass(frozen=True)
 class RelayLease:
     relay: str

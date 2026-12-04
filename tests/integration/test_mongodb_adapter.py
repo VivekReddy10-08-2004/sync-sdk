@@ -280,3 +280,106 @@ async def test_majority_feed_survives_primary_stepdown():
     finally:
         await client.drop_database(database.name)
         await client.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("SYNC_TEST_MONGODB_URL"),
+    reason="SYNC_TEST_MONGODB_URL is not configured",
+)
+async def test_mongodb_tenant_partitions():
+    from sync_sdk import RecoveryRequired, SyncContext, TenantAuthorizationError
+    from sync_sdk.adapters.mongodb import (
+        initialize_mongodb_metadata,
+        provision_mongodb_partition,
+        rotate_mongodb_epoch,
+    )
+
+    client = AsyncMongoClient(os.environ["SYNC_TEST_MONGODB_URL"])
+    database = client.get_default_database()
+    if "test" not in database.name.lower():
+        raise ValueError("Live adapter tests require a database name containing 'test'")
+    prefix = "sync_pt_"
+    config = MongoDBConfig(metadata_prefix=prefix, partitioned=True)
+    config.register_collection(
+        "tasks", "sync_pt_tasks", fields={"title": "title"}, tenant_field="tenant_id"
+    )
+
+    def scoped(context, entity_id="1", **options):
+        return mutation(entity_id, **options).model_copy(
+            update={"client_id": context.client_id}
+        )
+
+    try:
+        await client.drop_database(database.name)
+        await config.create_collections(database)
+        with pytest.raises(ValueError, match="partitioned=True"):
+            await initialize_mongodb_metadata(database, metadata_prefix=prefix)
+        a = SyncContext(tenant_id="acme", client_id="phone")
+        b = SyncContext(tenant_id="globex", client_id="tablet")
+        ref_a = await provision_mongodb_partition(database, "acme", metadata_prefix=prefix)
+        assert (
+            await provision_mongodb_partition(database, "acme", metadata_prefix=prefix)
+            == ref_a
+        )
+        await provision_mongodb_partition(database, "globex", metadata_prefix=prefix)
+        gateway = config.build(database)
+
+        [ra] = await gateway.apply_mutations([scoped(a, title="acme")], context=a, layout=0)
+        [rb] = await gateway.apply_mutations([scoped(b, title="globex")], context=b, layout=0)
+        assert ra.status == rb.status == "applied"
+        documents = await database["sync_pt_tasks"].find({}).to_list(length=None)
+        assert sorted((d["_id"]["tenant_id"], d["title"]) for d in documents) == [
+            ("acme", "acme"),
+            ("globex", "globex"),
+        ]
+        page_a = await gateway.get_changes(0, context=a, layout=0)
+        assert [c.payload for c in page_a.changes] == [{"title": "acme"}]
+        assert page_a.partition_id == ref_a.partition_id and page_a.high_water == 1
+
+        # Global IDs: another tenant's replay is refused without its result.
+        replay = scoped(b).model_copy(update={"mutation_id": ra.mutation_id})
+        with pytest.raises(MutationIdentityConflict):
+            await gateway.apply_mutations([replay], context=b, layout=0)
+        with pytest.raises(TenantAuthorizationError):
+            await gateway.get_changes(
+                0, context=SyncContext(tenant_id="nobody", client_id="x"), layout=0
+            )
+
+        # Concurrent partitions in separate stores (no shared in-process lock).
+        others = [config.build(database) for _ in range(4)]
+        results = await asyncio.gather(
+            *(
+                g.apply_mutations(
+                    [scoped(ctx, str(10 + i))], context=ctx, layout=0
+                )
+                for i, g in enumerate(others)
+                for ctx in (a, b)
+            ),
+            return_exceptions=True,
+        )
+        assert all(
+            isinstance(r, Exception) and type(r).__name__ == "RetryableError"
+            or (isinstance(r, list) and r[0].status == "applied")
+            for r in results
+        )
+
+        # Rotation reaches every partition atomically.
+        epoch = page_a.epoch
+        await rotate_mongodb_epoch(database, metadata_prefix=prefix)
+        with pytest.raises(RecoveryRequired) as raised:
+            await gateway.apply_mutations(
+                [scoped(a, "2")],
+                context=a,
+                epoch=epoch,
+                partition=ref_a.partition_id,
+                layout=1,
+            )
+        assert raised.value.reason == "epoch_changed"
+        epochs = {
+            d["epoch"]
+            for d in await database[f"{prefix}partitions"].find({}).to_list(length=None)
+        }
+        assert len(epochs) == 1 and epoch not in epochs
+    finally:
+        await client.drop_database(database.name)
+        await client.close()
