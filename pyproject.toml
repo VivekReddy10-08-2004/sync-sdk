@@ -31,6 +31,7 @@ Changelog = "https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/CHANGE
 Security = "https://github.com/VivekReddy10-08-2004/sync-sdk/security/policy"
 
 [project.optional-dependencies]
+config = ["PyYAML>=6.0.3"]
 http = ["httpx>=0.28.0"]
 sqlalchemy = ["sqlalchemy[asyncio]>=2.0.40"]
 fastapi = ["fastapi>=0.116.0"]
@@ -63,6 +64,8 @@ mongodb = [
 
 [dependency-groups]
 dev = [
+    "PyYAML>=6.0.3",
+    "types-PyYAML>=6.0.12",
     "fastapi>=0.116.0",
     "pydantic-settings>=2.10.0",
     "sqlalchemy[asyncio]>=2.0.40",
