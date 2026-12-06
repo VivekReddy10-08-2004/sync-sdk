@@ -13,7 +13,7 @@ pytest.importorskip("pymongo")
 from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 
-from sync_sdk import Mutation, MutationIdentityConflict
+from sync_sdk import Mutation, MutationIdentityConflict, SchemaCompatibilityError
 from sync_sdk.adapters.mongodb import MongoDBConfig
 
 
@@ -214,6 +214,8 @@ async def test_mongodb_epochs_persist_rotate_and_label_changes():
         await database["sync_test_clock"].insert_one(
             {"_id": "clock", "sequence": 0, "lock_epoch": 0}
         )
+        for suffix in ("versions", "processed_mutations", "change_log"):
+            await database.create_collection(f"sync_test_{suffix}")
         await config.create_collections(database)
         gateway = config.build(database)
         first = (await gateway.store.feed_head()).epoch
@@ -238,6 +240,29 @@ async def test_mongodb_epochs_persist_rotate_and_label_changes():
             await rotate_mongodb_epoch(
                 database, metadata_prefix="sync_test_", epoch=second
             )
+    finally:
+        await client.drop_database(database.name)
+        await client.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("SYNC_TEST_MONGODB_URL"),
+    reason="SYNC_TEST_MONGODB_URL is not configured",
+)
+async def test_mongodb_incomplete_legacy_metadata_is_rejected():
+    client = AsyncMongoClient(os.environ["SYNC_TEST_MONGODB_URL"])
+    database = client.get_default_database()
+    if "test" not in database.name.lower():
+        raise ValueError("Live adapter tests require a database name containing 'test'")
+    config = MongoDBConfig(metadata_prefix="sync_test_")
+    config.register_collection("tasks", "sync_adapter_test_tasks")
+    try:
+        await client.drop_database(database.name)
+        await database["sync_test_clock"].insert_one(
+            {"_id": "clock", "sequence": 0, "lock_epoch": 0}
+        )
+        with pytest.raises(SchemaCompatibilityError, match="incomplete legacy"):
+            await config.create_collections(database)
     finally:
         await client.drop_database(database.name)
         await client.close()
@@ -312,7 +337,7 @@ async def test_mongodb_tenant_partitions():
     try:
         await client.drop_database(database.name)
         await config.create_collections(database)
-        with pytest.raises(ValueError, match="partitioned=True"):
+        with pytest.raises(SchemaCompatibilityError, match="mode is 'partitioned'"):
             await initialize_mongodb_metadata(database, metadata_prefix=prefix)
         a = SyncContext(tenant_id="acme", client_id="phone")
         b = SyncContext(tenant_id="globex", client_id="tablet")
