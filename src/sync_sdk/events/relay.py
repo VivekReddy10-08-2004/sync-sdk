@@ -176,6 +176,11 @@ class EventRelay:
             lease, self._lease = self._lease, None
             await self._coordinated.release(lease)
 
+    async def close(self) -> None:
+        """Release an owned lease after protected work has stopped."""
+        async with self._lock:
+            await self._release()
+
     async def _read(self, cursor: int) -> ChangeBatch:
         if supports_epochs(self.source):
             source: Any = self.source
@@ -273,7 +278,6 @@ class EventRelay:
         """
         if interval <= 0 or backoff_base <= 0 or backoff_cap < backoff_base:
             raise ValueError("Invalid relay timing")
-        permanent = _PERMANENT_ERRORS + tuple(permanent_errors)
         failures = 0
         while True:
             try:
@@ -281,7 +285,7 @@ class EventRelay:
             except (RecoveryRequired, RelayOwnershipLost):
                 raise
             except Exception as error:
-                if _is_permanent(error, permanent):
+                if relay_error_is_permanent(error, permanent_errors):
                     raise
                 failures += 1
                 delay = min(backoff_cap, backoff_base * 2 ** min(failures - 1, 30))
@@ -300,10 +304,12 @@ _PERMANENT_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
-def _is_permanent(
-    error: BaseException, permanent: tuple[type[BaseException], ...]
+def relay_error_is_permanent(
+    error: BaseException,
+    permanent_errors: tuple[type[BaseException], ...] = (),
 ) -> bool:
     """Classify ``error``, looking through ``PublishFailed`` to its cause."""
+    permanent = _PERMANENT_ERRORS + tuple(permanent_errors)
     seen = 0
     current: BaseException | None = error
     while current is not None and seen < 10:

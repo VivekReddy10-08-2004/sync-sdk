@@ -522,6 +522,43 @@ async def test_partition_writes_overlap_but_one_partition_serializes(database_ur
         assert later.status == "applied"
 
 
+async def test_partition_lock_wait_is_bounded_and_rolls_back(database_url):
+    async with Deployment(database_url) as d:
+        if d.backend == "sqlite":
+            pytest.skip("SQLite has no row locks; it uses its busy timeout")
+        a, b = await d.tenant("acme"), await d.tenant("globex")
+        timed = d.config.build(d.sessions, lock_wait_timeout=1)
+        ref = await d.gateway.store.partition_for("acme")
+        waiting = mutation(a, "1")
+        async with d.gateway.store.transaction(ref.partition_id, tenant_id="acme"):
+            started = asyncio.get_running_loop().time()
+            with pytest.raises(RetryableError):
+                await asyncio.wait_for(
+                    timed.apply_mutations([waiting], context=a, layout=0), 10
+                )
+            assert asyncio.get_running_loop().time() - started < 5
+            # Another tenant is unaffected while acme's lock is still held.
+            [other] = await asyncio.wait_for(
+                timed.apply_mutations([mutation(b, "1")], context=b, layout=0), 10
+            )
+            assert other.status == "applied"
+        # The timed-out transaction left nothing behind, and its retry applies once.
+        async with d.sessions() as session:
+            assert await session.scalar(
+                select(func.count()).select_from(processed).where(
+                    processed.c.mutation_id == str(waiting.mutation_id)
+                )
+            ) == 0
+            assert await session.scalar(
+                select(func.count()).select_from(d.tasks).where(
+                    d.tasks.c.tenant_id == "acme"
+                )
+            ) == 0
+        [retried] = await timed.apply_mutations([waiting], context=a, layout=0)
+        assert retried.status == "applied"
+        assert [c.entity_id for c in (await pull(d, a)).changes] == ["1"]
+
+
 async def test_rotation_waits_for_in_flight_partition_writes(database_url):
     async with Deployment(database_url) as d:
         if d.backend == "sqlite":

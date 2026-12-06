@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master]
+    branches: [master, "release/**"]
 
 permissions:
   contents: read
@@ -32,13 +32,13 @@ jobs:
 
       - name: Run Ruff
         if: matrix.python-version == '3.12'
-        run: uv run ruff check src tests benchmarks
+        run: uv run ruff check src tests benchmarks app
 
       - name: Run mypy
         if: matrix.python-version == '3.12'
         env:
           MYPYPATH: src
-        run: uv run mypy src benchmarks/sync_throughput.py
+        run: uv run mypy src benchmarks/sync_throughput.py app
 
   package:
     runs-on: ubuntu-latest
@@ -62,6 +62,14 @@ jobs:
           uv pip install --python /tmp/sync-sdk-wheel-check/bin/python dist/*.whl
           /tmp/sync-sdk-wheel-check/bin/python -c \
             'import importlib.metadata as m; import sync_sdk; print(m.version("offline-sync-sdk"))'
+
+      - name: Smoke-test synchronization from the installed wheel
+        run: |
+          uv venv /tmp/sync-sdk-smoke
+          uv pip install --python /tmp/sync-sdk-smoke/bin/python "$(ls dist/*.whl)[sqlite]"
+          # -I keeps the checkout off sys.path, so the installed package is used.
+          /tmp/sync-sdk-smoke/bin/python -I examples/pluggable_tasks.py
+          sha256sum dist/*
 
       - name: Save distributions
         uses: actions/upload-artifact@v7

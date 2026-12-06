@@ -259,11 +259,12 @@ async def test_relay_renews_while_broker_acknowledgment_is_slow(gateway):
         SQLAlchemyRelayCheckpoints(sessions),
         RULES,
         owner_id="owner-a",
-        lease_seconds=0.15,
+        lease_seconds=0.6,
     )
     worker = asyncio.create_task(relay.relay_once())
     await asyncio.wait_for(started.wait(), timeout=2)
-    await asyncio.sleep(0.25)
+    # Longer than one lease: only renewal keeps ownership. Margins tolerate CI load.
+    await asyncio.sleep(1.0)
     contender = SQLAlchemyRelayCheckpoints(sessions)
     assert (
         await contender.acquire(

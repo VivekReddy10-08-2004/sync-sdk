@@ -7,6 +7,17 @@ versioning while allowing breaking API changes before version 1.0.
 
 ### Added
 
+- Versioned SQL and MongoDB schema compatibility markers with explicit legacy
+  migration, operation-time enforcement, and a `0.3.0a1` prerelease version.
+- Composable runtime draining and structured startup, readiness, and liveness
+  checks with an optional FastAPI health router.
+- Configurable SQL lock waits, exclusive persistent SQLite store ownership, and
+  a bounded round-robin partition relay supervisor.
+- A non-root, installed-wheel reference image and Compose deployment with
+  explicit migration and persistent PostgreSQL and client SQLite volumes.
+- Degraded readiness for optional services, supervisor failure metrics and
+  graceful stop, a tenant-context host example, and an installed-wheel
+  synchronization smoke test in CI.
 - Opt-in tenant partitions with authenticated tenant routing, independent
   partition clocks, partition-aware cursors, and per-partition relay progress.
 - Durable relay leases and transactional checkpoint fencing.
@@ -15,6 +26,13 @@ versioning while allowing breaking API changes before version 1.0.
 
 ### Changed
 
+- Schema incompatibility responses are permanent transport errors instead of
+  entering the client's retry loop.
+- Relay supervision isolates factory failures, backs off transient failures,
+  and blocks recovery-required or permanent partitions until explicitly resumed.
+- Runtime startup cannot race draining, owned-resource cleanup attempts every
+  close, optional readiness probes run concurrently, and development Compose
+  ports bind only to loopback.
 - Database verification now compares single-partition and four-partition
   throughput under the same workload in three repeated runs.
 - Retryable gateway failures preserve HTTP 503 and bounded `Retry-After`

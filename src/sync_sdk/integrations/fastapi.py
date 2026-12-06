@@ -2,14 +2,24 @@
 
 import math
 from collections.abc import Callable
+from dataclasses import asdict
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import Field
 
+from ..compatibility import SchemaCompatibilityError
 from ..gateway import MAX_MUTATIONS_PER_BATCH
 from ..models import ChangeBatch, Mutation, MutationResult, SyncContext
+from ..operations import (
+    RuntimeUnavailableError,
+    SyncRuntime,
+    check_liveness,
+    check_readiness,
+    check_startup,
+)
 from ..ports import (
     MutationIdentityConflict,
     PartitioningRequired,
@@ -182,6 +192,12 @@ def create_sync_router(
             raise HTTPException(status_code=426, detail=error.to_wire()) from error
         except RetryableError as error:
             raise _retryable_response(error) from error
+        except RuntimeUnavailableError as error:
+            raise HTTPException(503, detail={"code": "draining"}) from error
+        except SchemaCompatibilityError as error:
+            raise HTTPException(
+                503, detail={"code": "schema_incompatible"}
+            ) from error
 
     @router.get("/changes", response_model=ChangeBatch)
     async def pull(
@@ -207,5 +223,34 @@ def create_sync_router(
             raise HTTPException(status_code=426, detail=error.to_wire()) from error
         except RetryableError as error:
             raise _retryable_response(error) from error
+        except RuntimeUnavailableError as error:
+            raise HTTPException(503, detail={"code": "draining"}) from error
+
+        except SchemaCompatibilityError as error:
+            raise HTTPException(
+                503, detail={"code": "schema_incompatible"}
+            ) from error
+    return router
+
+
+def create_health_router(
+    runtime: SyncRuntime, *, prefix: str = "/health"
+) -> APIRouter:
+    """Optional host-mounted health routes; no process or server ownership."""
+    router = APIRouter(prefix=prefix, tags=["health"])
+
+    @router.get("/live")
+    async def live():
+        return asdict(check_liveness(runtime))
+
+    @router.get("/ready")
+    async def ready():
+        result = await check_readiness(runtime)
+        return JSONResponse(asdict(result), status_code=200 if result.serving else 503)
+
+    @router.get("/startup")
+    async def startup():
+        result = await check_startup(runtime)
+        return JSONResponse(asdict(result), status_code=200 if result.healthy else 503)
 
     return router

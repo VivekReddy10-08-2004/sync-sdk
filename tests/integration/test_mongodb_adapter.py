@@ -383,3 +383,72 @@ async def test_mongodb_tenant_partitions():
     finally:
         await client.drop_database(database.name)
         await client.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("SYNC_TEST_MONGODB_URL"),
+    reason="SYNC_TEST_MONGODB_URL is not configured",
+)
+async def test_mongodb_schema_compatibility_marker():
+    from sync_sdk import SchemaCompatibilityError
+    from sync_sdk.adapters.mongodb import (
+        initialize_mongodb_metadata,
+        validate_mongodb_schema,
+    )
+
+    client = AsyncMongoClient(os.environ["SYNC_TEST_MONGODB_URL"])
+    database = client.get_default_database()
+    if "test" not in database.name.lower():
+        raise ValueError("Live adapter tests require a database name containing 'test'")
+    prefix = "sync_cm_"
+    marker = database[f"{prefix}schema_compatibility"]
+    try:
+        await client.drop_database(database.name)
+        await initialize_mongodb_metadata(database, metadata_prefix=prefix)
+        assert (await validate_mongodb_schema(database, metadata_prefix=prefix)) \
+            .migration_state == "ready"
+        epoch = (await database[f"{prefix}clock"].find_one({"_id": "clock"}))["epoch"]
+
+        # A rerun keeps a live database ready and never replaces the epoch.
+        await initialize_mongodb_metadata(database, metadata_prefix=prefix)
+        assert (await marker.find_one({"_id": "schema"}))["migration_state"] == "ready"
+        clock = await database[f"{prefix}clock"].find_one({"_id": "clock"})
+        assert clock["epoch"] == epoch
+
+        # An unknown schema version is refused by validation and by gateways.
+        config = MongoDBConfig(metadata_prefix=prefix)
+        config.register_collection("tasks", "sync_cm_tasks", fields={"title": "title"})
+        gateway = config.build(database)
+        await marker.update_one({"_id": "schema"}, {"$set": {"schema_version": 99}})
+        with pytest.raises(SchemaCompatibilityError, match="schema 99"):
+            await validate_mongodb_schema(database, metadata_prefix=prefix)
+        with pytest.raises(SchemaCompatibilityError):
+            await gateway.apply_mutations([mutation()])
+        with pytest.raises(SchemaCompatibilityError):
+            await initialize_mongodb_metadata(database, metadata_prefix=prefix)
+
+        # An interrupted migration stays visibly incomplete until a rerun finishes.
+        await marker.update_one(
+            {"_id": "schema"},
+            {"$set": {"schema_version": 1, "migration_state": "migrating"}},
+        )
+        with pytest.raises(SchemaCompatibilityError, match="migrating"):
+            await gateway.apply_mutations([mutation()])
+        await initialize_mongodb_metadata(database, metadata_prefix=prefix)
+        [result] = await gateway.apply_mutations([mutation()])
+        assert result.status == "applied"
+
+        # A replaced unique index is reported, not repaired, and gateways stop.
+        partitions = database[f"{prefix}partitions"]
+        await partitions.drop_index("tenant_id_1")
+        await partitions.create_index("tenant_id")
+        with pytest.raises(SchemaCompatibilityError, match="unique index"):
+            await initialize_mongodb_metadata(database, metadata_prefix=prefix)
+        with pytest.raises(SchemaCompatibilityError, match="migrating"):
+            await gateway.apply_mutations([mutation("2")])
+        await partitions.drop_index("tenant_id_1")
+        await initialize_mongodb_metadata(database, metadata_prefix=prefix)
+        assert (await marker.find_one({"_id": "schema"}))["migration_state"] == "ready"
+    finally:
+        await client.drop_database(database.name)
+        await client.close()

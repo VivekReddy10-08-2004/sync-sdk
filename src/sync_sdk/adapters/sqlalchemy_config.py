@@ -120,6 +120,7 @@ class SQLAlchemyConfig:
         telemetry: PipelineTelemetry | None = None,
         max_concurrency: int | None = None,
         admission_timeout: float = 1.0,
+        lock_wait_timeout: float | None = None,
     ) -> SyncGateway:
         """Snapshot this configuration into an embeddable gateway.
 
@@ -133,6 +134,7 @@ class SQLAlchemyConfig:
                 self._bindings,
                 telemetry=telemetry,
                 partitioned=self.partitioned,
+                lock_wait_timeout=lock_wait_timeout,
             ),
             EntityRegistry(self._entities.values()),
             telemetry=telemetry,

@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from .compatibility import SchemaCompatibilityError
 from .models import (
     MUTATION_FINGERPRINT_VERSION,
     ChangeBatch,
@@ -122,6 +123,7 @@ class SyncGateway:
         self._slots = (
             asyncio.Semaphore(max_concurrency) if max_concurrency is not None else None
         )
+        self._operation_gate: Any | None = None
 
     @property
     def partitioned(self) -> bool:
@@ -129,6 +131,15 @@ class SyncGateway:
 
     @asynccontextmanager
     async def _admit(self):
+        if self._operation_gate is None:
+            async with self._admission_slot():
+                yield
+            return
+        async with self._operation_gate.operation(), self._admission_slot():
+            yield
+
+    @asynccontextmanager
+    async def _admission_slot(self):
         if self._slots is None:
             yield
             return
@@ -145,6 +156,11 @@ class SyncGateway:
             yield
         finally:
             self._slots.release()
+
+    async def _validate_store(self) -> None:
+        validator = getattr(self.store, "validate_schema", None)
+        if validator is not None:
+            await validator()
 
     async def _scope(
         self,
@@ -249,6 +265,7 @@ class SyncGateway:
                         cursor=cursor,
                         client_epoch=epoch,
                     )
+                    await self._validate_store()
                     store: Any = self.store
                     opened = (
                         store.transaction()
@@ -448,6 +465,7 @@ class SyncGateway:
                         cursor=cursor,
                         client_epoch=epoch,
                     )
+                    await self._validate_store()
                     page = await self._read_page(
                         cursor,
                         limit,
@@ -532,7 +550,11 @@ class SyncGateway:
         return PartitionFeed(self, validate_partition_id(partition_id))
 
     async def health_check(self) -> bool:
-        return await self.store.health_check()
+        try:
+            await self._validate_store()
+            return await self.store.health_check()
+        except SchemaCompatibilityError:
+            return False
 
 
 class PartitionFeed:
@@ -553,6 +575,8 @@ class PartitionFeed:
         if cursor < 0 or not 1 <= limit <= 1000:
             raise ValueError("Invalid cursor or page limit")
         _check_arguments(epoch, None)
-        return await self.gateway._read_page(
-            cursor, limit, epoch=epoch, partition_id=self.partition_id
-        )
+        async with self.gateway._admit():
+            await self.gateway._validate_store()
+            return await self.gateway._read_page(
+                cursor, limit, epoch=epoch, partition_id=self.partition_id
+            )

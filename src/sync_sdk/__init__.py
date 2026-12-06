@@ -1,6 +1,16 @@
 from .client import SyncClient, SyncReport
+from .compatibility import SchemaCompatibility, SchemaCompatibilityError
 from .gateway import SyncGateway
 from .models import Change, ChangeBatch, Mutation, MutationResult, SyncContext
+from .operations import (
+    DrainTimeoutError,
+    HealthResult,
+    RuntimeUnavailableError,
+    SyncRuntime,
+    check_liveness,
+    check_readiness,
+    check_startup,
+)
 from .ports import (
     AsyncStoreExecution,
     DispatchTracking,
@@ -35,7 +45,7 @@ from .scheduling import (
     QueueSummary,
     SchedulingPolicy,
 )
-from .store import ForeignKey, SQLiteStore
+from .store import ForeignKey, SQLiteStore, StorageOwnershipError
 from .telemetry import NoOpTelemetry, PipelineTelemetry
 
 __all__ = [
@@ -44,6 +54,7 @@ __all__ = [
     "Change",
     "ChangeBatch",
     "DispatchTracking",
+    "DrainTimeoutError",
     "Entity",
     "EntityRegistry",
     "EpochAwareStore",
@@ -51,6 +62,7 @@ __all__ = [
     "ForeignKey",
     "GatewayStore",
     "GatewayTransaction",
+    "HealthResult",
     "LocalStore",
     "Mutation",
     "MutationDiagnostic",
@@ -74,14 +86,22 @@ __all__ = [
     "RetryTiming",
     "RetryTimingTracking",
     "RetryableError",
+    "RuntimeUnavailableError",
     "SQLiteStore",
     "SchedulingPolicy",
+    "SchemaCompatibility",
+    "SchemaCompatibilityError",
+    "StorageOwnershipError",
     "SyncClient",
     "SyncContext",
     "SyncGateway",
     "SyncReport",
+    "SyncRuntime",
     "SyncTransport",
     "TenantAuthorizationError",
+    "check_liveness",
+    "check_readiness",
+    "check_startup",
 ]
 
 

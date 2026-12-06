@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 import httpx
 from pydantic import TypeAdapter
 
+from ..compatibility import SchemaCompatibilityError
 from ..models import ChangeBatch, Mutation, MutationResult
 from ..ports import (
     MutationIdentityConflict,
@@ -70,6 +71,15 @@ class HTTPTransport:
         return MutationIdentityConflict.from_wire(detail)
 
     @staticmethod
+    def _error_code(response: httpx.Response) -> str | None:
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+        detail = body.get("detail") if isinstance(body, dict) else None
+        return detail.get("code") if isinstance(detail, dict) else None
+
+    @staticmethod
     def _scope(**values: str | int | None) -> dict[str, str | int]:
         return {name: value for name, value in values.items() if value is not None}
 
@@ -79,9 +89,15 @@ class HTTPTransport:
             response.raise_for_status()
             return response
         except httpx.TransportError as exc:
-            reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "connection"
+            reason = (
+                "timeout" if isinstance(exc, httpx.TimeoutException) else "connection"
+            )
             raise RetryableError(str(exc), reason=reason) from exc
         except httpx.HTTPStatusError as exc:
+            if self._error_code(exc.response) == "schema_incompatible":
+                raise SchemaCompatibilityError(
+                    "The gateway metadata schema is incompatible with this client"
+                ) from exc
             if exc.response.status_code == 409:
                 recovery = self._recovery(exc.response)
                 if recovery is not None:
@@ -127,7 +143,9 @@ class HTTPTransport:
         try:
             return TypeAdapter(list[MutationResult]).validate_python(response.json())
         except (ValueError, UnicodeError) as error:
-            raise ProtocolError("Invalid mutation response from sync gateway") from error
+            raise ProtocolError(
+                "Invalid mutation response from sync gateway"
+            ) from error
 
     async def pull(
         self,

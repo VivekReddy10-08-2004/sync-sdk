@@ -43,6 +43,14 @@ from sqlalchemy import (
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from ..compatibility import (
+    MIGRATION_READY,
+    MINIMUM_GATEWAY_VERSION,
+    SERVER_SCHEMA_VERSION,
+    SchemaCompatibility,
+    SchemaCompatibilityError,
+    validate_schema_compatibility,
+)
 from ..events.ports import (
     CheckpointRegression,
     CoordinatedRelayCheckpointStore,
@@ -72,6 +80,15 @@ from ..ports import (
 from ..telemetry import PipelineTelemetry, safe_telemetry
 
 sync_metadata = MetaData()
+schema_compatibility = Table(
+    "sync_schema_compatibility",
+    sync_metadata,
+    Column("id", Integer, primary_key=True),
+    Column("schema_version", Integer, nullable=False),
+    Column("minimum_gateway_version", String(64), nullable=False),
+    Column("migration_state", String(32), nullable=False),
+    Column("deployment_mode", String(32), nullable=False),
+)
 clock = Table(
     "sync_clock",
     sync_metadata,
@@ -219,7 +236,7 @@ _LAYOUT_NOT_INITIALIZED = (
     "initialize_sync_metadata(engine, partitioned=True) before serving traffic"
 )
 
-_TRANSIENT_SQLSTATES = frozenset({"40001", "40P01"})
+_TRANSIENT_SQLSTATES = frozenset({"40001", "40P01", "55P03"})
 _TRANSIENT_MYSQL_CODES = frozenset({1205, 1213})
 
 
@@ -229,9 +246,7 @@ def _is_transient_database_error(error: DBAPIError) -> bool:
     original = error.orig
     if original is None:
         return False
-    sqlstate = getattr(original, "sqlstate", None) or getattr(
-        original, "pgcode", None
-    )
+    sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
     if sqlstate in _TRANSIENT_SQLSTATES:
         return True
     code = original.args[0] if original.args else None
@@ -254,6 +269,79 @@ def _add_missing_metadata_columns(connection: Any) -> None:
                 f"{column.type.compile(dialect=connection.dialect)}"
             )
         )
+
+
+def _validate_legacy_sql_metadata(connection: Any) -> None:
+    tables = set(inspect(connection).get_table_names())
+    existing = tables & {table.name for table in sync_metadata.sorted_tables}
+    if not existing or schema_compatibility.name in existing:
+        return
+    common = {versions.name, processed.name}
+    single = common | {clock.name, changes.name}
+    partitioned = common | {
+        layout.name,
+        partitions.name,
+        partition_versions.name,
+        partition_changes.name,
+    }
+    if not (single <= existing or partitioned <= existing):
+        raise SchemaCompatibilityError(
+            "Unrecognized or incomplete legacy sync metadata; "
+            "refusing to create a compatibility marker"
+        )
+
+
+async def _validate_sql_session(
+    session: AsyncSession, *, partitioned: bool | None
+) -> SchemaCompatibility:
+    try:
+        row = (
+            await session.execute(
+                select(
+                    schema_compatibility.c.schema_version,
+                    schema_compatibility.c.minimum_gateway_version,
+                    schema_compatibility.c.migration_state,
+                    schema_compatibility.c.deployment_mode,
+                ).where(schema_compatibility.c.id == 1)
+            )
+        ).one_or_none()
+    except SQLAlchemyError as error:
+        raise SchemaCompatibilityError(_METADATA_NOT_INITIALIZED) from error
+    if row is None:
+        raise SchemaCompatibilityError(_METADATA_NOT_INITIALIZED)
+    compatibility = SchemaCompatibility(*row)
+    expected = compatibility.deployment_mode == "partitioned"
+    validate_schema_compatibility(
+        compatibility, partitioned=expected if partitioned is None else partitioned
+    )
+    return compatibility
+
+
+async def validate_sql_schema(
+    engine: AsyncEngine,
+    *,
+    partitioned: bool = False,
+) -> SchemaCompatibility:
+    """Validate persisted SDK metadata without modifying it."""
+    try:
+        async with engine.connect() as connection:
+            row = (
+                await connection.execute(
+                    select(
+                        schema_compatibility.c.schema_version,
+                        schema_compatibility.c.minimum_gateway_version,
+                        schema_compatibility.c.migration_state,
+                        schema_compatibility.c.deployment_mode,
+                    ).where(schema_compatibility.c.id == 1)
+                )
+            ).one_or_none()
+    except SQLAlchemyError as error:
+        raise SchemaCompatibilityError(_METADATA_NOT_INITIALIZED) from error
+    if row is None:
+        raise SchemaCompatibilityError(_METADATA_NOT_INITIALIZED)
+    compatibility = SchemaCompatibility(*row)
+    validate_schema_compatibility(compatibility, partitioned=partitioned)
+    return compatibility
 
 
 async def initialize_sync_metadata(
@@ -280,6 +368,7 @@ async def initialize_sync_metadata(
     if isinstance(max_partitions, bool) or max_partitions < 1:
         raise ValueError("max_partitions must be a positive integer")
     async with engine.begin() as connection:
+        await connection.run_sync(_validate_legacy_sql_metadata)
         await connection.run_sync(sync_metadata.create_all)
         await connection.run_sync(_add_missing_metadata_columns)
         has_clock = (
@@ -303,12 +392,11 @@ async def initialize_sync_metadata(
                         max_partitions=max_partitions,
                     )
                 )
-            return
-        if has_layout:
+        elif has_layout:
             raise ValueError(
                 "This database is partitioned; initialize it with partitioned=True"
             )
-        if not has_clock:
+        elif not has_clock:
             await connection.execute(
                 insert(clock).values(id=1, sequence=0, epoch=new_epoch())
             )
@@ -318,6 +406,24 @@ async def initialize_sync_metadata(
                 .where(clock.c.id == 1, clock.c.epoch.is_(None))
                 .values(epoch=new_epoch())
             )
+        mode = "partitioned" if partitioned else "single"
+        marker = await connection.scalar(
+            select(schema_compatibility.c.id).where(schema_compatibility.c.id == 1)
+        )
+        if marker is None:
+            await connection.execute(
+                insert(schema_compatibility).values(
+                    id=1,
+                    schema_version=SERVER_SCHEMA_VERSION,
+                    minimum_gateway_version=MINIMUM_GATEWAY_VERSION,
+                    migration_state=MIGRATION_READY,
+                    deployment_mode=mode,
+                )
+            )
+        row = (await connection.execute(select(schema_compatibility))).one()
+        validate_schema_compatibility(
+            SchemaCompatibility(*row[1:]), partitioned=partitioned
+        )
 
 
 async def _begin_write(session: AsyncSession) -> None:
@@ -644,16 +750,17 @@ class TableBinding:
                 row[column.name] is None for column, _ in pairs
             ):
                 continue
-            if await session.scalar(
-                select(1)
-                .select_from(pairs[0][1].table)
-                .where(
-                    and_(
-                        *(remote == row[local.name] for local, remote in pairs)
+            if (
+                await session.scalar(
+                    select(1)
+                    .select_from(pairs[0][1].table)
+                    .where(
+                        and_(*(remote == row[local.name] for local, remote in pairs))
                     )
+                    .limit(1)
                 )
-                .limit(1)
-            ) is None:
+                is None
+            ):
                 raise MutationRejected("Referenced record does not exist")
         exists = await session.scalar(select(self.keys[0]).where(predicate).limit(1))
         if exists is None:
@@ -756,6 +863,10 @@ class SQLAlchemyChangeCapture:
             )
 
     async def capture_once(self) -> CaptureReport:
+        async with self.session_factory() as compatibility_session:
+            await _validate_sql_session(
+                compatibility_session, partitioned=self.partitioned
+            )
         if not self.partitioned:
             async with self.session_factory() as session, session.begin():
                 sequence, epoch = await _lock_clock(session)
@@ -852,7 +963,9 @@ class SQLAlchemyChangeCapture:
                     await transaction.append_captured_change(
                         entity, entity_id, "create", payload
                     )
-                    await self._save_row(session, transaction, entity, entity_id, payload)
+                    await self._save_row(
+                        session, transaction, entity, entity_id, payload
+                    )
                 elif payload != old_payload:
                     await transaction.append_captured_change(
                         entity, entity_id, "update", payload
@@ -920,6 +1033,7 @@ async def _coordination_epoch(session: AsyncSession) -> str:
     operations never wait for partition writes; single-partition databases
     take the clock lock, as rotation does.
     """
+    await _validate_sql_session(session, partitioned=None)
     await _begin_write(session)
     head = await _lock_layout(session, exclusive=False)
     if head is not None:
@@ -959,10 +1073,18 @@ class SQLAlchemyStore:
         *,
         telemetry: PipelineTelemetry | None = None,
         partitioned: bool = False,
+        lock_wait_timeout: float | None = None,
     ):
+        if lock_wait_timeout is not None and (
+            isinstance(lock_wait_timeout, bool)
+            or not math.isfinite(lock_wait_timeout)
+            or lock_wait_timeout <= 0
+        ):
+            raise ValueError("lock_wait_timeout must be positive and finite")
         self.session_factory, self.bindings = session_factory, dict(bindings)
         self.telemetry = safe_telemetry(telemetry)
         self.partitioned = partitioned
+        self.lock_wait_timeout = lock_wait_timeout
         unscoped = sorted(
             name
             for name, binding in self.bindings.items()
@@ -976,6 +1098,10 @@ class SQLAlchemyStore:
                 + (" in partitioned mode" if partitioned else " without partitions")
             )
 
+    async def validate_schema(self) -> SchemaCompatibility:
+        async with self.session_factory() as session:
+            return await _validate_sql_session(session, partitioned=self.partitioned)
+
     async def partition_for(self, tenant_id: str) -> PartitionRef:
         """Return the tenant's provisioned partition (partitioned mode only)."""
         if not self.partitioned:
@@ -983,23 +1109,26 @@ class SQLAlchemyStore:
         async with self.session_factory() as session:
             row = (
                 await session.execute(
-                    select(partitions.c.partition_id, partitions.c.layout_version).where(
-                        partitions.c.tenant_id == tenant_id
-                    )
+                    select(
+                        partitions.c.partition_id, partitions.c.layout_version
+                    ).where(partitions.c.tenant_id == tenant_id)
                 )
             ).one_or_none()
         if row is None:
             raise TenantAuthorizationError("The tenant has no provisioned partition")
         return PartitionRef(row.partition_id, int(row.layout_version))
 
-    async def partition_ids(self) -> list[str]:
-        """Every provisioned partition, for trusted relays and capture."""
+    async def partition_ids(
+        self, limit: int = 1000, after: str | None = None
+    ) -> list[str]:
+        """A bounded page of partitions, for trusted relays and capture."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("partition discovery limit must be between 1 and 1000")
+        query = select(partitions.c.partition_id).order_by(partitions.c.partition_id)
+        if after is not None:
+            query = query.where(partitions.c.partition_id > after)
         async with self.session_factory() as session:
-            return list(
-                await session.scalars(
-                    select(partitions.c.partition_id).order_by(partitions.c.partition_id)
-                )
-            )
+            return list(await session.scalars(query.limit(limit)))
 
     @staticmethod
     def _metric_attributes(
@@ -1010,6 +1139,38 @@ class SQLAlchemyStore:
             "sync.storage.operation": operation,
             "sync.outcome": outcome,
         }
+    async def _configure_lock_wait(self, session: AsyncSession) -> int | None:
+        if self.lock_wait_timeout is None:
+            return None
+        backend = session.get_bind().dialect.name
+        if backend == "postgresql":
+            milliseconds = max(1, math.ceil(self.lock_wait_timeout * 1000))
+            await session.execute(text(f"SET LOCAL lock_timeout = {milliseconds}"))
+        elif backend == "mysql":
+            previous = int(
+                await session.scalar(text("SELECT @@SESSION.innodb_lock_wait_timeout"))
+            )
+            seconds = max(1, math.ceil(self.lock_wait_timeout))
+            await session.execute(
+                text(f"SET SESSION innodb_lock_wait_timeout = {seconds}")
+            )
+            return previous
+        return None
+
+    @staticmethod
+    async def _restore_mysql_lock_wait(
+        session: AsyncSession, previous: int, *, suppress: bool
+    ) -> None:
+        try:
+            await session.execute(
+                text(f"SET SESSION innodb_lock_wait_timeout = {previous}")
+            )
+            await session.commit()
+        except BaseException:
+            await session.invalidate()
+            if not suppress:
+                raise
+
 
     @asynccontextmanager
     async def transaction(
@@ -1030,8 +1191,10 @@ class SQLAlchemyStore:
             with self.telemetry.span(
                 "sync.storage.transaction", span_attributes
             ) as span:
+                mysql_lock_wait: int | None = None
                 try:
                     async with session.begin():
+                        mysql_lock_wait = await self._configure_lock_wait(session)
                         if partition_id is None:
                             sequence, epoch = await _lock_clock(session)
                         else:
@@ -1052,6 +1215,10 @@ class SQLAlchemyStore:
                             tenant_id=tenant_id,
                         )
                 except BaseException as error:
+                    if mysql_lock_wait is not None:
+                        await self._restore_mysql_lock_wait(
+                            session, mysql_lock_wait, suppress=True
+                        )
                     outcome = "error"
                     self.telemetry.count(
                         "sync.storage.failures",
@@ -1066,6 +1233,11 @@ class SQLAlchemyStore:
                             str(error), reason="storage", retry_after=0.1
                         ) from error
                     raise
+                else:
+                    if mysql_lock_wait is not None:
+                        await self._restore_mysql_lock_wait(
+                            session, mysql_lock_wait, suppress=False
+                        )
                 finally:
                     attributes = self._metric_attributes(
                         backend, operation="transaction", outcome=outcome
@@ -1149,9 +1321,7 @@ class SQLAlchemyStore:
                     )
                     # One layout row joined to one partition row, in one snapshot.
                     .select_from(layout.join(partitions, true()))
-                    .where(
-                        layout.c.id == 1, partitions.c.partition_id == partition_id
-                    )
+                    .where(layout.c.id == 1, partitions.c.partition_id == partition_id)
                 )
             ).one_or_none()
         if head is None:
@@ -1195,7 +1365,9 @@ class SQLAlchemyStore:
         async with self.session_factory() as session:
             feed = partition_changes if self.partitioned else changes
             change_count = await session.scalar(select(func.count()).select_from(feed))
-            result_count = await session.scalar(select(func.count()).select_from(processed))
+            result_count = await session.scalar(
+                select(func.count()).select_from(processed)
+            )
             checkpoint_count = await session.scalar(
                 select(func.count()).select_from(relay_checkpoints)
             )
@@ -1458,9 +1630,7 @@ class _Transaction:
         )
         return MutationResult.model_validate(result) if result is not None else None
 
-    async def get_mutation_identity(
-        self, mutation_id: UUID
-    ) -> MutationIdentity | None:
+    async def get_mutation_identity(self, mutation_id: UUID) -> MutationIdentity | None:
         row = (
             await self.session.execute(
                 select(
@@ -1509,7 +1679,9 @@ class _Transaction:
             await binding.write(self.session, mutation, version)
         else:
             custom: Any = binding
-            await custom.write(self.session, mutation, version, tenant_id=self.tenant_id)
+            await custom.write(
+                self.session, mutation, version, tenant_id=self.tenant_id
+            )
         await self._set_version(mutation.entity, mutation.entity_id, version)
         if isinstance(binding, TableBinding):
             await self._sync_capture_snapshot(mutation)
@@ -1543,9 +1715,7 @@ class _Transaction:
             )
         else:
             await self.session.execute(
-                update(self._captured)
-                .where(predicate)
-                .values(payload=mutation.payload)
+                update(self._captured).where(predicate).values(payload=mutation.payload)
             )
 
     async def _append(

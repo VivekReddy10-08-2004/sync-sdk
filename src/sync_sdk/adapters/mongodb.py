@@ -23,11 +23,21 @@ from pymongo.errors import (
     CollectionInvalid,
     ConnectionFailure,
     DuplicateKeyError,
+    OperationFailure,
     PyMongoError,
 )
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 
+from ..compatibility import (
+    MIGRATION_IN_PROGRESS,
+    MIGRATION_READY,
+    MINIMUM_GATEWAY_VERSION,
+    SERVER_SCHEMA_VERSION,
+    SchemaCompatibility,
+    SchemaCompatibilityError,
+    validate_schema_compatibility,
+)
 from ..events.ports import (
     CheckpointRegression,
     CoordinatedRelayCheckpointStore,
@@ -66,6 +76,7 @@ _METADATA_SUFFIXES = (
     "change_log",
     "relay_leases",
     "relay_checkpoints",
+    "schema_compatibility",
     # Partitioned mode; empty in single-partition databases.
     "layout",
     "partitions",
@@ -128,8 +139,60 @@ async def _majority_transaction(
             or error.has_error_label("TransientTransactionError")
             or error.has_error_label("UnknownTransactionCommitResult")
         ):
-            raise RetryableError(str(error), reason="storage", retry_after=0.1) from error
+            raise RetryableError(
+                str(error), reason="storage", retry_after=0.1
+            ) from error
         raise
+
+
+async def validate_mongodb_schema(
+    database: AsyncDatabase,
+    *,
+    metadata_prefix: str = "sync_",
+    partitioned: bool | None = False,
+) -> SchemaCompatibility:
+    """Validate persisted MongoDB metadata without modifying it."""
+    names = _collection_names(metadata_prefix)
+    document = await database[names["schema_compatibility"]].find_one({"_id": "schema"})
+    if document is None:
+        raise SchemaCompatibilityError(_METADATA_NOT_INITIALIZED)
+    try:
+        compatibility = SchemaCompatibility(
+            schema_version=int(document["schema_version"]),
+            minimum_gateway_version=str(document["minimum_gateway_version"]),
+            migration_state=str(document["migration_state"]),
+            deployment_mode=str(document["deployment_mode"]),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise SchemaCompatibilityError(
+            "MongoDB sync compatibility metadata is incomplete"
+        ) from error
+    expected = compatibility.deployment_mode == "partitioned"
+    validate_schema_compatibility(
+        compatibility, partitioned=expected if partitioned is None else partitioned
+    )
+    return compatibility
+
+
+async def _validate_legacy_mongodb_metadata(
+    database: AsyncDatabase, names: Mapping[str, str]
+) -> None:
+    existing = set(await database.list_collection_names())
+    present = existing & set(names.values())
+    if not present or names["schema_compatibility"] in present:
+        return
+    common = {names["versions"], names["processed_mutations"]}
+    single = common | {names["clock"], names["change_log"]}
+    partitioned = common | {
+        names["layout"],
+        names["partitions"],
+        names["partition_versions"],
+        names["partition_change_log"],
+    }
+    if not (single <= present or partitioned <= present):
+        raise SchemaCompatibilityError(
+            "Unrecognized or incomplete legacy MongoDB sync metadata"
+        )
 
 
 async def initialize_mongodb_metadata(
@@ -153,12 +216,59 @@ async def initialize_mongodb_metadata(
     if isinstance(max_partitions, bool) or max_partitions < 1:
         raise ValueError("max_partitions must be a positive integer")
     names = _collection_names(metadata_prefix)
+    await _validate_legacy_mongodb_metadata(database, names)
     for name in names.values():
         await _ensure_collection(database, name)
-    await database[names["partitions"]].create_index("tenant_id", unique=True)
-    await database[names["partition_change_log"]].create_index(
-        [("partition_id", 1), ("sequence", 1)], unique=True
+    mode = "partitioned" if partitioned else "single"
+    compatibility = database[names["schema_compatibility"]].with_options(
+        write_concern=WriteConcern("majority")
     )
+    marker = await compatibility.find_one({"_id": "schema"})
+    if marker is None:
+        await compatibility.insert_one(
+            {
+                "_id": "schema",
+                "schema_version": SERVER_SCHEMA_VERSION,
+                "minimum_gateway_version": MINIMUM_GATEWAY_VERSION,
+                "migration_state": MIGRATION_IN_PROGRESS,
+                "deployment_mode": mode,
+            }
+        )
+    else:
+        if marker.get("migration_state") not in {
+            MIGRATION_READY,
+            MIGRATION_IN_PROGRESS,
+        }:
+            raise SchemaCompatibilityError("Unknown MongoDB migration state")
+        try:
+            persisted = SchemaCompatibility(
+                schema_version=int(marker["schema_version"]),
+                minimum_gateway_version=str(marker["minimum_gateway_version"]),
+                migration_state=MIGRATION_READY,
+                deployment_mode=str(marker["deployment_mode"]),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise SchemaCompatibilityError(
+                "MongoDB sync compatibility metadata is incomplete"
+            ) from error
+        # Every step below is idempotent, so a rerun leaves a ready database
+        # ready: live gateways keep serving. An interrupted run stays migrating.
+        validate_schema_compatibility(persisted, partitioned=partitioned)
+    try:
+        await database[names["partitions"]].create_index("tenant_id", unique=True)
+        await database[names["partition_change_log"]].create_index(
+            [("partition_id", 1), ("sequence", 1)], unique=True
+        )
+    except OperationFailure as error:
+        # A conflicting index or duplicate values; never drop data to fix it.
+        # Fail closed: without these unique indexes the registry is unsafe.
+        await compatibility.update_one(
+            {"_id": "schema"}, {"$set": {"migration_state": MIGRATION_IN_PROGRESS}}
+        )
+        raise SchemaCompatibilityError(
+            "Cannot create a required MongoDB unique index: an existing index "
+            "conflicts or existing documents hold duplicate values"
+        ) from error
     clock = database[names["clock"]].with_options(
         write_concern=WriteConcern("majority")
     )
@@ -185,18 +295,40 @@ async def initialize_mongodb_metadata(
             },
             upsert=True,
         )
-        return
-    if has_layout:
+    elif has_layout:
         raise ValueError(
             "This database is partitioned; initialize it with partitioned=True"
         )
-    await clock.update_one(
-        {"_id": "clock"},
-        {"$setOnInsert": {"sequence": 0, "lock_epoch": 0, "epoch": new_epoch()}},
-        upsert=True,
+    else:
+        await clock.update_one(
+            {"_id": "clock"},
+            {"$setOnInsert": {"sequence": 0, "lock_epoch": 0, "epoch": new_epoch()}},
+            upsert=True,
+        )
+        await clock.update_one(
+            {"_id": "clock", "epoch": None}, {"$set": {"epoch": new_epoch()}}
+        )
+    partition_index = await database[names["partitions"]].index_information()
+    change_index = await database[names["partition_change_log"]].index_information()
+    if not any(
+        index.get("key") == [("tenant_id", 1)] and index.get("unique") is True
+        for index in partition_index.values()
+    ) or not any(
+        index.get("key") == [("partition_id", 1), ("sequence", 1)]
+        and index.get("unique") is True
+        for index in change_index.values()
+    ):
+        raise SchemaCompatibilityError("Required MongoDB indexes are incompatible")
+    result = await compatibility.update_one(
+        {"_id": "schema", "schema_version": SERVER_SCHEMA_VERSION},
+        {"$set": {"migration_state": MIGRATION_READY}},
     )
-    await clock.update_one(
-        {"_id": "clock", "epoch": None}, {"$set": {"epoch": new_epoch()}}
+    if result.matched_count != 1:
+        raise SchemaCompatibilityError(
+            "MongoDB schema version changed during migration"
+        )
+    await validate_mongodb_schema(
+        database, metadata_prefix=metadata_prefix, partitioned=partitioned
     )
 
 
@@ -293,8 +425,7 @@ async def rotate_mongodb_epoch(
             )
         return replacement
     clock = database[names["clock"]].with_options(
-        read_concern=ReadConcern("majority"),
-        write_concern=WriteConcern("majority")
+        read_concern=ReadConcern("majority"), write_concern=WriteConcern("majority")
     )
     previous = await clock.find_one_and_update(
         {"_id": "clock", "epoch": {"$exists": True, "$nin": [None, replacement]}},
@@ -450,6 +581,7 @@ class MongoDBStore:
     ):
         self.database = database.with_options(read_concern=ReadConcern("majority"))
         self.bindings = dict(bindings)
+        self.metadata_prefix = metadata_prefix
         self.names = _collection_names(metadata_prefix)
         self.telemetry = safe_telemetry(telemetry)
         self.partitioned = partitioned
@@ -469,6 +601,13 @@ class MongoDBStore:
         # registry is bounded by max_partitions, so this map is too.
         self._partition_locks: dict[str, asyncio.Lock] = {}
 
+    async def validate_schema(self) -> SchemaCompatibility:
+        return await validate_mongodb_schema(
+            self.database,
+            metadata_prefix=self.metadata_prefix,
+            partitioned=self.partitioned,
+        )
+
     async def partition_for(self, tenant_id: str) -> PartitionRef:
         if not self.partitioned:
             raise ValueError("partition_for() needs a partitioned store")
@@ -479,12 +618,17 @@ class MongoDBStore:
             raise TenantAuthorizationError("The tenant has no provisioned partition")
         return PartitionRef(str(document["_id"]), int(document["layout_version"]))
 
-    async def partition_ids(self) -> list[str]:
+    async def partition_ids(
+        self, limit: int = 1000, after: str | None = None
+    ) -> list[str]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("partition discovery limit must be between 1 and 1000")
+        query = {} if after is None else {"_id": {"$gt": after}}
         documents = await (
             self.database[self.names["partitions"]]
-            .find({}, projection={"_id": 1})
+            .find(query, projection={"_id": 1})
             .sort("_id", 1)
-            .to_list(length=None)
+            .to_list(length=limit)
         )
         return [str(document["_id"]) for document in documents]
 
@@ -709,6 +853,7 @@ class MongoDBRelayCheckpoints(CoordinatedRelayCheckpointStore):
             read_concern=ReadConcern("majority"),
             write_concern=WriteConcern("majority"),
         )
+        self.metadata_prefix = metadata_prefix
         names = _collection_names(metadata_prefix)
         self.collection = self.database[names["relay_checkpoints"]]
         self.leases = self.database[names["relay_leases"]]
@@ -727,6 +872,9 @@ class MongoDBRelayCheckpoints(CoordinatedRelayCheckpointStore):
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[AsyncClientSession]:
+        await validate_mongodb_schema(
+            self.database, metadata_prefix=self.metadata_prefix, partitioned=None
+        )
         try:
             async with self.database.client.start_session() as session:
                 transaction = await session.start_transaction(
@@ -997,9 +1145,7 @@ class _MongoDBTransaction:
             else None
         )
 
-    async def get_mutation_identity(
-        self, mutation_id: UUID
-    ) -> MutationIdentity | None:
+    async def get_mutation_identity(self, mutation_id: UUID) -> MutationIdentity | None:
         document = await self.database[self.names["processed_mutations"]].find_one(
             {"_id": str(mutation_id)},
             projection={

@@ -1063,9 +1063,10 @@ wheels = [
 
 [[package]]
 name = "offline-sync-sdk"
-version = "0.2.0"
+version = "0.3.0a1"
 source = { editable = "." }
 dependencies = [
+    { name = "packaging" },
     { name = "pydantic" },
 ]
 
@@ -1159,6 +1160,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-fastapi", marker = "extra == 'observability'", specifier = ">=0.59b0" },
     { name = "opentelemetry-instrumentation-httpx", marker = "extra == 'observability'", specifier = ">=0.59b0" },
     { name = "opentelemetry-sdk", marker = "extra == 'observability'", specifier = ">=1.38.0" },
+    { name = "packaging", specifier = ">=24.0" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'gateway'", specifier = ">=3.3.5" },
     { name = "pydantic", specifier = ">=2.11.0" },
     { name = "pydantic-settings", marker = "extra == 'gateway'", specifier = ">=2.10.0" },

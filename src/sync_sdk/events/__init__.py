@@ -18,6 +18,7 @@ from .ports import (
     RelayOwnershipLost,
 )
 from .relay import EventRelay, InMemoryCheckpointStore, RelayReport
+from .supervisor import RelaySupervisor, RelaySupervisorReport
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -35,5 +36,7 @@ __all__ = [
     "RelayLease",
     "RelayOwnershipLost",
     "RelayReport",
+    "RelaySupervisor",
+    "RelaySupervisorReport",
     "event_id",
 ]

@@ -1,0 +1,87 @@
+# Operations
+
+## Lifecycle and health
+
+`SyncRuntime` is optional. `start()` validates schema and database access;
+`drain()` atomically refuses new SDK operations and waits for active work;
+`close()` drains and closes only resources explicitly passed as SDK-owned.
+Host-owned engines and HTTP clients remain host-owned.
+
+`create_health_router()` exposes `/health/startup`, `/health/ready`, and
+`/health/live`. Startup checks schema. Readiness checks runtime state and the
+authoritative database. Liveness does no external I/O and only shows that the
+host can answer. Draining and incompatible metadata are unready.
+
+Optional services are probed concurrently only if the host passes them:
+`SyncRuntime(gateway, optional_checks={"kafka": kafka_ok})`. Each probe gets
+one second. A failed probe makes readiness `degraded` and names the service,
+but the route still answers 200, because ordinary synchronization does not
+depend on Kafka or a diagnostics model.
+
+## Contention and admission
+
+`SQLAlchemyConfig.build(lock_wait_timeout=...)` bounds individual PostgreSQL
+and MySQL lock waits. PostgreSQL uses transaction-local `lock_timeout`.
+MySQL restores the previous pooled-session value after commit or rollback and
+invalidates a connection if restoration fails. Recognized timeouts enter the
+existing `RetryableError` and HTTP 503 path.
+
+Keep `lock_wait_timeout < request timeout` so rollback and the response fit.
+The existing `max_concurrency` and `admission_timeout` bound in-process database
+work; they do not provide distributed or per-tenant fairness.
+
+## Partition relay supervisor
+
+`RelaySupervisor(store.partition_ids, relay_factory,
+max_active_partitions=K)` pages the durable partition registry and runs at most
+K `EventRelay` pages concurrently. Each worker releases its fenced lease after
+one page, then discovery advances round-robin. A failed partition is reported
+in the round's report and counted as `sync.relay.supervisor.failures` (labelled
+by error type only, never by partition), without stopping healthy partitions.
+`RecoveryRequired` and permanent configuration failures block only their
+partition until the host corrects the problem and calls `resume(partition_id)`.
+Temporary failures use bounded exponential backoff with jitter.
+`stop()` starts no new relay pages: `run()` finishes the current round and
+returns. Multiple supervisors still coordinate through existing durable leases
+and fenced checkpoints.
+
+Delivery remains at least once. Database fencing prevents stale checkpoint
+advancement but cannot retract a Kafka message already sent by a stale worker.
+Consumers must deduplicate stable event IDs.
+
+## SQLite ownership
+
+A persistent `SQLiteStore` takes a non-blocking OS advisory lock on the
+canonical database path for its complete lifetime. A second cooperating owner
+gets `StorageOwnershipError`. Process termination releases the OS lock;
+lock-file existence alone is never treated as ownership. In-memory stores skip
+the file lock.
+
+## Capacity planning
+
+```text
+MaximumConnections = replicas * processes * pool_maximum
+                   + relay_connections + administrative_connections
+ArrivalRate < SustainableServiceRate
+L = mean_arrival_rate * mean_time_in_system
+DrainTime = backlog / (service_rate - arrival_rate)
+Speedup = partitioned_throughput / baseline_throughput
+ActiveRelays <= configured_worker_limit
+```
+
+Include pool overflow in `pool_maximum`. Backlog drain is meaningful only when
+service rate exceeds arrivals and queued work can progress. Benchmark sustained
+representative workloads; peak CI throughput is not a capacity promise.
+
+Monitor transaction duration, lock wait, retry count, admission rejection,
+relay ownership transitions, relay lag, scheduling latency, and storage growth.
+Avoid tenant IDs as unbounded metric labels.
+
+## Current limits
+
+- Automatic feed/result retention is disabled pending snapshot recovery and
+  replay-horizon contracts.
+- Hybrid snapshot recovery and replay of uncertain mutations remain separate.
+- SQLite shared-WAL multi-host operation is unsupported.
+- Lock timeout does not guarantee tenant fairness or bound a whole request.
+- The supervisor bounds concurrency, not worst-case delivery latency.

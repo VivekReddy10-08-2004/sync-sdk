@@ -201,6 +201,12 @@ def test_duplicate_registration_is_rejected():
         config.register_table("alias", table)
 
 
+def test_lock_wait_timeout_must_be_positive_and_finite():
+    config = SQLAlchemyConfig()
+    with pytest.raises(ValueError, match="positive and finite"):
+        config.build(lambda: None, lock_wait_timeout=0)  # type: ignore[arg-type]
+
+
 async def test_missing_foreign_key_rejects_only_invalid_mutation(configured, tmp_path):
     config, sessions, parents, _, parent, _ = configured
     gateway = config.build(sessions)

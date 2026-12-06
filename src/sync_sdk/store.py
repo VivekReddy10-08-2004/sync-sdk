@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -53,6 +54,42 @@ _V2_COLUMNS = {
 }
 
 
+class StorageOwnershipError(RuntimeError):
+    """Another SDK process owns this persistent client database."""
+
+
+class _StoreOwnership:
+    def __init__(self, database_path: Path):
+        self.path = Path(f"{database_path}.owner.lock")
+        self.file = self.path.open("a+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                self.file.seek(0)
+                if not self.file.read(1):
+                    self.file.write(b"\0")
+                    self.file.flush()
+                self.file.seek(0)
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError) as error:
+            self.file.close()
+            raise StorageOwnershipError(
+                f"SQLite client store is already owned: {database_path}"
+            ) from error
+
+    def close(self) -> None:
+        if not self.file.closed:
+            self.file.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
 @dataclass(frozen=True)
 class ForeignKey:
     """A registered relationship used for local dependency inference."""
@@ -95,6 +132,7 @@ class SQLiteStore:
         max_pending: int | None = None,
         clock: Callable[[], float] = time.time,
         _worker_enabled: bool = True,
+        _enforce_ownership: bool = True,
     ):
         if max_pending is not None and max_pending < 1:
             raise ValueError("max_pending must be at least 1")
@@ -102,10 +140,20 @@ class SQLiteStore:
         shared_memory = (
             raw_path.startswith("file:sync-sdk-") and "mode=memory" in raw_path
         )
+        persistent_path = (
+            Path(raw_path).expanduser().resolve()
+            if raw_path != ":memory:" and not shared_memory
+            else None
+        )
+        self._ownership = (
+            _StoreOwnership(persistent_path)
+            if persistent_path is not None and _enforce_ownership
+            else None
+        )
         self._connect_path = (
             f"file:sync-sdk-{uuid4()}?mode=memory&cache=shared"
             if raw_path == ":memory:"
-            else raw_path
+            else str(persistent_path or raw_path)
         )
         self._connect_uri = raw_path == ":memory:" or shared_memory
         self.db = sqlite3.connect(self._connect_path, uri=self._connect_uri)
@@ -131,6 +179,8 @@ class SQLiteStore:
             )
         if self._get("client_id") != client_id:
             self.db.close()
+            if self._ownership is not None:
+                self._ownership.close()
             raise ValueError("Database belongs to a different client_id")
         if tenant_id is not None:
             self.bind_tenant(tenant_id)
@@ -150,6 +200,8 @@ class SQLiteStore:
             self._load_schemas()
         except BaseException:
             self.db.close()
+            if self._ownership is not None:
+                self._ownership.close()
             raise
         if _worker_enabled:
             self._executor = ThreadPoolExecutor(
@@ -166,6 +218,7 @@ class SQLiteStore:
                 max_pending=self.max_pending,
                 clock=self.clock,
                 _worker_enabled=False,
+                _enforce_ownership=False,
             )
         if operation == "enqueue":
             self._worker_store._foreign_keys.clear()
@@ -1156,6 +1209,8 @@ class SQLiteStore:
             self._executor.shutdown(wait=True)
             self._executor = None
         self.db.close()
+        if self._ownership is not None:
+            self._ownership.close()
 
     def __enter__(self):
         return self

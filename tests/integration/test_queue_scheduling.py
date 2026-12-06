@@ -328,31 +328,29 @@ async def test_concurrent_enqueue_and_scheduling_stress(tmp_path):
     with SQLiteStore(path, client_id="a"):
         pass
 
-    def produce(producer: int):
+    async def produce(store: SQLiteStore, producer: int):
         dependencies = {}
-        with SQLiteStore(path, client_id="a") as store:
-            store.register_entity(
-                name="order", foreign_keys={"customer_id": "customer.id"}
+        for item in range(50):
+            entity_id = f"{producer}-{item}"
+            customer = mutation(entity_id, entity="customer")
+            order = mutation(
+                entity_id,
+                entity="order",
+                payload={"customer_id": entity_id},
             )
-            for item in range(50):
-                entity_id = f"{producer}-{item}"
-                customer = mutation(entity_id, entity="customer")
-                order = mutation(
-                    entity_id,
-                    entity="order",
-                    payload={"customer_id": entity_id},
-                )
-                store.enqueue(customer)
-                store.enqueue(order, priority=100)
-                dependencies[order.mutation_id] = customer.mutation_id
+            await store.run_async("enqueue", customer)
+            await store.run_async("enqueue", order, priority=100)
+            dependencies[order.mutation_id] = customer.mutation_id
         return dependencies
 
-    producers = [
-        asyncio.create_task(asyncio.to_thread(produce, producer))
-        for producer in range(4)
-    ]
     applied = []
     with SQLiteStore(path, client_id="a") as scheduler:
+        scheduler.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.id"}
+        )
+        producers = [
+            asyncio.create_task(produce(scheduler, producer)) for producer in range(4)
+        ]
         while not all(producer.done() for producer in producers) or scheduler.pending_count():
             batch = scheduler.pending(25)
             if not batch:

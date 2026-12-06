@@ -13,6 +13,35 @@ from sync_sdk import ChangeBatch, SQLiteStore, SyncClient
 pytestmark = pytest.mark.asyncio
 
 
+async def test_persistent_sqlite_store_has_one_process_owner(tmp_path):
+    path = tmp_path / "owned.db"
+    script = """
+import sys
+from sync_sdk import SQLiteStore, StorageOwnershipError
+try:
+    SQLiteStore(sys.argv[1], client_id='a')
+except StorageOwnershipError:
+    raise SystemExit(23)
+"""
+    with SQLiteStore(path, client_id="a"):
+        blocked = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", script, str(path)],
+            env=os.environ.copy(),
+            timeout=10,
+            check=False,
+        )
+    reopened = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", script, str(path)],
+        env=os.environ.copy(),
+        timeout=10,
+        check=False,
+    )
+    assert blocked.returncode == 23
+    assert reopened.returncode == 0
+
+
 class FaultTransport(httpx.AsyncBaseTransport):
     """Forward to the actual gateway, optionally lose the committed response."""
 

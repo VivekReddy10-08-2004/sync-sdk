@@ -22,6 +22,7 @@ from sync_sdk import (
     MutationIdentity,
     MutationIdentityConflict,
     RetryableError,
+    SchemaCompatibilityError,
     SQLiteStore,
     SyncClient,
     SyncGateway,
@@ -383,6 +384,28 @@ async def test_http_preserves_retryable_gateway_hint(method, path):
     assert response.headers["Retry-After"] == "1"
     assert response.json() == {"detail": {"code": "retryable_error"}}
     assert "database" not in response.text
+
+
+@pytest.mark.parametrize("method", ["push", "pull"])
+async def test_http_schema_incompatibility_is_not_retryable(method):
+    class IncompatibleGateway:
+        async def apply_mutations(self, mutations):
+            raise SchemaCompatibilityError("internal schema detail")
+
+        async def get_changes(self, cursor, limit):
+            raise SchemaCompatibilityError("internal schema detail")
+
+    application = FastAPI()
+    application.include_router(create_sync_router(lambda: IncompatibleGateway()))
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as http:
+        transport = HTTPTransport(http)
+        with pytest.raises(SchemaCompatibilityError, match="incompatible"):
+            if method == "push":
+                await transport.push([mutation()])
+            else:
+                await transport.pull(0, 100)
 
 
 @pytest.mark.parametrize("hint", [-1, float("inf"), float("nan"), "later", True])
