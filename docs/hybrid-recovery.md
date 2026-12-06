@@ -3,6 +3,19 @@
 > Status: client recovery and bounded PostgreSQL authoritative snapshots are
 > implemented. Other authoritative adapters remain unsupported and fail closed.
 
+## Release support policy
+
+| Gateway adapter | Automatic authoritative snapshot recovery |
+| --- | --- |
+| PostgreSQL | Supported when explicitly configured with a stable `snapshot_projection` and the documented writer restrictions. |
+| MySQL | Unsupported; snapshot operations raise `SnapshotUnsupported`. Ordinary synchronization remains supported. |
+| MongoDB | Unsupported; snapshot operations raise `SnapshotUnsupported`. Ordinary synchronization remains supported. |
+| SQLite/custom gateway stores | Unsupported unless the store implements and verifies the snapshot contract. |
+
+This release intentionally chooses PostgreSQL-only recovery. It does not enable
+history pruning; all synchronization metadata continues to grow until a
+separately verified retention implementation is available.
+
 Hybrid recovery automatically repairs state only when the SDK can prove what
 happened. It pauses and asks the application or operator whenever replay could
 duplicate a write, discard data, or choose between conflicting versions.

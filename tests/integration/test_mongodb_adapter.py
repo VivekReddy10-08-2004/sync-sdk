@@ -13,7 +13,12 @@ pytest.importorskip("pymongo")
 from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 
-from sync_sdk import Mutation, MutationIdentityConflict, SchemaCompatibilityError
+from sync_sdk import (
+    Mutation,
+    MutationIdentityConflict,
+    SchemaCompatibilityError,
+    SnapshotUnsupported,
+)
 from sync_sdk.adapters.mongodb import MongoDBConfig
 
 
@@ -58,6 +63,8 @@ async def test_mongodb_adapter_contract():
         )
         gateway = config.build(database)
         assert gateway.store.database.read_concern.level == "majority"
+        with pytest.raises(SnapshotUnsupported):
+            await gateway.create_snapshot("tasks-v1")
 
         create = mutation()
         repeated = await gateway.apply_mutations([create, create])

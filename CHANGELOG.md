@@ -29,6 +29,8 @@ versioning while allowing breaking API changes before version 1.0.
   overload, partition lock timeout), every matching playbook in reports, and
   opt-in model investigation of ambiguous incidents.
 - Live PostgreSQL, MySQL, and MongoDB partition, epoch, and multi-process tests.
+- Crash-safe client reconciliation and opt-in durable PostgreSQL authoritative
+  snapshots with bounded sessions and retention pins.
 
 ### Changed
 
@@ -58,8 +60,11 @@ versioning while allowing breaking API changes before version 1.0.
 - Existing synchronization histories cannot yet migrate in place to tenant
   partitions.
 - SQLite preserves partition semantics but still serializes writes.
-- Cross-partition transactions, automatic tenant movement, hybrid snapshot
-  recovery, retention, and exactly-once Kafka delivery are not supported.
+- Cross-partition transactions, automatic tenant movement, automatic retention,
+  and exactly-once Kafka delivery are not supported.
+- Authoritative snapshot recovery is PostgreSQL-only and opt-in. MySQL,
+  MongoDB, SQLite and custom gateway snapshots fail closed. Synchronization
+  metadata is not pruned and can grow without bound.
 
 ## [0.2.0] - 2026-10-16
 

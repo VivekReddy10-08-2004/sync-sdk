@@ -355,6 +355,13 @@ uv run --extra gateway uvicorn app.main:app --reload
 
 ## Current scope
 
+- Hybrid snapshot recovery is opt-in for PostgreSQL gateways only. MySQL,
+  MongoDB, SQLite and custom gateway snapshot recovery fail closed while their
+  ordinary synchronization paths remain supported.
+- Synchronization metadata is not automatically pruned and can grow without
+  bound. Monitor local and server `storage_growth()` plus database free space;
+  do not manually delete SDK metadata. See the
+  [retention contract](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/retention.md).
 - The host application owns authentication, authorization, tenant isolation,
   database credentials, schema migrations, backups, and retention.
 - Existing server rows are not emitted automatically. The first SQL capture scan

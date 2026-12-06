@@ -91,11 +91,21 @@ Monitor transaction duration, lock wait, retry count, admission rejection,
 relay ownership transitions, relay lag, scheduling latency, and storage growth.
 Avoid tenant IDs as unbounded metric labels.
 
+Synchronization history is currently unbounded. Poll
+`SQLiteStore.storage_growth()` and the gateway store's async `storage_growth()`
+alongside database-native byte and free-space metrics. Alert early enough to
+expand capacity before backup/restore and provisioning lead times are consumed.
+See [the retention runbook](retention.md). Never manually delete SDK metadata to
+reduce usage; the counters are diagnostic and do not establish a safe replay
+floor.
+
 ## Current limits
 
-- Automatic feed/result retention is disabled pending snapshot recovery and
-  replay-horizon contracts.
-- Hybrid snapshot recovery and replay of uncertain mutations remain separate.
+- Automatic feed/result retention is disabled pending replay-floor, relay and
+  mutation-identity retention contracts; storage growth is unbounded.
+- Hybrid snapshot recovery is supported only for explicitly configured
+  PostgreSQL gateways. MySQL, MongoDB, SQLite and custom gateway snapshots fail
+  closed; replay of uncertain mutations still requires authoritative evidence.
 - SQLite shared-WAL multi-host operation is unsupported.
 - Lock timeout does not guarantee tenant fairness or bound a whole request.
 - The supervisor bounds concurrency, not worst-case delivery latency.

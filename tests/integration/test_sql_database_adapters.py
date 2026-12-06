@@ -13,7 +13,7 @@ from sqlalchemy import Column, Integer, MetaData, String, Table, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from sync_sdk import Mutation
+from sync_sdk import Mutation, SnapshotUnsupported
 from sync_sdk.adapters.sqlalchemy import sync_metadata
 from sync_sdk.adapters.sqlalchemy_config import SQLAlchemyConfig
 from sync_sdk.telemetry import Attributes, NoOpTelemetry
@@ -115,6 +115,25 @@ async def run_contract(database_url: str) -> dict:
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         gateway = config.build(sessions, telemetry=telemetry)
         capture = config.build_change_capture(sessions)
+
+        try:
+            await gateway.create_snapshot("tasks-v1")
+        except SnapshotUnsupported:
+            pass
+        else:
+            raise AssertionError(
+                "Snapshot recovery must be explicitly enabled on a supported adapter"
+            )
+        if backend != "postgresql":
+            unsupported = config.build(sessions, snapshot_projection="tasks-v1")
+            try:
+                await unsupported.create_snapshot("tasks-v1")
+            except SnapshotUnsupported:
+                pass
+            else:
+                raise AssertionError(
+                    "Authoritative snapshots are PostgreSQL-only in this release"
+                )
 
         # Existing rows form the first durable baseline and are not backfilled.
         async with sessions.begin() as session:
