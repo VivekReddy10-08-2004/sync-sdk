@@ -1,10 +1,12 @@
 """Embed the service without HTTP or a web framework."""
 
 from typing import Any
+from uuid import UUID
 
 from ..models import (
     ChangeBatch,
     Mutation,
+    MutationHistory,
     MutationResult,
     SnapshotDescriptor,
     SnapshotPage,
@@ -14,6 +16,7 @@ from ..ports import (
     RemoteStore,
     SnapshotUnsupported,
     supports_epochs,
+    supports_mutation_history,
     supports_partitions,
     supports_snapshots,
 )
@@ -34,6 +37,7 @@ class DirectTransport:
         self.context = context
         self.supports_epochs = supports_epochs(gateway)
         self.supports_partitions = supports_partitions(gateway)
+        self.supports_mutation_history = supports_mutation_history(gateway)
         self.supports_snapshots = supports_snapshots(gateway)
         if context is not None and not self.supports_partitions:
             raise ValueError("This gateway cannot enforce a sync context")
@@ -74,6 +78,27 @@ class DirectTransport:
                 cursor, limit, epoch=epoch, **self._scope(partition, layout)
             )
         return await self.gateway.get_changes(cursor, limit)
+
+    async def mutation_history(
+        self,
+        mutation_id: UUID,
+        *,
+        client_id: str,
+        fingerprint_version: int,
+        fingerprint: str,
+        partition: str | None = None,
+        layout: int | None = None,
+    ) -> MutationHistory:
+        if not self.supports_mutation_history:
+            return MutationHistory(state="history_unavailable")
+        gateway: Any = self.gateway
+        return await gateway.mutation_history(
+            mutation_id,
+            client_id=client_id,
+            fingerprint_version=fingerprint_version,
+            fingerprint=fingerprint,
+            **self._scope(partition, layout),
+        )
 
     async def create_snapshot(
         self,

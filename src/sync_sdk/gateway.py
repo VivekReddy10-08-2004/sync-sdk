@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import UUID
 
 from pydantic import ValidationError
 
@@ -15,6 +16,7 @@ from .models import (
     MUTATION_FINGERPRINT_VERSION,
     ChangeBatch,
     Mutation,
+    MutationHistory,
     MutationResult,
     SnapshotDescriptor,
     SnapshotPage,
@@ -27,6 +29,7 @@ from .ports import (
     EpochAwareStore,
     GatewayStore,
     GatewayTransaction,
+    MutationHistoryStore,
     MutationIdentityConflict,
     MutationIdentityTracking,
     MutationRejected,
@@ -93,6 +96,7 @@ def _check_arguments(
 
 class SyncGateway:
     supports_epochs = True
+    supports_mutation_history = True
     supports_snapshots = True
     """Accepts the client's ``epoch`` and ``cursor`` (see ``supports_epochs``)."""
     supports_partitions = True
@@ -630,6 +634,56 @@ class SyncGateway:
                 "layout_version": head.layout_version,
             }
         )
+
+    async def mutation_history(
+        self,
+        mutation_id: UUID,
+        *,
+        client_id: str,
+        fingerprint_version: int,
+        fingerprint: str,
+        partition: str | None = None,
+        layout: int | None = None,
+        context: SyncContext | None = None,
+    ) -> MutationHistory:
+        """Return a result only when every authenticated identity field matches."""
+        if not client_id or fingerprint_version != MUTATION_FINGERPRINT_VERSION:
+            raise ValueError("Invalid mutation history identity")
+        if len(fingerprint) != 64 or any(
+            character not in "0123456789abcdef" for character in fingerprint
+        ):
+            raise ValueError("Invalid mutation fingerprint")
+        _check_arguments(None, None, partition, layout)
+        if context is not None and context.client_id != client_id:
+            raise TenantAuthorizationError()
+        async with self._admit(context.tenant_id if context else None):
+            await self._scope(
+                context,
+                partition=partition,
+                layout=layout,
+                cursor=0,
+                client_epoch=None,
+            )
+            await self._validate_store()
+            if not isinstance(self.store, MutationHistoryStore):
+                return MutationHistory(state="history_unavailable")
+            entry = await self.store.mutation_history(mutation_id)
+            if entry is None:
+                return MutationHistory(state="not_found_ambiguous")
+            identity = entry.identity
+            tenant_id = context.tenant_id if context is not None else None
+            if identity.client_id != client_id or identity.tenant_id != tenant_id:
+                return MutationHistory(state="identity_conflict")
+            if identity.fingerprint is None or entry.epoch is None:
+                return MutationHistory(state="history_unavailable")
+            if (
+                identity.fingerprint_version != fingerprint_version
+                or identity.fingerprint != fingerprint
+            ):
+                return MutationHistory(state="identity_conflict")
+            return MutationHistory(
+                state="verified_result", result=entry.result, epoch=entry.epoch
+            )
 
     async def create_snapshot(
         self,

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Annotated, Any, Final, Literal
 from uuid import UUID, uuid4
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 _EPOCH_PATTERN: Final = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 MUTATION_FINGERPRINT_VERSION: Final = 1
@@ -126,6 +126,30 @@ class Change(BaseModel):
     created_at: datetime
     epoch: Epoch | None = None
     """Database epoch the change was committed under; ``None`` before epochs."""
+
+
+class MutationHistory(BaseModel):
+    """A scope-safe authoritative answer used only during recovery."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    state: Literal[
+        "verified_result",
+        "identity_conflict",
+        "history_unavailable",
+        "not_found_ambiguous",
+    ]
+    result: MutationResult | None = None
+    epoch: Epoch | None = None
+
+    @model_validator(mode="after")
+    def _check_result(self) -> "MutationHistory":
+        verified = self.state == "verified_result"
+        if verified != (self.result is not None and self.epoch is not None):
+            raise ValueError(
+                "only a verified history response carries a result and epoch"
+            )
+        return self
 
 
 class SnapshotRecord(BaseModel):

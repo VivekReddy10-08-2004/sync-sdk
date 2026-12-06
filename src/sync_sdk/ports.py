@@ -17,6 +17,7 @@ from uuid import UUID
 from .models import (
     ChangeBatch,
     Mutation,
+    MutationHistory,
     MutationResult,
     SnapshotDescriptor,
     SnapshotPage,
@@ -534,6 +535,32 @@ class GatewayStore(Protocol):
     async def health_check(self) -> bool: ...
 
 
+@dataclass(frozen=True)
+class MutationHistoryEntry:
+    identity: MutationIdentity
+    result: MutationResult
+    epoch: str | None
+
+
+@runtime_checkable
+class MutationHistoryStore(Protocol):
+    """Optional authoritative ledger lookup; missing rows remain ambiguous."""
+
+    async def mutation_history(
+        self, mutation_id: UUID
+    ) -> MutationHistoryEntry | None: ...
+
+
+@runtime_checkable
+class MutationReconciliationStore(Protocol):
+    """Optional local capability for inspecting and settling uncertain writes."""
+
+    def uncertain_mutations(self, limit: int) -> list[Mutation]: ...
+    def reconcile_mutation(
+        self, mutation: Mutation, history: MutationHistory
+    ) -> bool: ...
+
+
 @runtime_checkable
 class SnapshotStore(Protocol):
     """Optional gateway capability backed by a consistent materialized view."""
@@ -563,6 +590,10 @@ class SnapshotRecoveryStore(Protocol):
     ) -> None: ...
     def apply_snapshot_page(self, page: SnapshotPage) -> None: ...
     def promote_snapshot(self, descriptor: SnapshotDescriptor) -> None: ...
+
+
+def supports_mutation_history(component: object) -> bool:
+    return getattr(component, "supports_mutation_history", False) is True
 
 
 def supports_snapshots(component: object) -> bool:

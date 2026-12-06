@@ -71,6 +71,7 @@ from ..models import (
 )
 from ..ports import (
     FeedHead,
+    MutationHistoryEntry,
     MutationIdentity,
     MutationRejected,
     PartitionRef,
@@ -114,6 +115,7 @@ processed = Table(
     Column("fingerprint", String(64), nullable=True),
     # Tenant that executed the mutation; NULL in single-partition mode.
     Column("tenant_id", String(191), nullable=True),
+    Column("epoch", String(64), nullable=True),
     Column("result", JSON, nullable=False),
     Column("processed_at", DateTime(timezone=True), nullable=False),
 )
@@ -226,6 +228,7 @@ _UPGRADE_COLUMNS = (
     (processed, "fingerprint_version"),
     (processed, "fingerprint"),
     (processed, "tenant_id"),
+    (processed, "epoch"),
 )
 _METADATA_NOT_INITIALIZED = (
     "Sync metadata is not initialized: run initialize_sync_metadata(engine) or "
@@ -1139,6 +1142,7 @@ class SQLAlchemyStore:
             "sync.storage.operation": operation,
             "sync.outcome": outcome,
         }
+
     async def _configure_lock_wait(self, session: AsyncSession) -> int | None:
         if self.lock_wait_timeout is None:
             return None
@@ -1170,7 +1174,6 @@ class SQLAlchemyStore:
             await session.invalidate()
             if not suppress:
                 raise
-
 
     @asynccontextmanager
     async def transaction(
@@ -1331,6 +1334,29 @@ class SQLAlchemyStore:
             sequence=int(head.sequence),
             partition_id=partition_id,
             layout_version=int(head.layout_version),
+        )
+
+    async def mutation_history(self, mutation_id: UUID) -> MutationHistoryEntry | None:
+        """Read one globally unique ledger row without exposing another identity."""
+        async with self.session_factory() as session:
+            row = (
+                await session.execute(
+                    select(
+                        processed.c.client_id,
+                        processed.c.fingerprint_version,
+                        processed.c.fingerprint,
+                        processed.c.tenant_id,
+                        processed.c.result,
+                        processed.c.epoch,
+                    ).where(processed.c.mutation_id == str(mutation_id))
+                )
+            ).one_or_none()
+        if row is None:
+            return None
+        return MutationHistoryEntry(
+            MutationIdentity(row[0], row[1], row[2], row[3]),
+            MutationResult.model_validate(row[4]),
+            row[5],
         )
 
     async def health_check(self) -> bool:
@@ -1783,6 +1809,7 @@ class _Transaction:
                         mutation, tenant_id=self.tenant_id
                     ),
                     tenant_id=self.tenant_id,
+                    epoch=self.epoch,
                     result=result.model_dump(mode="json"),
                     processed_at=datetime.now(UTC),
                 )

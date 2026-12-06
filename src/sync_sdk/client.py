@@ -10,11 +10,18 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
-from .models import ChangeBatch, Mutation, MutationResult
+from .models import (
+    MUTATION_FINGERPRINT_VERSION,
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    mutation_fingerprint,
+)
 from .ports import (
     AsyncStoreExecution,
     DispatchTracking,
     LocalStore,
+    MutationReconciliationStore,
     PartitionTracking,
     ProtocolError,
     RecoveryRequired,
@@ -26,6 +33,7 @@ from .ports import (
     SyncTransport,
     TenantAuthorizationError,
     supports_epochs,
+    supports_mutation_history,
     supports_partitions,
     supports_snapshots,
 )
@@ -145,6 +153,41 @@ class SyncClient:
         if version != 1:
             options["version"] = version
         register(**options)
+
+    async def reconcile_uncertain(self, *, limit: int = 100) -> dict[str, int]:
+        """Verify quarantined transmitted mutations without automatically replaying."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        if not isinstance(self.store, MutationReconciliationStore):
+            raise TypeError("This local store does not support mutation reconciliation")
+        async with self._lock:
+            mutations = await self._store_call("uncertain_mutations", limit)
+            if not supports_mutation_history(self.transport):
+                return {
+                    "examined": len(mutations),
+                    "settled": 0,
+                    "held": len(mutations),
+                }
+            scope = await self._scope()
+            transport: Any = self.transport
+            settled = 0
+            for mutation in mutations:
+                history = await transport.mutation_history(
+                    mutation.mutation_id,
+                    client_id=mutation.client_id,
+                    fingerprint_version=MUTATION_FINGERPRINT_VERSION,
+                    fingerprint=mutation_fingerprint(
+                        mutation, tenant_id=self.tenant_id
+                    ),
+                    **scope,
+                )
+                if await self._store_call("reconcile_mutation", mutation, history):
+                    settled += 1
+            return {
+                "examined": len(mutations),
+                "settled": settled,
+                "held": len(mutations) - settled,
+            }
 
     async def recover(self, *, projection: str, page_size: int = 1000):
         """Install a verified snapshot while preserving and classifying the outbox."""

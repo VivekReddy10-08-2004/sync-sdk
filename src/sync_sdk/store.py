@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 from .models import (
     ChangeBatch,
     Mutation,
+    MutationHistory,
     MutationResult,
     SnapshotDescriptor,
     SnapshotPage,
@@ -1135,6 +1136,68 @@ class SQLiteStore:
             state = RecoveryState.from_error(error, detected_at=self.clock())
             self._set("recovery", json.dumps(asdict(state)))
         return state
+
+    def uncertain_mutations(self, limit: int) -> list[Mutation]:
+        """Return transmitted mutations held for authoritative reconciliation."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        rows = self.db.execute(
+            "SELECT body FROM outbox WHERE status='quarantined' "
+            "AND dispatch_count > 0 AND result IS NULL ORDER BY position LIMIT ?",
+            (limit,),
+        )
+        return [Mutation.model_validate_json(row[0]) for row in rows]
+
+    def reconcile_mutation(self, mutation: Mutation, history: MutationHistory) -> bool:
+        """Settle one uncertain write only when its current-epoch effect is proven."""
+        row = self.db.execute(
+            "SELECT body, status FROM outbox WHERE mutation_id=?",
+            (str(mutation.mutation_id),),
+        ).fetchone()
+        if row is None or row[0] != mutation.model_dump_json():
+            raise ValueError("Mutation is not present with the original content")
+        if row[1] != "quarantined":
+            return False
+        if history.state != "verified_result" or history.result is None:
+            if history.state == "identity_conflict":
+                with self.db:
+                    self.db.execute(
+                        "UPDATE outbox SET last_error=? WHERE mutation_id=?",
+                        (
+                            "Authoritative mutation identity conflict",
+                            str(mutation.mutation_id),
+                        ),
+                    )
+            return False
+        if history.epoch != self.epoch:
+            return False
+        result = history.result
+        if result.mutation_id != mutation.mutation_id:
+            raise ValueError("History result names another mutation")
+        if result.status == "applied":
+            current = self.get_record(mutation.entity, mutation.entity_id)
+            effect_present = (
+                current is None
+                if mutation.operation == "delete"
+                else current is not None
+                and result.server_version is not None
+                and current["version"] >= result.server_version
+            )
+            if not effect_present:
+                lost = set(self.recovery_data_loss)
+                lost.add(str(mutation.mutation_id))
+                with self.db:
+                    self._set("recovery_data_loss", json.dumps(sorted(lost)))
+                    self.db.execute(
+                        "UPDATE outbox SET last_error=? WHERE mutation_id=?",
+                        (
+                            "Authoritative result exists but its effect is absent",
+                            str(mutation.mutation_id),
+                        ),
+                    )
+                return False
+        self.acknowledge([result])
+        return True
 
     @property
     def recovery_data_loss(self) -> tuple[str, ...]:

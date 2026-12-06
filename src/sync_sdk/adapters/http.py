@@ -4,6 +4,7 @@ import math
 import time
 from collections.abc import Callable
 from email.utils import parsedate_to_datetime
+from uuid import UUID
 
 import httpx
 from pydantic import TypeAdapter
@@ -12,6 +13,7 @@ from ..compatibility import SchemaCompatibilityError
 from ..models import (
     ChangeBatch,
     Mutation,
+    MutationHistory,
     MutationResult,
     SnapshotDescriptor,
     SnapshotPage,
@@ -26,6 +28,7 @@ from ..ports import (
 
 
 class HTTPTransport:
+    supports_mutation_history = True
     supports_snapshots = True
     """Talk to ``create_sync_router`` over HTTP.
 
@@ -185,6 +188,32 @@ class HTTPTransport:
             return ChangeBatch.model_validate(response.json())
         except (ValueError, UnicodeError) as error:
             raise ProtocolError("Invalid change response from sync gateway") from error
+
+    async def mutation_history(
+        self,
+        mutation_id: UUID,
+        *,
+        client_id: str,
+        fingerprint_version: int,
+        fingerprint: str,
+        partition: str | None = None,
+        layout: int | None = None,
+    ) -> MutationHistory:
+        response = await self._request(
+            "POST",
+            "/mutation-history",
+            json={
+                "mutation_id": str(mutation_id),
+                "client_id": client_id,
+                "fingerprint_version": fingerprint_version,
+                "fingerprint": fingerprint,
+            },
+            params=self._scope(partition=partition, layout=layout),
+        )
+        try:
+            return MutationHistory.model_validate(response.json())
+        except (ValueError, UnicodeError) as error:
+            raise ProtocolError("Invalid mutation history response") from error
 
     async def create_snapshot(
         self,

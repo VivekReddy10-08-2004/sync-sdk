@@ -4,6 +4,7 @@ import math
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
@@ -15,6 +16,7 @@ from ..gateway import MAX_MUTATIONS_PER_BATCH
 from ..models import (
     ChangeBatch,
     Mutation,
+    MutationHistory,
     MutationResult,
     SnapshotDescriptor,
     SnapshotPage,
@@ -58,6 +60,15 @@ _LAYOUT_QUERY = Query(
     description="Partition layout version the client synced with; 0 before its "
     "first page from a partitioned gateway.",
 )
+
+
+class _MutationHistoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mutation_id: UUID
+    client_id: str = Field(min_length=1, max_length=191)
+    fingerprint_version: int = Field(ge=1)
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class _SnapshotRequest(BaseModel):
@@ -240,6 +251,31 @@ def create_sync_router(
 
         except SchemaCompatibilityError as error:
             raise HTTPException(503, detail={"code": "schema_incompatible"}) from error
+
+    @router.post("/mutation-history", response_model=MutationHistory)
+    async def mutation_history(
+        request: _MutationHistoryRequest,
+        gateway: Annotated[RemoteStore, Depends(get_gateway)],
+        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        partition: Annotated[str | None, _PARTITION_QUERY] = None,
+        layout: Annotated[int | None, _LAYOUT_QUERY] = None,
+    ):
+        scope = _scope_arguments(gateway, context, partition, layout)
+        try:
+            aware: Any = gateway
+            return await aware.mutation_history(
+                request.mutation_id,
+                client_id=request.client_id,
+                fingerprint_version=request.fingerprint_version,
+                fingerprint=request.fingerprint,
+                **scope,
+            )
+        except TenantAuthorizationError as error:
+            raise HTTPException(403, detail=error.to_wire()) from error
+        except PartitioningRequired as error:
+            raise HTTPException(426, detail=error.to_wire()) from error
+        except RetryableError as error:
+            raise _retryable_response(error) from error
 
     @router.post("/snapshots", response_model=SnapshotDescriptor)
     async def create_snapshot(

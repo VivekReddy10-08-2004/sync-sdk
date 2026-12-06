@@ -59,6 +59,7 @@ from ..models import (
 )
 from ..ports import (
     FeedHead,
+    MutationHistoryEntry,
     MutationIdentity,
     MutationRejected,
     PartitionRef,
@@ -802,6 +803,31 @@ class MongoDBStore:
             layout_version=int(document["layout_version"]),
         )
 
+    async def mutation_history(self, mutation_id: UUID) -> MutationHistoryEntry | None:
+        document = await self.database[self.names["processed_mutations"]].find_one(
+            {"_id": str(mutation_id)},
+            projection={
+                "client_id": 1,
+                "fingerprint_version": 1,
+                "fingerprint": 1,
+                "tenant_id": 1,
+                "result": 1,
+                "epoch": 1,
+            },
+        )
+        if document is None:
+            return None
+        return MutationHistoryEntry(
+            MutationIdentity(
+                client_id=str(document["client_id"]),
+                fingerprint_version=document.get("fingerprint_version"),
+                fingerprint=document.get("fingerprint"),
+                tenant_id=document.get("tenant_id"),
+            ),
+            MutationResult.model_validate(document["result"]),
+            document.get("epoch"),
+        )
+
     async def health_check(self) -> bool:
         started = time.perf_counter()
         outcome = "ok"
@@ -1233,6 +1259,7 @@ class _MongoDBTransaction:
             "client_id": mutation.client_id,
             "fingerprint_version": MUTATION_FINGERPRINT_VERSION,
             "fingerprint": mutation_fingerprint(mutation, tenant_id=self.tenant_id),
+            "epoch": self.epoch,
             "result": result.model_dump(mode="json"),
             "processed_at": datetime.now(UTC),
         }
