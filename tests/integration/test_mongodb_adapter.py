@@ -255,7 +255,9 @@ async def test_mongodb_incomplete_legacy_metadata_is_rejected():
     if "test" not in database.name.lower():
         raise ValueError("Live adapter tests require a database name containing 'test'")
     config = MongoDBConfig(metadata_prefix="sync_test_")
-    config.register_collection("tasks", "sync_adapter_test_tasks")
+    config.register_collection(
+        "tasks", "sync_adapter_test_tasks", fields={"title": "title"}
+    )
     try:
         await client.drop_database(database.name)
         await database["sync_test_clock"].insert_one(
