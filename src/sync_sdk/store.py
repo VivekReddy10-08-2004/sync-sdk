@@ -1184,10 +1184,10 @@ class SQLiteStore:
                 and current["version"] >= result.server_version
             )
             if not effect_present:
-                lost = set(self.recovery_data_loss)
+                lost = set(self.recovery_potential_data_loss)
                 lost.add(str(mutation.mutation_id))
                 with self.db:
-                    self._set("recovery_data_loss", json.dumps(sorted(lost)))
+                    self._set("recovery_potential_data_loss", json.dumps(sorted(lost)))
                     self.db.execute(
                         "UPDATE outbox SET last_error=? WHERE mutation_id=?",
                         (
@@ -1200,12 +1200,21 @@ class SQLiteStore:
         return True
 
     @property
-    def recovery_data_loss(self) -> tuple[str, ...]:
-        """Applied mutation IDs whose effects are absent from the recovered snapshot."""
-        raw = self._get("recovery_data_loss", "")
+    def recovery_potential_data_loss(self) -> tuple[str, ...]:
+        """Latest acknowledged writes whose snapshot effects need investigation."""
+        raw = self._get("recovery_potential_data_loss", "") or self._get(
+            "recovery_data_loss", ""
+        )
         return tuple(json.loads(raw)) if raw else ()
 
-    def begin_snapshot(self, descriptor: SnapshotDescriptor, projection: str) -> None:
+    @property
+    def recovery_data_loss(self) -> tuple[str, ...]:
+        """Backward-compatible alias for potential, not proven, data loss."""
+        return self.recovery_potential_data_loss
+
+    def begin_snapshot(
+        self, descriptor: SnapshotDescriptor, projection: str
+    ) -> tuple[str | None, int, bool]:
         """Start or restart crash-safe staging without changing readable records."""
         if self.recovery_state is None:
             raise ValueError("Snapshot recovery requires a persisted recovery state")
@@ -1221,13 +1230,20 @@ class SQLiteStore:
         encoded = descriptor.model_dump_json()
         with self.db:
             if self._get("snapshot_descriptor", "") == encoded:
-                return
+                progress = json.loads(self._get("snapshot_progress", "{}"))
+                count = int(
+                    self.db.execute("SELECT COUNT(*) FROM snapshot_records").fetchone()[
+                        0
+                    ]
+                )
+                return progress.get("token"), count, bool(progress.get("complete"))
             self.db.execute("DELETE FROM snapshot_records")
             self._set("snapshot_descriptor", encoded)
             self._set(
                 "snapshot_progress",
                 json.dumps({"token": None, "complete": False, "last_key": None}),
             )
+        return None, 0, False
 
     def apply_snapshot_page(self, page: SnapshotPage) -> None:
         """Verify and atomically stage one page; duplicate records must be identical."""
@@ -1385,10 +1401,19 @@ class SQLiteStore:
                     [(mutation_id, prerequisite) for prerequisite in inferred],
                 )
 
-            lost: list[str] = []
+            latest: dict[tuple[str, str], tuple[str, str, str]] = {}
             for mutation_id, body, result_json in self.db.execute(
-                "SELECT mutation_id, body, result FROM outbox WHERE status='applied'"
+                "SELECT mutation_id, body, result FROM outbox "
+                "WHERE status='applied' ORDER BY position"
             ):
+                mutation = Mutation.model_validate_json(body)
+                latest[(mutation.entity, mutation.entity_id)] = (
+                    mutation_id,
+                    body,
+                    result_json,
+                )
+            potential_loss: list[str] = []
+            for mutation_id, body, result_json in latest.values():
                 mutation = Mutation.model_validate_json(body)
                 result = MutationResult.model_validate_json(result_json)
                 current = self.get_record(mutation.entity, mutation.entity_id)
@@ -1401,8 +1426,12 @@ class SQLiteStore:
                         and current["version"] < result.server_version
                     )
                 ):
-                    lost.append(mutation_id)
-            self._set("recovery_data_loss", json.dumps(sorted(lost)) if lost else "")
+                    potential_loss.append(mutation_id)
+            self._set(
+                "recovery_potential_data_loss",
+                json.dumps(sorted(potential_loss)) if potential_loss else "",
+            )
+            self.db.execute("DELETE FROM metadata WHERE key='recovery_data_loss'")
             self._set("epoch", descriptor.epoch)
             self._set("cursor", str(descriptor.high_water))
             if descriptor.partition_id is not None:

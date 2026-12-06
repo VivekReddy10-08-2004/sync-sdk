@@ -122,6 +122,7 @@ class SQLAlchemyConfig:
         admission_timeout: float = 1.0,
         max_tenant_concurrency: int | None = None,
         lock_wait_timeout: float | None = None,
+        snapshot_projection: str | None = None,
     ) -> SyncGateway:
         """Snapshot this configuration into an embeddable gateway.
 
@@ -130,6 +131,15 @@ class SQLAlchemyConfig:
         ``max_tenant_concurrency`` caps each tenant's share (partitioned mode).
         """
         self._validate_tenant_foreign_keys()
+        normalizers = {
+            name: (
+                lambda payload, schema=entity.schema: schema.model_validate(
+                    payload
+                ).model_dump(mode="json")
+            )
+            for name, entity in self._entities.items()
+            if entity.schema is not None
+        }
         return SyncGateway(
             SQLAlchemyStore(
                 session_factory,
@@ -137,6 +147,8 @@ class SQLAlchemyConfig:
                 telemetry=telemetry,
                 partitioned=self.partitioned,
                 lock_wait_timeout=lock_wait_timeout,
+                snapshot_projection=snapshot_projection,
+                snapshot_normalizers=normalizers,
             ),
             EntityRegistry(self._entities.values()),
             telemetry=telemetry,

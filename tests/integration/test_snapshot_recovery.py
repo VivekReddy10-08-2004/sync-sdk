@@ -26,9 +26,10 @@ from sync_sdk.integrations.fastapi import create_sync_router
 class SnapshotTransport:
     supports_snapshots = True
 
-    def __init__(self, descriptor, pages):
+    def __init__(self, descriptor, pages, *, close_error=False):
         self.descriptor = descriptor
         self.pages = {page.page_token: page for page in pages}
+        self.close_error = close_error
         self.closed = False
 
     async def push(self, mutations):
@@ -47,6 +48,8 @@ class SnapshotTransport:
 
     async def close_snapshot(self, snapshot_id, **scope):
         self.closed = True
+        if self.close_error:
+            raise RuntimeError("snapshot cleanup failed")
 
 
 def recovery_fixture(tmp_path, *, corrupt=False):
@@ -128,6 +131,31 @@ async def test_snapshot_recovery_promotes_atomically_and_classifies_outbox(tmp_p
         ]
     )
 
+    superseded = client.enqueue(
+        entity="items", entity_id="removed", operation="create", payload={"v": 1}
+    )
+    store.acknowledge(
+        [
+            MutationResult(
+                mutation_id=superseded.mutation_id,
+                status="applied",
+                server_version=1,
+            )
+        ]
+    )
+    removal = client.enqueue(
+        entity="items",
+        entity_id="removed",
+        operation="delete",
+        base_version=1,
+    )
+    store.acknowledge(
+        [
+            MutationResult(
+                mutation_id=removal.mutation_id, status="applied", server_version=2
+            )
+        ]
+    )
     descriptor = await client.recover(projection="projection-v1", page_size=1)
     try:
         assert descriptor.epoch == "new-epoch"
@@ -148,7 +176,8 @@ async def test_snapshot_recovery_promotes_atomically_and_classifies_outbox(tmp_p
         assert statuses[str(safe.mutation_id)] == "pending"
         assert statuses[str(uncertain.mutation_id)] == "quarantined"
         assert statuses[str(missing.mutation_id)] == "quarantined"
-        assert store.recovery_data_loss == (str(applied.mutation_id),)
+        assert store.recovery_potential_data_loss == (str(applied.mutation_id),)
+        assert store.recovery_data_loss == store.recovery_potential_data_loss
         assert transport.closed
     finally:
         store.close()
@@ -196,7 +225,9 @@ async def test_unsupported_snapshot_adapter_fails_closed_over_direct_and_http():
             await transport.create_snapshot("projection-v1")
 
 
-def test_snapshot_staging_survives_restart_without_touching_replica(tmp_path):
+async def test_snapshot_staging_resumes_after_restart_without_touching_replica(
+    tmp_path,
+):
     store, transport = recovery_fixture(tmp_path)
     descriptor = transport.descriptor
     store.begin_snapshot(descriptor, descriptor.projection)
@@ -210,3 +241,31 @@ def test_snapshot_staging_survives_restart_without_touching_replica(tmp_path):
             reopened.db.execute("SELECT COUNT(*) FROM snapshot_records").fetchone()[0]
             == 1
         )
+        recovered = await SyncClient(reopened, transport=transport).recover(
+            projection=descriptor.projection
+        )
+        assert recovered.epoch == "new-epoch"
+        assert reopened.get_record("items", "b") is not None
+        assert reopened.recovery_state is None
+
+
+async def test_snapshot_cleanup_error_never_masks_recovery_result(tmp_path):
+    store, transport = recovery_fixture(tmp_path)
+    transport.close_error = True
+    try:
+        descriptor = await SyncClient(store, transport=transport).recover(
+            projection=transport.descriptor.projection
+        )
+        assert descriptor.epoch == "new-epoch"
+    finally:
+        store.close()
+
+    store, transport = recovery_fixture(tmp_path, corrupt=True)
+    transport.close_error = True
+    try:
+        with pytest.raises(ProtocolError, match="snapshot page"):
+            await SyncClient(store, transport=transport).recover(
+                projection=transport.descriptor.projection
+            )
+    finally:
+        store.close()

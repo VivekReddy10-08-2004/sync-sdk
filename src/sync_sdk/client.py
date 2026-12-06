@@ -209,11 +209,11 @@ class SyncClient:
             transport: Any = self.transport
             descriptor = await transport.create_snapshot(projection, **scope)
             try:
-                await self._store_call("begin_snapshot", descriptor, projection)
-                token: str | None = None
+                token, received, complete = await self._store_call(
+                    "begin_snapshot", descriptor, projection
+                )
                 seen_tokens: set[str] = set()
-                received = 0
-                while True:
+                while not complete:
                     page = await transport.read_snapshot(
                         descriptor.snapshot_id, token, page_size, **scope
                     )
@@ -230,6 +230,7 @@ class SyncClient:
                         raise ProtocolError("Invalid snapshot page") from error
                     token = page.next_page_token
                     if token is None:
+                        complete = True
                         break
                     if token in seen_tokens:
                         raise ProtocolError("Snapshot page token repeated")
@@ -246,7 +247,7 @@ class SyncClient:
             finally:
                 try:
                     await transport.close_snapshot(descriptor.snapshot_id, **scope)
-                except RetryableError:
+                except Exception:  # noqa: BLE001 - cleanup cannot mask recovery
                     self.telemetry.count("sync.client.snapshot.cleanup_failures")
 
     def enqueue(

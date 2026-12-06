@@ -58,6 +58,7 @@ jobs:
           SYNC_TEST_METRICS_PATH: database-adapter-metrics.json
         run: >-
           uv run pytest tests/integration/test_sql_database_adapters.py
+          tests/integration/test_postgresql_snapshots.py
           tests/integration/test_partitioned_sync.py
           tests/integration/test_multiprocess_gateways.py
           -q -s --junitxml=database-adapter-tests.xml

@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
@@ -64,8 +64,12 @@ from ..models import (
     ChangeBatch,
     Mutation,
     MutationResult,
+    SnapshotDescriptor,
+    SnapshotPage,
+    SnapshotRecord,
     mutation_fingerprint,
     new_epoch,
+    snapshot_checksum,
     validate_epoch,
     validate_partition_id,
 )
@@ -76,6 +80,7 @@ from ..ports import (
     MutationRejected,
     PartitionRef,
     RetryableError,
+    SnapshotUnsupported,
     TenantAuthorizationError,
 )
 from ..telemetry import PipelineTelemetry, safe_telemetry
@@ -221,6 +226,49 @@ partition_captured_rows = Table(
     Column("entity_id", String(191), primary_key=True),
     Column("payload", JSON, nullable=False),
 )
+
+# PostgreSQL-only recovery snapshots. Capture and publication commit together,
+# so incomplete sessions are never visible. Pins are metadata for future safe
+# retention coordination; this module deliberately provides no pruning path.
+snapshot_sessions = Table(
+    "sync_snapshot_sessions",
+    sync_metadata,
+    Column("snapshot_id", String(128), primary_key=True),
+    Column("partition_id", String(64), nullable=True),
+    Column("projection", String(128), nullable=False),
+    Column("epoch", String(64), nullable=False),
+    Column("layout_version", Integer, nullable=True),
+    Column("high_water", Integer, nullable=False),
+    Column("record_count", Integer, nullable=False),
+    Column("checksum", String(64), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+snapshot_records = Table(
+    "sync_snapshot_records",
+    sync_metadata,
+    Column("snapshot_id", String(128), primary_key=True),
+    Column("ordinal", Integer, primary_key=True),
+    Column("entity", String(191), nullable=False),
+    Column("entity_id", String(191), nullable=False),
+    Column("payload", JSON, nullable=False),
+    Column("version", Integer, nullable=False),
+)
+retention_pins = Table(
+    "sync_retention_pins",
+    sync_metadata,
+    Column("snapshot_id", String(128), primary_key=True),
+    Column("partition_id", String(64), nullable=True),
+    Column("epoch", String(64), nullable=False),
+    Column("cursor", Integer, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+)
+
+_SNAPSHOT_TTL = timedelta(minutes=15)
+_SNAPSHOT_MAX_ACTIVE = 4
+_SNAPSHOT_MAX_ROWS = 100_000
+_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
 
 _UPGRADE_COLUMNS = (
     (clock, "epoch"),
@@ -777,6 +825,7 @@ class TableBinding:
         normalize: Callable[[dict[str, Any]], dict[str, Any]],
         *,
         tenant_id: str | None = None,
+        limit: int | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Read the sync-visible projection used by change capture.
 
@@ -789,6 +838,8 @@ class TableBinding:
             if tenant_id is None:
                 raise ValueError("A tenant-scoped binding reads one tenant at a time")
             query = query.where(self.table.c[self.tenant_column] == tenant_id)
+        if limit is not None:
+            query = query.limit(limit)
         rows = (await session.execute(query)).mappings().all()
         result: dict[str, dict[str, Any]] = {}
         for row in rows:
@@ -1077,6 +1128,9 @@ class SQLAlchemyStore:
         telemetry: PipelineTelemetry | None = None,
         partitioned: bool = False,
         lock_wait_timeout: float | None = None,
+        snapshot_projection: str | None = None,
+        snapshot_normalizers: Mapping[str, Callable[[dict[str, Any]], dict[str, Any]]]
+        | None = None,
     ):
         if lock_wait_timeout is not None and (
             isinstance(lock_wait_timeout, bool)
@@ -1088,6 +1142,10 @@ class SQLAlchemyStore:
         self.telemetry = safe_telemetry(telemetry)
         self.partitioned = partitioned
         self.lock_wait_timeout = lock_wait_timeout
+        if snapshot_projection is not None and not 1 <= len(snapshot_projection) <= 128:
+            raise ValueError("snapshot_projection must contain 1 to 128 characters")
+        self.snapshot_projection = snapshot_projection
+        self.snapshot_normalizers = dict(snapshot_normalizers or {})
         unscoped = sorted(
             name
             for name, binding in self.bindings.items()
@@ -1359,6 +1417,356 @@ class SQLAlchemyStore:
             row[5],
         )
 
+    @staticmethod
+    def _snapshot_descriptor(row: Any) -> SnapshotDescriptor:
+        return SnapshotDescriptor(
+            snapshot_id=row.snapshot_id,
+            epoch=row.epoch,
+            high_water=int(row.high_water),
+            projection=row.projection,
+            record_count=int(row.record_count),
+            checksum=row.checksum,
+            expires_at=row.expires_at,
+            partition_id=row.partition_id,
+            layout_version=row.layout_version,
+        )
+
+    @staticmethod
+    async def _cleanup_expired_snapshots(session: AsyncSession, now: datetime) -> None:
+        expired = list(
+            await session.scalars(
+                select(snapshot_sessions.c.snapshot_id).where(
+                    snapshot_sessions.c.expires_at <= now
+                )
+            )
+        )
+        if not expired:
+            return
+        await session.execute(
+            delete(snapshot_records).where(snapshot_records.c.snapshot_id.in_(expired))
+        )
+        await session.execute(
+            delete(retention_pins).where(retention_pins.c.snapshot_id.in_(expired))
+        )
+        await session.execute(
+            delete(snapshot_sessions).where(
+                snapshot_sessions.c.snapshot_id.in_(expired)
+            )
+        )
+
+    def _require_postgresql_snapshots(self, session: AsyncSession) -> None:
+        if (
+            self.snapshot_projection is None
+            or session.get_bind().dialect.name != "postgresql"
+            or any(
+                not isinstance(binding, TableBinding)
+                for binding in self.bindings.values()
+            )
+        ):
+            raise SnapshotUnsupported()
+
+    async def _snapshot_head(
+        self, session: AsyncSession, partition_id: str | None
+    ) -> tuple[int, str, int | None, str | None]:
+        if self.partitioned != (partition_id is not None):
+            raise ValueError("A partitioned snapshot requires one partition")
+        if partition_id is None:
+            row = (
+                await session.execute(
+                    select(clock.c.sequence, clock.c.epoch)
+                    .where(clock.c.id == 1)
+                    .with_for_update()
+                )
+            ).one_or_none()
+            sequence, epoch = _clock_values(row)
+            return sequence, epoch, None, None
+        head = await _lock_layout(session, exclusive=False)
+        row = (
+            await session.execute(
+                select(
+                    partitions.c.sequence,
+                    partitions.c.tenant_id,
+                    partitions.c.layout_version,
+                )
+                .where(partitions.c.partition_id == partition_id)
+                .with_for_update()
+            )
+        ).one_or_none()
+        if head is None or row is None:
+            raise TenantAuthorizationError("The tenant has no provisioned partition")
+        return (
+            int(row.sequence),
+            str(head.epoch),
+            int(row.layout_version),
+            str(row.tenant_id),
+        )
+
+    async def _snapshot_generation(
+        self, session: AsyncSession, partition_id: str | None
+    ) -> tuple[str, int | None]:
+        if partition_id is None:
+            epoch = await session.scalar(select(clock.c.epoch).where(clock.c.id == 1))
+            if epoch is None:
+                raise RuntimeError(_METADATA_NOT_INITIALIZED)
+            return str(epoch), None
+        row = (
+            await session.execute(
+                select(layout.c.epoch, partitions.c.layout_version)
+                .select_from(layout.join(partitions, true()))
+                .where(
+                    layout.c.id == 1,
+                    partitions.c.partition_id == partition_id,
+                )
+            )
+        ).one_or_none()
+        if row is None:
+            raise TenantAuthorizationError("The tenant has no provisioned partition")
+        return str(row.epoch), int(row.layout_version)
+
+    async def _snapshot_versions(
+        self,
+        session: AsyncSession,
+        entity: str,
+        entity_ids: list[str],
+        partition_id: str | None,
+    ) -> dict[str, int]:
+        table = versions if partition_id is None else partition_versions
+        found: dict[str, int] = {}
+        for offset in range(0, len(entity_ids), 1000):
+            query = select(table.c.entity_id, table.c.version).where(
+                table.c.entity == entity,
+                table.c.entity_id.in_(entity_ids[offset : offset + 1000]),
+            )
+            if partition_id is not None:
+                query = query.where(table.c.partition_id == partition_id)
+            for entity_id, version in await session.execute(query):
+                found[str(entity_id)] = int(version)
+        return found
+
+    async def create_snapshot(
+        self, *, projection: str, partition_id: str | None = None
+    ) -> SnapshotDescriptor:
+        """Materialize one bounded PostgreSQL view under the feed-head lock.
+
+        Enabling this capability asserts that registered rows are changed only
+        through the gateway, or that the host has quiesced outside writers.
+        """
+        async with self.session_factory() as session, session.begin():
+            self._require_postgresql_snapshots(session)
+            if projection != self.snapshot_projection:
+                raise SnapshotUnsupported()
+            await session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            )
+            high_water, epoch, layout_version, tenant_id = await self._snapshot_head(
+                session, partition_id
+            )
+            now = await session.scalar(select(func.clock_timestamp()))
+            if not isinstance(now, datetime):
+                raise TypeError("PostgreSQL did not return its current time")
+            await self._cleanup_expired_snapshots(session, now)
+            scope = (
+                snapshot_sessions.c.partition_id.is_(None)
+                if partition_id is None
+                else snapshot_sessions.c.partition_id == partition_id
+            )
+            existing = (
+                await session.execute(
+                    select(snapshot_sessions).where(
+                        scope,
+                        snapshot_sessions.c.projection == projection,
+                        snapshot_sessions.c.epoch == epoch,
+                        snapshot_sessions.c.status == "ready",
+                        snapshot_sessions.c.expires_at > now,
+                    )
+                )
+            ).one_or_none()
+            if existing is not None:
+                return self._snapshot_descriptor(existing)
+            active = await session.scalar(
+                select(func.count())
+                .select_from(snapshot_sessions)
+                .where(
+                    snapshot_sessions.c.status == "ready",
+                    snapshot_sessions.c.expires_at > now,
+                )
+            )
+            if int(active or 0) >= _SNAPSHOT_MAX_ACTIVE:
+                raise RetryableError(
+                    "The snapshot session limit is reached",
+                    reason="overloaded",
+                    retry_after=1,
+                )
+
+            records: list[SnapshotRecord] = []
+            encoded_bytes = 0
+            for entity, binding in sorted(self.bindings.items()):
+                assert isinstance(binding, TableBinding)
+                remaining = _SNAPSHOT_MAX_ROWS - len(records)
+                rows = await binding.read_rows(
+                    session,
+                    self.snapshot_normalizers[entity],
+                    tenant_id=tenant_id,
+                    limit=remaining + 1,
+                )
+                if len(rows) > remaining:
+                    raise SnapshotUnsupported()
+                entity_ids = list(rows)
+                entity_versions = await self._snapshot_versions(
+                    session, entity, entity_ids, partition_id
+                )
+                if set(entity_versions) != set(entity_ids):
+                    raise SnapshotUnsupported()
+                for entity_id, payload in rows.items():
+                    record = SnapshotRecord(
+                        entity=entity,
+                        entity_id=entity_id,
+                        payload=payload,
+                        version=entity_versions[entity_id],
+                    )
+                    encoded_bytes += len(record.model_dump_json().encode())
+                    if encoded_bytes > _SNAPSHOT_MAX_BYTES:
+                        raise SnapshotUnsupported()
+                    records.append(record)
+            records.sort(key=lambda record: (record.entity, record.entity_id))
+            snapshot_id = uuid4().hex
+            checksum = snapshot_checksum(records)
+            expires_at = now + _SNAPSHOT_TTL
+            await session.execute(
+                insert(snapshot_sessions).values(
+                    snapshot_id=snapshot_id,
+                    partition_id=partition_id,
+                    projection=projection,
+                    epoch=epoch,
+                    layout_version=layout_version,
+                    high_water=high_water,
+                    record_count=len(records),
+                    checksum=checksum,
+                    expires_at=expires_at,
+                    status="ready",
+                    created_at=now,
+                )
+            )
+            if records:
+                await session.execute(
+                    insert(snapshot_records),
+                    [
+                        {
+                            "snapshot_id": snapshot_id,
+                            "ordinal": ordinal,
+                            **record.model_dump(mode="json"),
+                        }
+                        for ordinal, record in enumerate(records)
+                    ],
+                )
+            await session.execute(
+                insert(retention_pins).values(
+                    snapshot_id=snapshot_id,
+                    partition_id=partition_id,
+                    epoch=epoch,
+                    cursor=high_water,
+                    expires_at=expires_at,
+                )
+            )
+            return SnapshotDescriptor(
+                snapshot_id=snapshot_id,
+                epoch=epoch,
+                high_water=high_water,
+                projection=projection,
+                record_count=len(records),
+                checksum=checksum,
+                expires_at=expires_at,
+                partition_id=partition_id,
+                layout_version=layout_version,
+            )
+
+    async def read_snapshot(
+        self,
+        snapshot_id: str,
+        page_token: str | None,
+        limit: int,
+        *,
+        partition_id: str | None = None,
+    ) -> SnapshotPage:
+        async with self.session_factory() as session, session.begin():
+            self._require_postgresql_snapshots(session)
+            now = await session.scalar(select(func.clock_timestamp()))
+            if not isinstance(now, datetime):
+                raise TypeError("PostgreSQL did not return its current time")
+            await self._cleanup_expired_snapshots(session, now)
+            scope = (
+                snapshot_sessions.c.partition_id.is_(None)
+                if partition_id is None
+                else snapshot_sessions.c.partition_id == partition_id
+            )
+            row = (
+                await session.execute(
+                    select(snapshot_sessions).where(
+                        snapshot_sessions.c.snapshot_id == snapshot_id,
+                        scope,
+                        snapshot_sessions.c.status == "ready",
+                    )
+                )
+            ).one_or_none()
+            if row is None:
+                raise RetryableError(
+                    "The snapshot session expired or is unavailable",
+                    reason="protocol",
+                    retry_after=0,
+                )
+            epoch, layout_version = await self._snapshot_generation(
+                session, partition_id
+            )
+            if epoch != row.epoch or layout_version != row.layout_version:
+                raise RetryableError(
+                    "The database generation changed during snapshot recovery",
+                    reason="protocol",
+                    retry_after=0,
+                )
+            if page_token is None:
+                start = 0
+            elif not page_token.isascii() or not page_token.isdigit():
+                raise ValueError("Invalid snapshot page token")
+            else:
+                start = int(page_token)
+            if start < 0 or start > int(row.record_count):
+                raise ValueError("Invalid snapshot page token")
+            result = (
+                await session.execute(
+                    select(snapshot_records)
+                    .where(
+                        snapshot_records.c.snapshot_id == snapshot_id,
+                        snapshot_records.c.ordinal >= start,
+                    )
+                    .order_by(snapshot_records.c.ordinal)
+                    .limit(limit)
+                )
+            ).mappings()
+            records = [
+                SnapshotRecord(
+                    entity=item["entity"],
+                    entity_id=item["entity_id"],
+                    payload=item["payload"],
+                    version=item["version"],
+                )
+                for item in result
+            ]
+            end = start + len(records)
+            return SnapshotPage(
+                snapshot_id=snapshot_id,
+                page_token=page_token,
+                next_page_token=str(end) if end < int(row.record_count) else None,
+                records=records,
+                checksum=snapshot_checksum(records),
+            )
+
+    async def close_snapshot(
+        self, snapshot_id: str, *, partition_id: str | None = None
+    ) -> None:
+        """Leave shared immutable sessions pinned until their bounded TTL."""
+        async with self.session_factory() as session:
+            self._require_postgresql_snapshots(session)
+
     async def health_check(self) -> bool:
         started = time.perf_counter()
         async with self.session_factory() as session:
@@ -1397,11 +1805,23 @@ class SQLAlchemyStore:
             checkpoint_count = await session.scalar(
                 select(func.count()).select_from(relay_checkpoints)
             )
-        return {
+            snapshot_count = pin_count = None
+            if self.snapshot_projection is not None:
+                snapshot_count = await session.scalar(
+                    select(func.count()).select_from(snapshot_sessions)
+                )
+                pin_count = await session.scalar(
+                    select(func.count()).select_from(retention_pins)
+                )
+        growth = {
             "change_feed_entries": int(change_count or 0),
             "processed_mutations": int(result_count or 0),
             "relay_checkpoints": int(checkpoint_count or 0),
         }
+        if snapshot_count is not None:
+            growth["snapshot_sessions"] = int(snapshot_count)
+            growth["retention_pins"] = int(pin_count or 0)
+        return growth
 
 
 class SQLAlchemyRelayCheckpoints(CoordinatedRelayCheckpointStore):

@@ -1,7 +1,7 @@
 # Hybrid recovery after database restoration
 
-> Status: proposed milestone 2. The current `restore-epochs` branch detects
-> divergence and stops safely; it does not run this recovery workflow yet.
+> Status: client recovery and bounded PostgreSQL authoritative snapshots are
+> implemented. Other authoritative adapters remain unsupported and fail closed.
 
 Hybrid recovery automatically repairs state only when the SDK can prove what
 happened. It pauses and asks the application or operator whenever replay could
@@ -21,6 +21,29 @@ duplicate a write, discard data, or choose between conflicting versions.
 The default is fail closed. “Not found after restoration” is not proof that a
 previously transmitted mutation never committed: the restore itself may have
 removed its result and its write.
+
+## PostgreSQL snapshot support
+
+PostgreSQL gateways can opt in with a stable `snapshot_projection` when built
+from `SQLAlchemyConfig`. Snapshot capture takes the scope's feed-head lock and
+materializes registered table rows, versions, an immutable session, and its
+retention pin in one repeatable-read transaction. Sessions survive gateway
+restart, are shared idempotently within their scope, and expire after a bounded
+TTL. Closing a session is advisory because another recovering client may be
+using the same immutable artifact; expired sessions, rows, and pins are removed
+lazily by later snapshot operations.
+
+This support assumes registered application rows are changed through the
+gateway, or that outside writers are quiesced during capture. A row without
+authoritative SDK version metadata makes capture fail closed. Snapshot count,
+size, and concurrent-session limits are deliberately bounded. MySQL, MongoDB,
+custom SQL bindings, and SQLite gateway snapshot materialization remain
+unsupported; ordinary synchronization continues to work on those adapters.
+
+Retention pins are durable coordination metadata only. Change-feed and
+processed-mutation pruning remain disabled: no history is deleted based on a
+snapshot or pin until retention-floor coordination is separately implemented
+and verified.
 
 ## What milestone 2 covers
 
