@@ -151,6 +151,7 @@ RecoveryReason = Literal[
     "epoch_withdrawn",
     "scope_changed",
     "layout_changed",
+    "history_expired",
 ]
 """Why a client's checkpoint no longer matches the gateway's history.
 
@@ -164,6 +165,8 @@ the client can no longer verify the history.
 gateway now serves it (another tenant signed in, or partitioning was removed).
 ``layout_changed``: the gateway's partition layout version differs from the
 one the client synced with, so its offsets cannot be trusted.
+``history_expired``: the requested cursor is below the operator-selected minimum
+replay position and requires snapshot recovery.
 """
 
 _DEFAULT_MESSAGES: Final[dict[str, str]] = {
@@ -177,6 +180,8 @@ _DEFAULT_MESSAGES: Final[dict[str, str]] = {
     "one its local data belongs to",
     "layout_changed": "The gateway's partition layout changed since this client "
     "last synced",
+    "history_expired": "The requested change history has expired; recover from an "
+    "authoritative snapshot before resuming",
 }
 
 
@@ -300,6 +305,7 @@ class FeedHead:
     partition_id: str | None = None
     """The partition whose head this is; ``None`` for a single-partition feed."""
     layout_version: int | None = None
+    minimum_cursor: int = 0
 
 
 @dataclass(frozen=True)

@@ -53,6 +53,7 @@ def _check_history(
     cursor: int | None,
     server_epoch: str | None,
     high_water: int | None,
+    minimum_cursor: int | None = None,
 ) -> None:
     """Raise ``RecoveryRequired`` if the client's view contradicts the database."""
     if client_epoch is not None:
@@ -69,6 +70,14 @@ def _check_history(
     if cursor is not None and high_water is not None and cursor > high_water:
         raise RecoveryRequired(
             "cursor_ahead",
+            client_epoch=client_epoch,
+            server_epoch=server_epoch,
+            cursor=cursor,
+            high_water=high_water,
+        )
+    if cursor is not None and minimum_cursor is not None and cursor < minimum_cursor:
+        raise RecoveryRequired(
+            "history_expired",
             client_epoch=client_epoch,
             server_epoch=server_epoch,
             cursor=cursor,
@@ -599,10 +608,24 @@ class SyncGateway:
         store: Any = self.store
         if partition_id is not None:
             before = await store.feed_head(partition_id)
+            _check_history(
+                client_epoch=epoch,
+                cursor=cursor,
+                server_epoch=before.epoch,
+                high_water=before.sequence,
+                minimum_cursor=before.minimum_cursor,
+            )
             page = await store.get_changes(cursor, limit, partition_id=partition_id)
             head = await store.feed_head(partition_id)
         elif isinstance(self.store, EpochAwareStore):
             before = await self.store.feed_head()
+            _check_history(
+                client_epoch=epoch,
+                cursor=cursor,
+                server_epoch=before.epoch,
+                high_water=before.sequence,
+                minimum_cursor=before.minimum_cursor,
+            )
             page = await self.store.get_changes(cursor, limit)
             head = await self.store.feed_head()
         else:
@@ -625,6 +648,7 @@ class SyncGateway:
             cursor=cursor,
             server_epoch=head.epoch,
             high_water=head.sequence,
+            minimum_cursor=head.minimum_cursor,
         )
         return page.model_copy(
             update={
