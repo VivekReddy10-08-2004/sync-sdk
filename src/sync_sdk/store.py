@@ -1,6 +1,7 @@
 """Durable local state. Transactions contain no network calls or await points."""
 
 import asyncio
+import hashlib
 import json
 import math
 import sqlite3
@@ -14,7 +15,15 @@ from threading import BoundedSemaphore
 from typing import Literal
 from uuid import UUID, uuid4
 
-from .models import ChangeBatch, Mutation, MutationResult
+from .models import (
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    SnapshotDescriptor,
+    SnapshotPage,
+    SnapshotRecord,
+    snapshot_checksum,
+)
 from .ports import (
     QueueFull,
     RecoveryRequired,
@@ -34,7 +43,7 @@ from .scheduling import (
     stalled,
 )
 
-OUTBOX_SCHEMA_VERSION = 3
+OUTBOX_SCHEMA_VERSION = 4
 
 # Outbox statuses from which a mutation can never become applied.
 _UNSATISFIABLE = frozenset({"conflict", "rejected", "cancelled"})
@@ -299,6 +308,15 @@ class SQLiteStore:
                     name TEXT PRIMARY KEY,
                     version INTEGER NOT NULL,
                     foreign_keys TEXT NOT NULL
+                )
+            """)
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS snapshot_records (
+                    entity TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    PRIMARY KEY(entity, entity_id)
                 )
             """)
             self.db.execute(
@@ -1117,6 +1135,222 @@ class SQLiteStore:
             state = RecoveryState.from_error(error, detected_at=self.clock())
             self._set("recovery", json.dumps(asdict(state)))
         return state
+
+    @property
+    def recovery_data_loss(self) -> tuple[str, ...]:
+        """Applied mutation IDs whose effects are absent from the recovered snapshot."""
+        raw = self._get("recovery_data_loss", "")
+        return tuple(json.loads(raw)) if raw else ()
+
+    def begin_snapshot(self, descriptor: SnapshotDescriptor, projection: str) -> None:
+        """Start or restart crash-safe staging without changing readable records."""
+        if self.recovery_state is None:
+            raise ValueError("Snapshot recovery requires a persisted recovery state")
+        if descriptor.projection != projection:
+            raise ValueError("Snapshot projection does not match this client")
+        if (
+            self.partition_id is not None
+            and descriptor.partition_id != self.partition_id
+        ):
+            raise ValueError("Snapshot partition does not match this local database")
+        if (descriptor.partition_id is None) != (descriptor.layout_version is None):
+            raise ValueError("Snapshot partition and layout must be provided together")
+        encoded = descriptor.model_dump_json()
+        with self.db:
+            if self._get("snapshot_descriptor", "") == encoded:
+                return
+            self.db.execute("DELETE FROM snapshot_records")
+            self._set("snapshot_descriptor", encoded)
+            self._set(
+                "snapshot_progress",
+                json.dumps({"token": None, "complete": False, "last_key": None}),
+            )
+
+    def apply_snapshot_page(self, page: SnapshotPage) -> None:
+        """Verify and atomically stage one page; duplicate records must be identical."""
+        raw_descriptor = self._get("snapshot_descriptor", "")
+        if not raw_descriptor:
+            raise ValueError("No snapshot recovery is in progress")
+        descriptor = SnapshotDescriptor.model_validate_json(raw_descriptor)
+        progress = json.loads(self._get("snapshot_progress", "{}"))
+        if descriptor.snapshot_id != page.snapshot_id:
+            raise ValueError("Snapshot page belongs to another session")
+        if progress.get("complete") or page.page_token != progress.get("token"):
+            raise ValueError("Snapshot page token is not the expected token")
+        if snapshot_checksum(page.records) != page.checksum:
+            raise ValueError("Snapshot page checksum does not match its records")
+        last_key = tuple(progress["last_key"]) if progress.get("last_key") else None
+        with self.db:
+            for record in page.records:
+                key = (record.entity, record.entity_id)
+                if last_key is not None and key <= last_key:
+                    raise ValueError("Snapshot records must be globally key ordered")
+                encoded = json.dumps(
+                    record.payload,
+                    allow_nan=False,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                existing = self.db.execute(
+                    "SELECT payload, version FROM snapshot_records "
+                    "WHERE entity=? AND entity_id=?",
+                    key,
+                ).fetchone()
+                if existing is not None and tuple(existing) != (
+                    encoded,
+                    record.version,
+                ):
+                    raise ValueError(
+                        "Snapshot repeated a record with different content"
+                    )
+                self.db.execute(
+                    "INSERT OR IGNORE INTO snapshot_records VALUES (?, ?, ?, ?)",
+                    (*key, encoded, record.version),
+                )
+                last_key = key
+            self._set(
+                "snapshot_progress",
+                json.dumps(
+                    {
+                        "token": page.next_page_token,
+                        "complete": page.next_page_token is None,
+                        "last_key": last_key,
+                    }
+                ),
+            )
+
+    def _snapshot_manifest(self) -> tuple[int, str]:
+        digest = hashlib.sha256()
+        digest.update(b"[")
+        count = 0
+        for entity, entity_id, payload, version in self.db.execute(
+            "SELECT entity, entity_id, payload, version FROM snapshot_records "
+            "ORDER BY entity, entity_id"
+        ):
+            if count:
+                digest.update(b",")
+            record = SnapshotRecord(
+                entity=entity,
+                entity_id=entity_id,
+                payload=json.loads(payload),
+                version=version,
+            )
+            digest.update(
+                json.dumps(
+                    record.model_dump(mode="json"),
+                    allow_nan=False,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode()
+            )
+            count += 1
+        digest.update(b"]")
+        return count, digest.hexdigest()
+
+    def _revalidate_recovered_mutation(self, mutation: Mutation) -> str | None:
+        current = self.get_record(mutation.entity, mutation.entity_id)
+        if mutation.operation == "create" and current is not None:
+            return "Recovery conflict: record already exists"
+        if mutation.operation in {"update", "delete"} and current is None:
+            return "Recovery conflict: record no longer exists"
+        if (
+            current is not None
+            and mutation.base_version is not None
+            and current["version"] != mutation.base_version
+        ):
+            return "Recovery conflict: record version changed"
+        return None
+
+    def promote_snapshot(self, descriptor: SnapshotDescriptor) -> None:
+        """Install a verified snapshot and safely classify queued work atomically."""
+        stored = self._get("snapshot_descriptor", "")
+        progress = json.loads(self._get("snapshot_progress", "{}"))
+        if not stored or SnapshotDescriptor.model_validate_json(stored) != descriptor:
+            raise ValueError("Snapshot descriptor does not match staged recovery")
+        if not progress.get("complete"):
+            raise ValueError("Snapshot staging is incomplete")
+        count, checksum = self._snapshot_manifest()
+        if (count, checksum) != (descriptor.record_count, descriptor.checksum):
+            raise ValueError("Snapshot manifest does not match staged records")
+
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("DELETE FROM records")
+            self.db.execute(
+                "INSERT INTO records SELECT entity, entity_id, payload, version "
+                "FROM snapshot_records"
+            )
+            uncertain = self.db.execute(
+                "SELECT mutation_id FROM outbox WHERE status='pending' "
+                "AND dispatch_count > 0 ORDER BY position"
+            ).fetchall()
+            for row in uncertain:
+                self.db.execute(
+                    "UPDATE outbox SET status='quarantined', "
+                    "last_error='Recovery requires authoritative outcome reconciliation' "
+                    "WHERE mutation_id=?",
+                    (row[0],),
+                )
+            pending = self.db.execute(
+                "SELECT mutation_id, body FROM outbox WHERE status='pending' "
+                "AND dispatch_count=0 ORDER BY position"
+            ).fetchall()
+            for mutation_id, body in pending:
+                self.db.execute(
+                    "DELETE FROM outbox_dependencies WHERE mutation_id=? "
+                    "AND kind='inferred'",
+                    (mutation_id,),
+                )
+                mutation = Mutation.model_validate_json(body)
+                error = self._revalidate_recovered_mutation(mutation)
+                try:
+                    inferred = () if error else self._infer_dependencies(mutation)
+                except ValueError as conflict:
+                    error, inferred = str(conflict), ()
+                if error:
+                    self.db.execute(
+                        "UPDATE outbox SET status='quarantined', last_error=? "
+                        "WHERE mutation_id=?",
+                        (error, mutation_id),
+                    )
+                    continue
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO outbox_dependencies "
+                    "(mutation_id, depends_on, kind) VALUES (?, ?, 'inferred')",
+                    [(mutation_id, prerequisite) for prerequisite in inferred],
+                )
+
+            lost: list[str] = []
+            for mutation_id, body, result_json in self.db.execute(
+                "SELECT mutation_id, body, result FROM outbox WHERE status='applied'"
+            ):
+                mutation = Mutation.model_validate_json(body)
+                result = MutationResult.model_validate_json(result_json)
+                current = self.get_record(mutation.entity, mutation.entity_id)
+                if (
+                    (mutation.operation == "delete" and current is not None)
+                    or (mutation.operation != "delete" and current is None)
+                    or (
+                        current is not None
+                        and result.server_version is not None
+                        and current["version"] < result.server_version
+                    )
+                ):
+                    lost.append(mutation_id)
+            self._set("recovery_data_loss", json.dumps(sorted(lost)) if lost else "")
+            self._set("epoch", descriptor.epoch)
+            self._set("cursor", str(descriptor.high_water))
+            if descriptor.partition_id is not None:
+                self._set("partition_id", descriptor.partition_id)
+                self._set("layout_version", str(descriptor.layout_version))
+            self.db.execute("DELETE FROM metadata WHERE key='recovery'")
+            self.db.execute(
+                "DELETE FROM metadata WHERE key IN "
+                "('snapshot_descriptor', 'snapshot_progress')"
+            )
+            self.db.execute("DELETE FROM snapshot_records")
 
     @property
     def partition_id(self) -> str | None:

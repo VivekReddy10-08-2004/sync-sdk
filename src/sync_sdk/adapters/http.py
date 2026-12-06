@@ -9,16 +9,24 @@ import httpx
 from pydantic import TypeAdapter
 
 from ..compatibility import SchemaCompatibilityError
-from ..models import ChangeBatch, Mutation, MutationResult
+from ..models import (
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    SnapshotDescriptor,
+    SnapshotPage,
+)
 from ..ports import (
     MutationIdentityConflict,
     ProtocolError,
     RecoveryRequired,
     RetryableError,
+    SnapshotUnsupported,
 )
 
 
 class HTTPTransport:
+    supports_snapshots = True
     """Talk to ``create_sync_router`` over HTTP.
 
     Sends the client's ``epoch``, ``cursor``, ``partition``, and ``layout`` as
@@ -71,6 +79,17 @@ class HTTPTransport:
         return MutationIdentityConflict.from_wire(detail)
 
     @staticmethod
+    def _snapshot_unsupported(
+        response: httpx.Response,
+    ) -> SnapshotUnsupported | None:
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+        detail = body.get("detail") if isinstance(body, dict) else None
+        return SnapshotUnsupported.from_wire(detail)
+
+    @staticmethod
     def _error_code(response: httpx.Response) -> str | None:
         try:
             body = response.json()
@@ -98,6 +117,9 @@ class HTTPTransport:
                 raise SchemaCompatibilityError(
                     "The gateway metadata schema is incompatible with this client"
                 ) from exc
+            unsupported = self._snapshot_unsupported(exc.response)
+            if unsupported is not None:
+                raise unsupported from exc
             if exc.response.status_code == 409:
                 recovery = self._recovery(exc.response)
                 if recovery is not None:
@@ -163,3 +185,53 @@ class HTTPTransport:
             return ChangeBatch.model_validate(response.json())
         except (ValueError, UnicodeError) as error:
             raise ProtocolError("Invalid change response from sync gateway") from error
+
+    async def create_snapshot(
+        self,
+        projection: str,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+    ) -> SnapshotDescriptor:
+        response = await self._request(
+            "POST",
+            "/snapshots",
+            json={"projection": projection},
+            params=self._scope(partition=partition, layout=layout),
+        )
+        try:
+            return SnapshotDescriptor.model_validate(response.json())
+        except (ValueError, UnicodeError) as error:
+            raise ProtocolError("Invalid snapshot descriptor") from error
+
+    async def read_snapshot(
+        self,
+        snapshot_id: str,
+        page_token: str | None,
+        limit: int,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+    ) -> SnapshotPage:
+        params = self._scope(token=page_token, partition=partition, layout=layout)
+        params["limit"] = limit
+        response = await self._request(
+            "GET", f"/snapshots/{snapshot_id}", params=params
+        )
+        try:
+            return SnapshotPage.model_validate(response.json())
+        except (ValueError, UnicodeError) as error:
+            raise ProtocolError("Invalid snapshot page") from error
+
+    async def close_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+    ) -> None:
+        await self._request(
+            "DELETE",
+            f"/snapshots/{snapshot_id}",
+            params=self._scope(partition=partition, layout=layout),
+        )

@@ -14,7 +14,13 @@ from typing import (
 )
 from uuid import UUID
 
-from .models import ChangeBatch, Mutation, MutationResult
+from .models import (
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    SnapshotDescriptor,
+    SnapshotPage,
+)
 
 
 class MutationRejected(Exception):
@@ -110,6 +116,24 @@ class ProtocolError(RetryableError):
 
     def __init__(self, message: str):
         super().__init__(message, reason="protocol")
+
+
+class SnapshotUnsupported(Exception):
+    """The authoritative adapter cannot provide a consistent snapshot."""
+
+    WIRE_CODE: Final = "sync.snapshot_unsupported"
+
+    def __init__(self) -> None:
+        super().__init__("This gateway cannot provide a consistent recovery snapshot")
+
+    def to_wire(self) -> dict[str, str]:
+        return {"code": self.WIRE_CODE, "message": str(self)}
+
+    @classmethod
+    def from_wire(cls, detail: object) -> "SnapshotUnsupported | None":
+        if isinstance(detail, Mapping) and detail.get("code") == cls.WIRE_CODE:
+            return cls()
+        return None
 
 
 class QueueFull(Exception):
@@ -508,6 +532,41 @@ class GatewayStore(Protocol):
     def transaction(self) -> AbstractAsyncContextManager[GatewayTransaction]: ...
     async def get_changes(self, cursor: int, limit: int) -> ChangeBatch: ...
     async def health_check(self) -> bool: ...
+
+
+@runtime_checkable
+class SnapshotStore(Protocol):
+    """Optional gateway capability backed by a consistent materialized view."""
+
+    async def create_snapshot(
+        self, *, projection: str, partition_id: str | None = None
+    ) -> SnapshotDescriptor: ...
+    async def read_snapshot(
+        self,
+        snapshot_id: str,
+        page_token: str | None,
+        limit: int,
+        *,
+        partition_id: str | None = None,
+    ) -> SnapshotPage: ...
+    async def close_snapshot(
+        self, snapshot_id: str, *, partition_id: str | None = None
+    ) -> None: ...
+
+
+@runtime_checkable
+class SnapshotRecoveryStore(Protocol):
+    """Optional local-store capability for crash-safe snapshot installation."""
+
+    def begin_snapshot(
+        self, descriptor: SnapshotDescriptor, projection: str
+    ) -> None: ...
+    def apply_snapshot_page(self, page: SnapshotPage) -> None: ...
+    def promote_snapshot(self, descriptor: SnapshotDescriptor) -> None: ...
+
+
+def supports_snapshots(component: object) -> bool:
+    return getattr(component, "supports_snapshots", False) is True
 
 
 @runtime_checkable

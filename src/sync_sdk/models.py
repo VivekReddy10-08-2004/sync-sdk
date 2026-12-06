@@ -40,7 +40,10 @@ def validate_partition_id(partition_id: str) -> str:
     Partition IDs use the same safe alphabet as epochs: 1 to 64 letters,
     digits, ``.``, ``_``, ``:``, or ``-``.
     """
-    if not isinstance(partition_id, str) or _EPOCH_PATTERN.fullmatch(partition_id) is None:
+    if (
+        not isinstance(partition_id, str)
+        or _EPOCH_PATTERN.fullmatch(partition_id) is None
+    ):
         raise ValueError(
             "A partition ID must be 1-64 characters of letters, digits, "
             "'.', '_', ':', or '-'"
@@ -123,6 +126,62 @@ class Change(BaseModel):
     created_at: datetime
     epoch: Epoch | None = None
     """Database epoch the change was committed under; ``None`` before epochs."""
+
+
+class SnapshotRecord(BaseModel):
+    """One authoritative record in a consistent recovery snapshot."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    entity: str = Field(min_length=1, max_length=191)
+    entity_id: str = Field(min_length=1)
+    payload: dict[str, Any]
+    version: int = Field(ge=1)
+
+
+class SnapshotDescriptor(BaseModel):
+    """Scope and integrity contract for one materialized snapshot."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    snapshot_id: str = Field(
+        min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$"
+    )
+    epoch: Epoch
+    high_water: int = Field(ge=0)
+    projection: str = Field(min_length=1, max_length=128)
+    record_count: int = Field(ge=0)
+    checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expires_at: datetime
+    partition_id: PartitionId | None = None
+    layout_version: int | None = Field(default=None, ge=1)
+    format_version: Literal[1] = 1
+
+
+class SnapshotPage(BaseModel):
+    """A bounded, idempotent page from a materialized snapshot."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    snapshot_id: str = Field(
+        min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$"
+    )
+    page_token: str | None = Field(default=None, max_length=512)
+    next_page_token: str | None = Field(default=None, max_length=512)
+    records: list[SnapshotRecord]
+    checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def snapshot_checksum(records: list[SnapshotRecord]) -> str:
+    """Canonical SHA-256 for an ordered sequence of snapshot records."""
+    encoded = json.dumps(
+        [record.model_dump(mode="json") for record in records],
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class ChangeBatch(BaseModel):

@@ -5,14 +5,21 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..compatibility import SchemaCompatibilityError
 from ..gateway import MAX_MUTATIONS_PER_BATCH
-from ..models import ChangeBatch, Mutation, MutationResult, SyncContext
+from ..models import (
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    SnapshotDescriptor,
+    SnapshotPage,
+    SyncContext,
+)
 from ..operations import (
     RuntimeUnavailableError,
     SyncRuntime,
@@ -26,6 +33,7 @@ from ..ports import (
     RecoveryRequired,
     RemoteStore,
     RetryableError,
+    SnapshotUnsupported,
     TenantAuthorizationError,
     supports_epochs,
     supports_partitions,
@@ -50,6 +58,12 @@ _LAYOUT_QUERY = Query(
     description="Partition layout version the client synced with; 0 before its "
     "first page from a partitioned gateway.",
 )
+
+
+class _SnapshotRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    projection: str = Field(min_length=1, max_length=128)
 
 
 async def _no_context() -> None:
@@ -195,9 +209,7 @@ def create_sync_router(
         except RuntimeUnavailableError as error:
             raise HTTPException(503, detail={"code": "draining"}) from error
         except SchemaCompatibilityError as error:
-            raise HTTPException(
-                503, detail={"code": "schema_incompatible"}
-            ) from error
+            raise HTTPException(503, detail={"code": "schema_incompatible"}) from error
 
     @router.get("/changes", response_model=ChangeBatch)
     async def pull(
@@ -227,15 +239,81 @@ def create_sync_router(
             raise HTTPException(503, detail={"code": "draining"}) from error
 
         except SchemaCompatibilityError as error:
-            raise HTTPException(
-                503, detail={"code": "schema_incompatible"}
-            ) from error
+            raise HTTPException(503, detail={"code": "schema_incompatible"}) from error
+
+    @router.post("/snapshots", response_model=SnapshotDescriptor)
+    async def create_snapshot(
+        request: _SnapshotRequest,
+        gateway: Annotated[RemoteStore, Depends(get_gateway)],
+        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        partition: Annotated[str | None, _PARTITION_QUERY] = None,
+        layout: Annotated[int | None, _LAYOUT_QUERY] = None,
+    ):
+        scope = _scope_arguments(gateway, context, partition, layout)
+        try:
+            aware: Any = gateway
+            return await aware.create_snapshot(request.projection, **scope)
+        except SnapshotUnsupported as error:
+            raise HTTPException(501, detail=error.to_wire()) from error
+        except TenantAuthorizationError as error:
+            raise HTTPException(403, detail=error.to_wire()) from error
+        except PartitioningRequired as error:
+            raise HTTPException(426, detail=error.to_wire()) from error
+        except RetryableError as error:
+            raise _retryable_response(error) from error
+
+    @router.get("/snapshots/{snapshot_id}", response_model=SnapshotPage)
+    async def read_snapshot(
+        gateway: Annotated[RemoteStore, Depends(get_gateway)],
+        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        snapshot_id: Annotated[
+            str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+        ],
+        token: str | None = Query(default=None, max_length=512),
+        limit: int = Query(default=1000, ge=1, le=1000),
+        partition: Annotated[str | None, _PARTITION_QUERY] = None,
+        layout: Annotated[int | None, _LAYOUT_QUERY] = None,
+    ):
+        scope = _scope_arguments(gateway, context, partition, layout)
+        try:
+            aware: Any = gateway
+            return await aware.read_snapshot(snapshot_id, token, limit, **scope)
+        except SnapshotUnsupported as error:
+            raise HTTPException(501, detail=error.to_wire()) from error
+        except TenantAuthorizationError as error:
+            raise HTTPException(403, detail=error.to_wire()) from error
+        except PartitioningRequired as error:
+            raise HTTPException(426, detail=error.to_wire()) from error
+        except RetryableError as error:
+            raise _retryable_response(error) from error
+
+    @router.delete("/snapshots/{snapshot_id}", status_code=204)
+    async def close_snapshot(
+        gateway: Annotated[RemoteStore, Depends(get_gateway)],
+        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        snapshot_id: Annotated[
+            str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+        ],
+        partition: Annotated[str | None, _PARTITION_QUERY] = None,
+        layout: Annotated[int | None, _LAYOUT_QUERY] = None,
+    ) -> None:
+        scope = _scope_arguments(gateway, context, partition, layout)
+        try:
+            aware: Any = gateway
+            await aware.close_snapshot(snapshot_id, **scope)
+        except SnapshotUnsupported as error:
+            raise HTTPException(501, detail=error.to_wire()) from error
+        except TenantAuthorizationError as error:
+            raise HTTPException(403, detail=error.to_wire()) from error
+        except PartitioningRequired as error:
+            raise HTTPException(426, detail=error.to_wire()) from error
+        except RetryableError as error:
+            raise _retryable_response(error) from error
+
     return router
 
 
-def create_health_router(
-    runtime: SyncRuntime, *, prefix: str = "/health"
-) -> APIRouter:
+def create_health_router(runtime: SyncRuntime, *, prefix: str = "/health") -> APIRouter:
     """Optional host-mounted health routes; no process or server ownership."""
     router = APIRouter(prefix=prefix, tags=["health"])
 

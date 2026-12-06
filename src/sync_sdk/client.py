@@ -21,10 +21,13 @@ from .ports import (
     RecoveryTracking,
     RetryableError,
     RetryTimingTracking,
+    SnapshotRecoveryStore,
+    SnapshotUnsupported,
     SyncTransport,
     TenantAuthorizationError,
     supports_epochs,
     supports_partitions,
+    supports_snapshots,
 )
 from .telemetry import PipelineTelemetry, safe_telemetry
 
@@ -142,6 +145,66 @@ class SyncClient:
         if version != 1:
             options["version"] = version
         register(**options)
+
+    async def recover(self, *, projection: str, page_size: int = 1000):
+        """Install a verified snapshot while preserving and classifying the outbox."""
+        if not projection or len(projection) > 128:
+            raise ValueError("projection must contain 1 to 128 characters")
+        if not 1 <= page_size <= 1000:
+            raise ValueError("page_size must be between 1 and 1000")
+        if not supports_snapshots(self.transport):
+            raise SnapshotUnsupported()
+        if not isinstance(self.store, RecoveryTracking) or not isinstance(
+            self.store, SnapshotRecoveryStore
+        ):
+            raise TypeError("This local store does not support snapshot recovery")
+
+        async with self._lock:
+            if await self._store_call("recovery_state") is None:
+                raise ValueError("Recovery is not required")
+            scope = await self._scope()
+            transport: Any = self.transport
+            descriptor = await transport.create_snapshot(projection, **scope)
+            try:
+                await self._store_call("begin_snapshot", descriptor, projection)
+                token: str | None = None
+                seen_tokens: set[str] = set()
+                received = 0
+                while True:
+                    page = await transport.read_snapshot(
+                        descriptor.snapshot_id, token, page_size, **scope
+                    )
+                    if page.next_page_token is not None and not page.records:
+                        raise ProtocolError("Snapshot returned an empty non-final page")
+                    received += len(page.records)
+                    if received > descriptor.record_count:
+                        raise ProtocolError(
+                            "Snapshot exceeded its declared record count"
+                        )
+                    try:
+                        await self._store_call("apply_snapshot_page", page)
+                    except ValueError as error:
+                        raise ProtocolError("Invalid snapshot page") from error
+                    token = page.next_page_token
+                    if token is None:
+                        break
+                    if token in seen_tokens:
+                        raise ProtocolError("Snapshot page token repeated")
+                    seen_tokens.add(token)
+                if received != descriptor.record_count:
+                    raise ProtocolError(
+                        "Snapshot ended before its declared record count"
+                    )
+                try:
+                    await self._store_call("promote_snapshot", descriptor)
+                except ValueError as error:
+                    raise ProtocolError("Invalid snapshot manifest") from error
+                return descriptor
+            finally:
+                try:
+                    await transport.close_snapshot(descriptor.snapshot_id, **scope)
+                except RetryableError:
+                    self.telemetry.count("sync.client.snapshot.cleanup_failures")
 
     def enqueue(
         self,

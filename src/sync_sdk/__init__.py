@@ -1,7 +1,17 @@
 from .client import SyncClient, SyncReport
 from .compatibility import SchemaCompatibility, SchemaCompatibilityError
 from .gateway import SyncGateway
-from .models import Change, ChangeBatch, Mutation, MutationResult, SyncContext
+from .models import (
+    Change,
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    SnapshotDescriptor,
+    SnapshotPage,
+    SnapshotRecord,
+    SyncContext,
+    snapshot_checksum,
+)
 from .operations import (
     DrainTimeoutError,
     HealthResult,
@@ -35,6 +45,9 @@ from .ports import (
     RetryableError,
     RetryTiming,
     RetryTimingTracking,
+    SnapshotRecoveryStore,
+    SnapshotStore,
+    SnapshotUnsupported,
     SyncTransport,
     TenantAuthorizationError,
 )
@@ -91,6 +104,12 @@ __all__ = [
     "SchedulingPolicy",
     "SchemaCompatibility",
     "SchemaCompatibilityError",
+    "SnapshotDescriptor",
+    "SnapshotPage",
+    "SnapshotRecord",
+    "SnapshotRecoveryStore",
+    "SnapshotStore",
+    "SnapshotUnsupported",
     "StorageOwnershipError",
     "SyncClient",
     "SyncContext",
@@ -102,6 +121,7 @@ __all__ = [
     "check_liveness",
     "check_readiness",
     "check_startup",
+    "snapshot_checksum",
 ]
 
 

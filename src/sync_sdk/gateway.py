@@ -16,6 +16,8 @@ from .models import (
     ChangeBatch,
     Mutation,
     MutationResult,
+    SnapshotDescriptor,
+    SnapshotPage,
     SyncContext,
     mutation_fingerprint,
     validate_epoch,
@@ -32,6 +34,8 @@ from .ports import (
     PartitionRef,
     RecoveryRequired,
     RetryableError,
+    SnapshotStore,
+    SnapshotUnsupported,
     TenantAuthorizationError,
 )
 from .registry import EntityRegistry
@@ -89,6 +93,7 @@ def _check_arguments(
 
 class SyncGateway:
     supports_epochs = True
+    supports_snapshots = True
     """Accepts the client's ``epoch`` and ``cursor`` (see ``supports_epochs``)."""
     supports_partitions = True
     """Accepts ``partition``, ``layout``, and a trusted ``context``.
@@ -624,6 +629,106 @@ class SyncGateway:
                 "partition_id": head.partition_id,
                 "layout_version": head.layout_version,
             }
+        )
+
+    async def create_snapshot(
+        self,
+        projection: str,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+        context: SyncContext | None = None,
+    ) -> SnapshotDescriptor:
+        """Create a scope-bound materialized snapshot, or fail closed."""
+        if not projection or len(projection) > 128:
+            raise ValueError("projection must contain 1 to 128 characters")
+        _check_arguments(None, None, partition, layout)
+        async with self._admit(context.tenant_id if context else None):
+            ref = await self._scope(
+                context,
+                partition=partition,
+                layout=layout,
+                cursor=0,
+                client_epoch=None,
+            )
+            await self._validate_store()
+            if not isinstance(self.store, SnapshotStore):
+                raise SnapshotUnsupported()
+            partition_id = ref.partition_id if ref is not None else None
+            descriptor = await self.store.create_snapshot(
+                projection=projection, partition_id=partition_id
+            )
+            if descriptor.projection != projection:
+                raise RetryableError(
+                    "Snapshot adapter returned the wrong projection",
+                    reason="protocol",
+                )
+            if descriptor.partition_id != partition_id:
+                raise RetryableError(
+                    "Snapshot adapter returned the wrong partition",
+                    reason="protocol",
+                )
+            return descriptor
+
+    async def read_snapshot(
+        self,
+        snapshot_id: str,
+        page_token: str | None,
+        limit: int = 1000,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+        context: SyncContext | None = None,
+    ) -> SnapshotPage:
+        if not snapshot_id or len(snapshot_id) > 128 or not 1 <= limit <= 1000:
+            raise ValueError("Invalid snapshot ID or page limit")
+        _check_arguments(None, None, partition, layout)
+        async with self._admit(context.tenant_id if context else None):
+            ref = await self._scope(
+                context,
+                partition=partition,
+                layout=layout,
+                cursor=0,
+                client_epoch=None,
+            )
+            await self._validate_store()
+            if not isinstance(self.store, SnapshotStore):
+                raise SnapshotUnsupported()
+            page = await self.store.read_snapshot(
+                snapshot_id,
+                page_token,
+                limit,
+                partition_id=ref.partition_id if ref is not None else None,
+            )
+            if page.snapshot_id != snapshot_id or page.page_token != page_token:
+                raise RetryableError(
+                    "Snapshot adapter returned a page for another request",
+                    reason="protocol",
+                )
+            return page
+
+    async def close_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+        context: SyncContext | None = None,
+    ) -> None:
+        if not snapshot_id or len(snapshot_id) > 128:
+            raise ValueError("Invalid snapshot ID")
+        _check_arguments(None, None, partition, layout)
+        ref = await self._scope(
+            context,
+            partition=partition,
+            layout=layout,
+            cursor=0,
+            client_epoch=None,
+        )
+        if not isinstance(self.store, SnapshotStore):
+            raise SnapshotUnsupported()
+        await self.store.close_snapshot(
+            snapshot_id, partition_id=ref.partition_id if ref is not None else None
         )
 
     def partition_feed(self, partition_id: str) -> "PartitionFeed":

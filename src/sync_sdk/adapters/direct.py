@@ -2,8 +2,21 @@
 
 from typing import Any
 
-from ..models import ChangeBatch, Mutation, MutationResult, SyncContext
-from ..ports import RemoteStore, supports_epochs, supports_partitions
+from ..models import (
+    ChangeBatch,
+    Mutation,
+    MutationResult,
+    SnapshotDescriptor,
+    SnapshotPage,
+    SyncContext,
+)
+from ..ports import (
+    RemoteStore,
+    SnapshotUnsupported,
+    supports_epochs,
+    supports_partitions,
+    supports_snapshots,
+)
 
 
 class DirectTransport:
@@ -21,6 +34,7 @@ class DirectTransport:
         self.context = context
         self.supports_epochs = supports_epochs(gateway)
         self.supports_partitions = supports_partitions(gateway)
+        self.supports_snapshots = supports_snapshots(gateway)
         if context is not None and not self.supports_partitions:
             raise ValueError("This gateway cannot enforce a sync context")
 
@@ -60,3 +74,48 @@ class DirectTransport:
                 cursor, limit, epoch=epoch, **self._scope(partition, layout)
             )
         return await self.gateway.get_changes(cursor, limit)
+
+    async def create_snapshot(
+        self,
+        projection: str,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+    ) -> SnapshotDescriptor:
+        if not self.supports_snapshots:
+            raise SnapshotUnsupported()
+        gateway: Any = self.gateway
+        return await gateway.create_snapshot(
+            projection, **self._scope(partition, layout)
+        )
+
+    async def read_snapshot(
+        self,
+        snapshot_id: str,
+        page_token: str | None,
+        limit: int,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+    ) -> SnapshotPage:
+        if not self.supports_snapshots:
+            raise SnapshotUnsupported()
+        gateway: Any = self.gateway
+        return await gateway.read_snapshot(
+            snapshot_id,
+            page_token,
+            limit,
+            **self._scope(partition, layout),
+        )
+
+    async def close_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        partition: str | None = None,
+        layout: int | None = None,
+    ) -> None:
+        if not self.supports_snapshots:
+            raise SnapshotUnsupported()
+        gateway: Any = self.gateway
+        await gateway.close_snapshot(snapshot_id, **self._scope(partition, layout))
