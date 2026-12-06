@@ -1,7 +1,10 @@
 # Sync-SDK: Reconnection storm mitigation
 
-**Status:** proposed; nothing here is implemented or benchmarked. Parameter
-values are starting points for benchmarks, not defaults. **Target:** the head
+**Status (December 5, 2026):** Phases 1, 3, and 6 are implemented and tested;
+Phase 2 has an exploratory timing model but still needs a deterministic model
+driving a real `SyncClient`; Phase 4 therefore remains unevaluated. Phase 5
+added admission metrics only (see §11). Not verified against live databases or
+a real network. **Target:** the head
 of the release stack (`cloud-schema-compatibility` on
 `release/distributed-scalability`). `queueing-support` is too early: it has no
 gateway admission control and no `SyncContext`, which Phase 3 extends.
@@ -152,8 +155,9 @@ lock. Extend the existing gateway admission:
   deadline, `admission_timeout` from arrival, so the total wait never exceeds
   it; the global acquisition gets only the time left. Release permits in
   `finally` on success, error, cancellation, and timeout.
-- No eviction logic: tenant identity exists only in partitioned mode, where the
-  registry is capped by `max_partitions`, so the permit map is bounded.
+- Remove idle tenant entries. Admission happens before partition resolution, so
+  even an authenticated but unprovisioned tenant ID must not grow the map
+  forever. Active holders and waiters keep their shared entry until all leave.
 - Reject before applying anything, with the existing 503 and the Phase 1
   jittered hint. Database conflicts are not overload.
 
@@ -259,14 +263,20 @@ unaffected.
 
 ## 11. Deliverables and order
 
-| Order | Phase | Deliverable |
-| --- | --- | --- |
-| 1 | 1 | Gateway hint jitter, then client jitter; tests |
-| 2 | 2 | Simulator and comparison report |
-| 3 | 3 | Per-tenant admission; tests |
-| 4 | 4 | Only the items Phase 2 justifies |
-| 5 | 5 | Reconnection metrics |
-| 6 | 6 | Reconnection playbooks |
+| Order | Phase | Deliverable | Status |
+| --- | --- | --- | --- |
+| 1 | 1 | Gateway hint jitter, then client jitter; tests | Done: `overload_retry_after`, `retry_delay` |
+| 2 | 2 | Simulator and comparison report | Incomplete: the [exploratory model](benchmarks.md#reconnection-storm-exploratory-model) uses real sleeps and does not construct `SyncClient`; its output is not acceptance evidence. |
+| 3 | 3 | Per-tenant admission; tests | Done: `max_tenant_concurrency`, off by default |
+| 4 | 4 | Only the items Phase 2 justifies | Unevaluated until Phase 2 produces deterministic real-client evidence |
+| 5 | 5 | Reconnection metrics | Partial: admission rejections by scope and admission wait; retry delay and reason, queue depth, push/pull duration, and batch size already existed. Oldest eligible age, chain-depth bucket, and recovery duration are not built. |
+| 6 | 6 | Reconnection playbooks | Done for overload, synchronized retries, tenant overload, and lock timeouts; dependency-blocked and pull-lag playbooks need metric evidence an incident does not carry, and are not built. |
+
+The exploratory model found behavior worth testing, but its pass/fail results
+changed with the real-time scale and runner. No §5 criterion is therefore
+claimed as met. Phase 1 remains the default correctness-preserving jitter fix;
+Phase 3 remains opt-in until deterministic and live evidence quantify its
+trade-off. The targets have not been revised.
 
 Separate PRs per phase. Run lint, type checks, the full suite, and the live
 adapter workflow; list skipped runs. No schema migration is expected.

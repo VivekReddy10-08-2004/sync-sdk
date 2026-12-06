@@ -131,6 +131,8 @@ Metrics:
 | `sync.gateway.pull.duration` | Time used to read server changes |
 | `sync.gateway.pull.failures` | Failed server change reads |
 | `sync.gateway.changes.returned` | Changes returned to clients |
+| `sync.gateway.admission.rejected` | Requests refused at the concurrency limit, by `sync.admission.scope` (`global` or `tenant`) |
+| `sync.gateway.admission.wait` | Time a request waited for permits, in milliseconds, by bounded `sync.admission.outcome` |
 | `sync.storage.transactions` | Database write groups |
 | `sync.storage.transaction.duration` | Database write-group time in milliseconds |
 | `sync.storage.pull.duration` | Database change-read time in milliseconds |

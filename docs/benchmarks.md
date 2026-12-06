@@ -124,6 +124,24 @@ error-free PostgreSQL and MySQL results across increasing concurrency, followed
 by sustained and failure-injection runs. MongoDB requires the same tests plus a
 multi-process run because its in-process writer lock serializes this workload.
 
+## Reconnection storm exploratory model
+
+`benchmarks/reconnection_storm.py` reconnects many clients at once. Requests
+go through the real gateway admission code and the real client
+`retry_delay`; database work is a fixed sleep and each tenant has one lock,
+like a partition lock.
+
+```bash
+uv run python benchmarks/reconnection_storm.py --seeds 5 --scale 0.1
+```
+
+This is an exploratory timing model, not acceptance evidence. It uses scaled
+real `asyncio.sleep()` calls and models the client loop rather than constructing
+a real `SyncClient`, so scheduler overhead and `--scale` can change both values
+and pass/fail conclusions. It deliberately emits measurements but no acceptance
+criteria. Phase decisions require the deterministic, real-client simulation
+described in the reconnection plan, followed by live HTTP and database tests.
+
 ## Evidence required for a scaling claim
 
 Define the required throughput and latency before running the test. On fixed,

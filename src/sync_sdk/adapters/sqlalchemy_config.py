@@ -120,12 +120,14 @@ class SQLAlchemyConfig:
         telemetry: PipelineTelemetry | None = None,
         max_concurrency: int | None = None,
         admission_timeout: float = 1.0,
+        max_tenant_concurrency: int | None = None,
         lock_wait_timeout: float | None = None,
     ) -> SyncGateway:
         """Snapshot this configuration into an embeddable gateway.
 
         ``max_concurrency`` and ``admission_timeout`` bound in-flight requests
         per process; keep ``max_concurrency`` at or below the engine's pool size.
+        ``max_tenant_concurrency`` caps each tenant's share (partitioned mode).
         """
         self._validate_tenant_foreign_keys()
         return SyncGateway(
@@ -140,6 +142,7 @@ class SQLAlchemyConfig:
             telemetry=telemetry,
             max_concurrency=max_concurrency,
             admission_timeout=admission_timeout,
+            max_tenant_concurrency=max_tenant_concurrency,
         )
 
     def build_change_capture(

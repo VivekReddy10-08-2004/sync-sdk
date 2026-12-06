@@ -45,7 +45,7 @@ capture → sanitize → fingerprint → classify → investigate → validate �
 | Capture | `capture_incident()` builds an `Incident`: stage, error type and message, an error code (`http.<status>`, `RetryableError.reason`, or the exception's `code`), SDK stack frames, transaction outcome, retry state, queue depth, cursor, and facts you supply. |
 | Sanitize | Messages and string facts pass through `Sanitizer`. Host stack frames are omitted unless `include_host_frames=True`, and even then only function names and line numbers are kept. Payloads and source are never captured. |
 | Fingerprint | A hash of SDK release, stage, error type, code, the message with numbers and UUIDs normalized, and SDK frames. Repeats of one failure share a fingerprint. |
-| Classify | The first matching playbook produces the report. No model is called. |
+| Classify | Every playbook is checked. The first match produces the report and `matched_playbooks` lists all of them. No model is called. |
 | Investigate | Without a playbook match: the evidence is sent to the model in one request. An invalid reply is retried within `max_model_calls`. |
 | Validate | The report must belong to the incident, contain no secret-like text, and cite only existing evidence IDs. Hypotheses citing unknown evidence are removed and the removal is noted. |
 | Report | `observed_facts` always come from the incident. Model content is limited to hypotheses, impact, next steps, and missing evidence. |
@@ -53,6 +53,14 @@ capture → sanitize → fingerprint → classify → investigate → validate �
 If the model is not configured, unavailable, slow, or keeps replying with
 invalid output, the report has `source="fallback"`, the observed facts, and an
 `unavailable_reason`.
+
+When more than one playbook matches, the cause is ambiguous (overload and
+synchronized retries often appear together). Call
+`investigate(incident, investigate_ambiguous=True)` to ask the configured model
+to weigh the matching causes against the evidence. It receives the sanitized
+incident and the candidates, and its reply passes the same validation. If no
+model is configured or it cannot answer, the first playbook's report is kept
+with an `unavailable_reason`. Nothing in this path changes sync state.
 
 ## Reports
 
@@ -154,6 +162,10 @@ what can reach a report.
 | `http-contract-mismatch` | HTTP 422 |
 | `sqlite-write-contention` | SQLite `database is locked` |
 | `missing-storage-binding` | Registered entity without a storage binding |
+| `gateway-overloaded` | `RetryableError` with reason `overloaded` (global admission limit) |
+| `synchronized-retries` | Overload rejections on the third or later consecutive attempt |
+| `tenant-overloaded` | Reason `tenant_overloaded` (`max_tenant_concurrency`) |
+| `partition-lock-timeout` | PostgreSQL `lock timeout` or MySQL `Lock wait timeout exceeded` |
 
 Pass `playbooks=` to `Investigator` to replace or extend the list. Each
 `Playbook` has an ID, a match function, a cause, next steps, and the evidence

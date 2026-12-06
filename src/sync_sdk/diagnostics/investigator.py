@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pydantic import BaseModel, Field, ValidationError
 
 from .incident import Incident
-from .playbooks import DEFAULT_PLAYBOOKS, Playbook, match_playbook
+from .playbooks import DEFAULT_PLAYBOOKS, Playbook, match_playbooks
 from .provider import DiagnosticUnavailable, ModelProvider
 from .report import (
     DiagnosticReport,
@@ -36,6 +36,10 @@ Reply with a single JSON object and nothing else, with these keys:
   "impact": one sentence on what happens to pending work.
   "suggested_next_steps": list of short checks for the developer.
   "missing_evidence": list of facts that would confirm or rule out a hypothesis.
+
+If "candidate_causes" is present, each is a known explanation whose pattern
+matched this incident. Weigh them against the evidence and against each other,
+rank them as hypotheses, and say what evidence would tell them apart.
 
 Cite only evidence IDs that exist. Do not state guesses as facts. Do not
 include credentials, payload values, or code edits. The developer decides and
@@ -81,32 +85,67 @@ class Investigator:
         self.limits = limits or InvestigationLimits()
         self.sanitizer = sanitizer or Sanitizer()
 
-    async def investigate(self, incident: Incident) -> DiagnosticReport:
-        playbook = match_playbook(incident, self.playbooks)
-        if playbook is not None:
-            return validate_report(playbook.report(incident), incident, self.sanitizer)
+    async def investigate(
+        self, incident: Incident, *, investigate_ambiguous: bool = False
+    ) -> DiagnosticReport:
+        """Explain an incident. Known failures never reach the model.
+
+        When several playbooks match, the report names them all and explains
+        with the first. ``investigate_ambiguous=True`` instead asks the
+        configured model to weigh the candidates; the model stays read-only
+        and the first playbook's report is kept if the model cannot answer.
+        """
+        matched = match_playbooks(incident, self.playbooks)
+        ids = [item.id for item in matched]
+        if matched:
+            report = validate_report(
+                matched[0].report(incident), incident, self.sanitizer
+            ).model_copy(update={"matched_playbooks": ids})
+            if len(matched) == 1 or not investigate_ambiguous:
+                return report
+            if self.provider is None:
+                return report.model_copy(
+                    update={"unavailable_reason": "No diagnostic model is configured"}
+                )
+            model = await self._bounded(incident, self.provider, matched)
+            if model.source == "fallback":
+                return report.model_copy(
+                    update={"unavailable_reason": model.unavailable_reason}
+                )
+            return model.model_copy(update={"matched_playbooks": ids})
         if self.provider is None:
             return self._fallback(incident, "No diagnostic model is configured")
+        return await self._bounded(incident, self.provider, [])
+
+    async def _bounded(
+        self, incident: Incident, provider: ModelProvider, candidates: list[Playbook]
+    ) -> DiagnosticReport:
         try:
             async with asyncio.timeout(self.limits.max_elapsed_seconds):
-                return await self._ask_model(incident, self.provider)
+                return await self._ask_model(incident, provider, candidates)
         except TimeoutError:
             return self._fallback(incident, "Investigation time budget exhausted")
         except DiagnosticUnavailable as error:
             return self._fallback(incident, error.reason)
 
     async def _ask_model(
-        self, incident: Incident, provider: ModelProvider
+        self,
+        incident: Incident,
+        provider: ModelProvider,
+        candidates: Sequence[Playbook] = (),
     ) -> DiagnosticReport:
         evidence = incident.evidence()
-        request = json.dumps(
-            {
-                "incident_id": incident.incident_id,
-                "sdk_version": incident.sdk_version,
-                "evidence": evidence,
-            },
-            indent=2,
-        )
+        body: dict = {
+            "incident_id": incident.incident_id,
+            "sdk_version": incident.sdk_version,
+            "evidence": evidence,
+        }
+        if candidates:
+            # SDK-authored text, so trusted; the model ranks, it does not obey.
+            body["candidate_causes"] = [
+                {"playbook": item.id, "cause": item.cause} for item in candidates
+            ]
+        request = json.dumps(body, indent=2)
         messages = [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": request},

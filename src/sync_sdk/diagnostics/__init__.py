@@ -8,7 +8,7 @@ from .config import DiagnosticsConfig
 from .dispatcher import DiagnosticDispatcher, capture_incidents
 from .incident import Incident, StackFrame, capture_incident, fingerprint
 from .investigator import InvestigationLimits, Investigator
-from .playbooks import DEFAULT_PLAYBOOKS, Playbook, match_playbook
+from .playbooks import DEFAULT_PLAYBOOKS, Playbook, match_playbook, match_playbooks
 from .provider import (
     DiagnosticUnavailable,
     ModelConfig,
@@ -39,5 +39,6 @@ __all__ = [
     "capture_incidents",
     "fingerprint",
     "match_playbook",
+    "match_playbooks",
     "validate_report",
 ]

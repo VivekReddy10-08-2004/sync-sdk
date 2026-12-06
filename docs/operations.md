@@ -27,8 +27,22 @@ invalidates a connection if restoration fails. Recognized timeouts enter the
 existing `RetryableError` and HTTP 503 path.
 
 Keep `lock_wait_timeout < request timeout` so rollback and the response fit.
-The existing `max_concurrency` and `admission_timeout` bound in-process database
-work; they do not provide distributed or per-tenant fairness.
+`max_concurrency` and `admission_timeout` bound in-process database work.
+`max_tenant_concurrency` (partitioned mode, off by default) also caps each
+authenticated tenant, so one tenant's devices cannot hold every slot while
+they queue on their own partition lock. A request takes its tenant permit
+first, then a global one, and waits at most `admission_timeout` in total.
+Rejections are counted as `sync.gateway.admission.rejected` with
+`sync.admission.scope` = `global` or `tenant` (never the tenant name), and
+all waits as `sync.gateway.admission.wait` (milliseconds), labelled by the
+bounded outcome `admitted`, `rejected`, `cancelled`, or `error`.
+
+Rejected requests get a retry hint drawn from `overload_retry_after`
+(default 1–3 s; HTTP rounds up to whole seconds), so rejected clients spread
+out instead of returning together. Permits are per process: they are not a
+rate quota and not distributed fairness. Tenant permit entries are removed
+when idle because admission precedes the partition-registry lookup; this keeps
+unprovisioned tenant IDs from growing the map without bound.
 
 ## Partition relay supervisor
 

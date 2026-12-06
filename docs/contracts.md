@@ -52,9 +52,17 @@ stores it durably:
 
 ```text
 ceiling  = min(backoff_cap, backoff_base * 2 ** min(attempts, 30))
-delay    = max(min(retry_after, max_retry_after), ceiling * (0.5 + 0.5 * jitter()))
+backoff  = ceiling * (0.5 + 0.5 * jitter())
+delay    = max(min(retry_after, max_retry_after), backoff)
+if 0 < retry_after <= max_retry_after and retry_after >= backoff:
+    delay = min(delay + min(1, delay / 2) * jitter(), max_retry_after)
 retry_at = clock() + delay
 ```
+
+When the server's hint wins, up to one second of jitter is added (never
+subtracted), because HTTP `Retry-After` is whole seconds and clients rejected
+together would otherwise return together. `sync_sdk.client.retry_delay`
+computes this; the reconnection simulator calls the same function.
 
 While `retry_at` is in the future, `sync_once()` returns without network I/O. A
 successful cycle resets the state to `(0, 0)`. This retry state is global to

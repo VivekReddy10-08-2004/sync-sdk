@@ -77,6 +77,17 @@ def _error_type(name: str) -> Callable[[Incident], bool]:
     return lambda incident: incident.error_type.rsplit(".", 1)[-1] == name
 
 
+def _code(*codes: str) -> Callable[[Incident], bool]:
+    return lambda incident: incident.error_code in codes
+
+
+def _repeated(check: Callable[[Incident], bool]) -> Callable[[Incident], bool]:
+    """``check`` on the third consecutive failed attempt or later."""
+    return lambda incident: (
+        check(incident) and incident.retry is not None and incident.retry.attempts >= 3
+    )
+
+
 def _http(*statuses: int) -> Callable[[Incident], bool]:
     codes = {f"http.{status}" for status in statuses}
     return lambda incident: incident.error_code in codes
@@ -247,11 +258,103 @@ DEFAULT_PLAYBOOKS: tuple[Playbook, ...] = (
             "mutations (failure class F8)."
         ),
     ),
+    # Reconnection storms. Symptoms overlap, so several may match at once.
+    Playbook(
+        id="gateway-overloaded",
+        matches=_code("overloaded"),
+        cause=(
+            "The gateway's concurrency limit (max_concurrency) was full for "
+            "longer than admission_timeout, so the request was rejected before "
+            "any write."
+        ),
+        next_steps=(
+            (
+                "Compare sync.gateway.admission.rejected (scope=global) with "
+                "sync.gateway.admission.wait: steady rejections mean too little "
+                "capacity; bursts after an outage mean a reconnection storm."
+            ),
+            "Check that max_concurrency is at or below the database pool size.",
+        ),
+        impact="Nothing was applied; the client retries after the server's hint.",
+        references=(f"{_DOCS}/operations.md",),
+    ),
+    Playbook(
+        id="synchronized-retries",
+        matches=_repeated(_code("overloaded", "tenant_overloaded")),
+        cause=(
+            "Repeated overload rejections for one client: rejected clients may "
+            "be returning together and colliding again, or capacity is "
+            "persistently too low."
+        ),
+        evidence_ids=("error", "retry"),
+        next_steps=(
+            (
+                "Plot sync.gateway.admission.rejected over time: spikes spaced "
+                "at the retry hint interval confirm synchronized retries; a flat "
+                "high rate points to capacity instead."
+            ),
+            (
+                "Confirm gateways and clients run versions with jittered "
+                "overload hints (overload_retry_after)."
+            ),
+        ),
+        impact="Pending mutations wait longer with each attempt; none are lost.",
+        references=(f"{_DOCS}/contracts.md#failure-taxonomy",),
+    ),
+    Playbook(
+        id="tenant-overloaded",
+        matches=_code("tenant_overloaded"),
+        cause=(
+            "This tenant reached max_tenant_concurrency: its own requests are "
+            "queued behind each other, while other tenants are still admitted."
+        ),
+        next_steps=(
+            (
+                "Compare sync.gateway.admission.rejected for scope=tenant and "
+                "scope=global: tenant-only rejections mean one busy tenant, not "
+                "an overloaded gateway."
+            ),
+            (
+                "Raise max_tenant_concurrency only with evidence that the "
+                "tenant's partition lock is not the bottleneck."
+            ),
+        ),
+        impact="Nothing was applied; the client retries after the server's hint.",
+        references=(f"{_DOCS}/operations.md",),
+    ),
+    Playbook(
+        id="partition-lock-timeout",
+        matches=_message("lock timeout", "Lock wait timeout exceeded"),
+        cause=(
+            "A write waited longer than lock_wait_timeout for its partition "
+            "lock: another request for the same tenant (or, in single-partition "
+            "mode, any request) held it, and the transaction was rolled back."
+        ),
+        next_steps=(
+            (
+                "Check sync.gateway.batch.duration for the tenant's batches: "
+                "long batches hold the lock; consider smaller client batch_size."
+            ),
+            (
+                "Check for many devices of one tenant reconnecting together; "
+                "max_tenant_concurrency keeps them from holding global slots."
+            ),
+        ),
+        impact="The transaction rolled back; the client retries the same batch.",
+        references=(f"{_DOCS}/operations.md",),
+    ),
 )
+
+
+def match_playbooks(
+    incident: Incident, playbooks: Sequence[Playbook] = DEFAULT_PLAYBOOKS
+) -> list[Playbook]:
+    """Every playbook that matches, in order."""
+    return [item for item in playbooks if item.matches(incident)]
 
 
 def match_playbook(
     incident: Incident, playbooks: Sequence[Playbook] = DEFAULT_PLAYBOOKS
 ) -> Playbook | None:
     """Return the first playbook that matches, if any."""
-    return next((item for item in playbooks if item.matches(incident)), None)
+    return next(iter(match_playbooks(incident, playbooks)), None)

@@ -77,7 +77,7 @@ tenant:
 | Client saved a cursor without a partition | `RecoveryRequired("scope_changed")` |
 | Layout version differs | `RecoveryRequired("layout_changed")` |
 | Client too old to send a layout version | 426 `sync.partitioning_required` |
-| Gateway too busy | 503 with `Retry-After: 1` |
+| Gateway too busy | 503 with `Retry-After` of 1–3 s (randomized) |
 
 A client never receives another tenant's records, mutation results, or
 cursor positions. On `scope_changed` the client stops and keeps its local

@@ -41,6 +41,39 @@ class SyncReport:
     retry_clock_adjusted: bool = False
 
 
+HINT_JITTER_FRACTION = 0.5
+HINT_JITTER_CAP = 1.0
+
+
+def retry_delay(
+    attempts: int,
+    retry_hint: float,
+    *,
+    backoff_base: float,
+    backoff_cap: float,
+    max_retry_after: float,
+    jitter: Callable[[], float] = random.random,
+) -> tuple[float, bool]:
+    """Seconds to wait before retry number ``attempts + 1``, and whether the
+    server's hint was capped at ``max_retry_after``.
+
+    The delay is the larger of jittered exponential backoff and the server's
+    hint. When the hint wins, up to ``HINT_JITTER_CAP`` seconds of extra
+    jitter are added, so clients rejected together (HTTP hints are
+    whole seconds) do not return together. The hint is never shortened.
+    """
+    ceiling = min(backoff_cap, backoff_base * 2 ** min(attempts, 30))
+    hint = max(0.0, retry_hint) if math.isfinite(retry_hint) else max_retry_after
+    hint_capped = not math.isfinite(retry_hint) or hint > max_retry_after
+    backoff = ceiling * (0.5 + 0.5 * jitter())
+    delay = max(min(hint, max_retry_after), backoff)
+    # Backoff is already jittered; a flat hint that wins over it is not.
+    if 0 < hint >= backoff and not hint_capped:
+        spread = min(HINT_JITTER_CAP, delay * HINT_JITTER_FRACTION)
+        delay = min(delay + spread * jitter(), max_retry_after)
+    return delay, hint_capped
+
+
 class SyncClient:
     def __init__(
         self,
@@ -61,7 +94,12 @@ class SyncClient:
     ):
         if not 1 <= batch_size <= 1000 or max_batches < 1:
             raise ValueError("Invalid batch limits")
-        if backoff_base <= 0 or backoff_cap < backoff_base:
+        if (
+            not math.isfinite(backoff_base)
+            or not math.isfinite(backoff_cap)
+            or backoff_base <= 0
+            or backoff_cap < backoff_base
+        ):
             raise ValueError("Invalid backoff limits")
         if not math.isfinite(max_retry_after) or max_retry_after <= 0:
             raise ValueError("max_retry_after must be a positive finite duration")
@@ -441,22 +479,13 @@ class SyncClient:
                     raise
                 except RetryableError as error:
                     outcome = "retry"
-                    ceiling = min(
-                        self.backoff_cap, self.backoff_base * 2 ** min(attempts, 30)
-                    )
-                    raw_retry_hint = error.retry_after
-                    retry_hint = (
-                        max(0.0, raw_retry_hint)
-                        if math.isfinite(raw_retry_hint)
-                        else self.max_retry_after
-                    )
-                    hint_capped = (
-                        not math.isfinite(raw_retry_hint)
-                        or retry_hint > self.max_retry_after
-                    )
-                    delay = max(
-                        min(retry_hint, self.max_retry_after),
-                        ceiling * (0.5 + 0.5 * self.jitter()),
+                    delay, hint_capped = retry_delay(
+                        attempts,
+                        error.retry_after,
+                        backoff_base=self.backoff_base,
+                        backoff_cap=self.backoff_cap,
+                        max_retry_after=self.max_retry_after,
+                        jitter=self.jitter,
                     )
                     retry_at = self.clock() + delay
                     await self._schedule_retry(attempts + 1, retry_at, delay)

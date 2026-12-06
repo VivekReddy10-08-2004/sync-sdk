@@ -1320,6 +1320,7 @@ class MongoDBConfig:
         telemetry: PipelineTelemetry | None = None,
         max_concurrency: int | None = None,
         admission_timeout: float = 1.0,
+        max_tenant_concurrency: int | None = None,
     ) -> SyncGateway:
         return SyncGateway(
             MongoDBStore(
@@ -1333,6 +1334,7 @@ class MongoDBConfig:
             telemetry=telemetry,
             max_concurrency=max_concurrency,
             admission_timeout=admission_timeout,
+            max_tenant_concurrency=max_tenant_concurrency,
         )
 
     async def create_collections(self, database: AsyncDatabase) -> None:

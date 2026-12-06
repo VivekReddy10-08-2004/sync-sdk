@@ -434,3 +434,74 @@ async def test_missing_epoch_column_matches_the_metadata_playbook(message):
     incident = capture_incident(raised(RuntimeError(message)), stage="gateway.apply")
     report = await Investigator().investigate(incident)
     assert report.playbook_id == "metadata-not-initialized"
+
+
+# Reconnection storms
+
+
+def overload(reason="overloaded", attempts=None):
+    from sync_sdk.ports import RetryableError
+
+    error = RetryableError("The gateway is at its concurrency limit", reason=reason)
+    retry = (attempts, 0.0) if attempts is not None else None
+    return capture_incident(raised(error), stage="gateway.apply", retry=retry)
+
+
+@pytest.mark.parametrize(
+    ("incident", "expected"),
+    [
+        (overload(), ["gateway-overloaded"]),
+        (overload("tenant_overloaded"), ["tenant-overloaded"]),
+        (overload(attempts=1), ["gateway-overloaded"]),
+        (overload(attempts=4), ["gateway-overloaded", "synchronized-retries"]),
+        (
+            unknown_incident("canceling statement due to lock timeout"),
+            ["partition-lock-timeout"],
+        ),
+        (unknown_incident("Lock wait timeout exceeded; try restarting"), ["partition-lock-timeout"]),
+    ],
+)
+async def test_reconnection_playbooks_report_every_match(incident, expected):
+    provider = FakeProvider()
+    report = await Investigator(provider=provider).investigate(incident)
+    assert (report.source, report.playbook_id) == ("playbook", expected[0])
+    assert report.matched_playbooks == expected
+    assert provider.calls == []  # never the model unless explicitly asked
+
+
+async def test_ambiguous_incident_is_investigated_only_on_request():
+    reply = model_reply(
+        summary="Rejected clients are returning together.",
+        root_cause_hypotheses=[
+            {
+                "hypothesis": "Synchronized retries.",
+                "evidence_ids": ["retry", "error"],
+                "certainty": "likely",
+            }
+        ],
+    )
+    provider = FakeProvider(reply)
+    incident = overload(attempts=4)
+    report = await Investigator(provider=provider).investigate(
+        incident, investigate_ambiguous=True
+    )
+    assert report.source == "model"
+    assert report.matched_playbooks == ["gateway-overloaded", "synchronized-retries"]
+    request = json.loads(provider.calls[0][1]["content"])
+    assert [c["playbook"] for c in request["candidate_causes"]] == [
+        "gateway-overloaded",
+        "synchronized-retries",
+    ]
+
+
+async def test_failed_ambiguous_investigation_keeps_the_playbook_report():
+    provider = FakeProvider(DiagnosticUnavailable("provider down"))
+    report = await Investigator(provider=provider).investigate(
+        overload(attempts=4), investigate_ambiguous=True
+    )
+    assert (report.source, report.playbook_id) == ("playbook", "gateway-overloaded")
+    assert report.unavailable_reason
+    no_model = await Investigator().investigate(
+        overload(attempts=4), investigate_ambiguous=True
+    )
+    assert no_model.source == "playbook" and no_model.unavailable_reason

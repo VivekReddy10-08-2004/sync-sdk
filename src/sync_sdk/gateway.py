@@ -2,7 +2,9 @@
 
 import asyncio
 import math
+import random
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -105,24 +107,48 @@ class SyncGateway:
         telemetry: PipelineTelemetry | None = None,
         max_concurrency: int | None = None,
         admission_timeout: float = 1.0,
+        max_tenant_concurrency: int | None = None,
+        overload_retry_after: tuple[float, float] = (1.0, 3.0),
+        rng: Callable[[], float] = random.random,
     ):
         """``max_concurrency`` bounds the pushes and pulls this process runs at
         once. Requests that wait longer than ``admission_timeout`` seconds for a
         slot fail with a retryable ``overloaded`` error instead of queueing
         without limit. ``None`` (the default) admits everything.
+
+        ``max_tenant_concurrency`` additionally bounds each authenticated
+        tenant (partitioned mode), so one tenant cannot hold every slot.
+        A request waits at most ``admission_timeout`` in total for both.
+
+        Rejected requests get a retry hint drawn uniformly from
+        ``overload_retry_after`` (seconds), so rejected clients do not all
+        return at the same instant. HTTP rounds it up to whole seconds.
         """
-        if max_concurrency is not None and (
-            isinstance(max_concurrency, bool) or max_concurrency < 1
+        for name, limit in (
+            ("max_concurrency", max_concurrency),
+            ("max_tenant_concurrency", max_tenant_concurrency),
         ):
-            raise ValueError("max_concurrency must be a positive integer")
+            if limit is not None and (isinstance(limit, bool) or limit < 1):
+                raise ValueError(f"{name} must be a positive integer")
         if not math.isfinite(admission_timeout) or admission_timeout < 0:
             raise ValueError("admission_timeout must be a non-negative number")
+        low, high = overload_retry_after
+        if not (math.isfinite(low) and math.isfinite(high) and 0 <= low <= high):
+            raise ValueError(
+                "overload_retry_after must be finite with 0 <= low <= high"
+            )
         self.store, self.entities = store, entities
         self.telemetry = safe_telemetry(telemetry)
         self.admission_timeout = admission_timeout
+        self.overload_retry_after = (float(low), float(high))
+        self._rng = rng
         self._slots = (
             asyncio.Semaphore(max_concurrency) if max_concurrency is not None else None
         )
+        self._tenant_limit = max_tenant_concurrency
+        # tenant -> [permits, holders and waiters]. Admission runs before the
+        # registry lookup, so idle entries are removed to bound unprovisioned IDs.
+        self._tenant_slots: dict[str, list[Any]] = {}
         self._operation_gate: Any | None = None
 
     @property
@@ -130,32 +156,93 @@ class SyncGateway:
         return getattr(self.store, "partitioned", False) is True
 
     @asynccontextmanager
-    async def _admit(self):
+    async def _admit(self, tenant_id: str | None = None):
         if self._operation_gate is None:
-            async with self._admission_slot():
+            async with self._admission_slot(tenant_id):
                 yield
             return
-        async with self._operation_gate.operation(), self._admission_slot():
+        async with self._operation_gate.operation(), self._admission_slot(tenant_id):
             yield
 
+    def overload_hint(self) -> float:
+        """A retry hint spread over ``overload_retry_after``."""
+        low, high = self.overload_retry_after
+        return low + (high - low) * self._rng()
+
+    async def _acquire(self, permits: asyncio.Semaphore, deadline: float, scope: str):
+        if not permits.locked():
+            # A free permit is taken at once; wait_for(..., 0) would refuse it.
+            await permits.acquire()
+            return
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        try:
+            await asyncio.wait_for(permits.acquire(), remaining)
+        except TimeoutError:
+            self.telemetry.count(
+                "sync.gateway.admission.rejected",
+                attributes={"sync.admission.scope": scope},
+            )
+            raise RetryableError(
+                "The gateway is at its concurrency limit"
+                if scope == "global"
+                else "This tenant is at its concurrency limit",
+                reason="overloaded" if scope == "global" else "tenant_overloaded",
+                retry_after=self.overload_hint(),
+            ) from None
+
     @asynccontextmanager
-    async def _admission_slot(self):
-        if self._slots is None:
+    async def _admission_slot(self, tenant_id: str | None = None):
+        tenant = tenant_id if self._tenant_limit is not None else None
+        if self._slots is None and tenant is None:
             yield
             return
+        # One deadline for both permits: the total wait is admission_timeout.
+        deadline = asyncio.get_running_loop().time() + self.admission_timeout
+        started = time.perf_counter()
+        entry: list[Any] | None = None
+        holds_tenant = holds_global = False
         try:
-            await asyncio.wait_for(self._slots.acquire(), self.admission_timeout)
-        except TimeoutError:
-            self.telemetry.count("sync.gateway.admission.rejected")
-            raise RetryableError(
-                "The gateway is at its concurrency limit",
-                reason="overloaded",
-                retry_after=1,
-            ) from None
-        try:
+            try:
+                if tenant is not None:
+                    entry = self._tenant_slots.get(tenant)
+                    if entry is None:
+                        entry = [asyncio.Semaphore(self._tenant_limit or 1), 0]
+                        self._tenant_slots[tenant] = entry
+                    entry[1] += 1
+                    # Tenant first, so no request holds a global slot while it
+                    # waits behind its own tenant.
+                    await self._acquire(entry[0], deadline, "tenant")
+                    holds_tenant = True
+                if self._slots is not None:
+                    await self._acquire(self._slots, deadline, "global")
+                    holds_global = True
+            except RetryableError:
+                outcome = "rejected"
+                raise
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                raise
+            except BaseException:
+                outcome = "error"
+                raise
+            else:
+                outcome = "admitted"
+            finally:
+                self.telemetry.record(
+                    "sync.gateway.admission.wait",
+                    (time.perf_counter() - started) * 1000,
+                    {"sync.admission.outcome": outcome},
+                )
             yield
         finally:
-            self._slots.release()
+            if holds_global and self._slots is not None:
+                self._slots.release()
+            if entry is not None:
+                if holds_tenant:
+                    entry[0].release()
+                entry[1] -= 1
+                if entry[1] == 0 and self._tenant_slots.get(tenant or "") is entry:
+                    del self._tenant_slots[tenant or ""]
 
     async def _validate_store(self) -> None:
         validator = getattr(self.store, "validate_schema", None)
@@ -257,7 +344,7 @@ class SyncGateway:
             "sync.gateway.apply", {"sync.batch.size": len(mutations)}
         ) as span:
             try:
-                async with self._admit():
+                async with self._admit(context.tenant_id if context else None):
                     ref = await self._scope(
                         context,
                         partition=partition,
@@ -457,7 +544,7 @@ class SyncGateway:
             "sync.gateway.pull", {"sync.cursor": cursor, "sync.page.limit": limit}
         ) as span:
             try:
-                async with self._admit():
+                async with self._admit(context.tenant_id if context else None):
                     ref = await self._scope(
                         context,
                         partition=partition,

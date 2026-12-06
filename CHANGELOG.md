@@ -22,10 +22,18 @@ versioning while allowing breaking API changes before version 1.0.
   partition clocks, partition-aware cursors, and per-partition relay progress.
 - Durable relay leases and transactional checkpoint fencing.
 - Bounded gateway admission and partition contention diagnostics.
+- Randomized overload `Retry-After` hints and client jitter when a server hint
+  wins, an optional per-tenant admission cap sharing one admission deadline,
+  admission scope and wait metrics, and an exploratory reconnection storm model.
+- Reconnection diagnostics playbooks (overload, synchronized retries, tenant
+  overload, partition lock timeout), every matching playbook in reports, and
+  opt-in model investigation of ambiguous incidents.
 - Live PostgreSQL, MySQL, and MongoDB partition, epoch, and multi-process tests.
 
 ### Changed
 
+- `admission_timeout=0` now admits a request when a slot is free instead of
+  rejecting every request.
 - Schema incompatibility responses are permanent transport errors instead of
   entering the client's retry loop.
 - Relay supervision isolates factory failures, backs off transient failures,

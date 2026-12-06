@@ -38,7 +38,7 @@ jobs:
         if: matrix.python-version == '3.12'
         env:
           MYPYPATH: src
-        run: uv run mypy src benchmarks/sync_throughput.py app
+        run: uv run mypy src benchmarks/sync_throughput.py benchmarks/reconnection_storm.py app
 
   package:
     runs-on: ubuntu-latest

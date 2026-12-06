@@ -168,7 +168,8 @@ async def test_backoff_persists_and_respects_retry_after(client, tmp_path, statu
                 jitter=lambda: 1,
             )
             enqueue(sdk)
-            for attempt, delay in enumerate([5, 5, 8, 8], 1):
+            # The 5 s hint wins twice and gets up to 1 s of jitter (here 1).
+            for attempt, delay in enumerate([6, 6, 8, 8], 1):
                 report = await sdk.sync_once()
                 assert report.retry_at == now[0] + delay
                 assert store.retry_state == (attempt, report.retry_at)

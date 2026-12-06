@@ -35,6 +35,8 @@ class DiagnosticReport(BaseModel):
     missing_evidence: list[str] = Field(default_factory=list)
     references: list[str] = Field(default_factory=list)
     playbook_id: str | None = None
+    matched_playbooks: list[str] = Field(default_factory=list)
+    """Every playbook that matched; more than one means the cause is ambiguous."""
     unavailable_reason: str | None = None
     """Why model diagnosis did not run or was not used, if it did not."""
     execution_owner: Literal["developer"] = "developer"

@@ -602,7 +602,7 @@ async def test_gateway_admission_is_bounded(tmp_path, monkeypatch):
         await asyncio.sleep(0)
         with pytest.raises(RetryableError) as raised:
             await gateway.apply_mutations([mutation(a, "1")], context=a, layout=0)
-        assert raised.value.reason == "overloaded" and raised.value.retry_after == 1
+        assert raised.value.reason == "overloaded" and 1 <= raised.value.retry_after <= 3
         assert scope_lookups == 0
         release.set()
         await holder
