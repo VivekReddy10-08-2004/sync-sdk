@@ -1,9 +1,11 @@
 import asyncio
 import os
+import random
 import subprocess
 import sys
 import threading
 import time
+from contextlib import AsyncExitStack
 
 import httpx
 import pytest
@@ -129,6 +131,58 @@ async def test_offline_restart_retry_and_bounded_batches(client, tmp_path):
         with SQLiteStore(path, client_id="a") as store:
             assert store.cursor == checkpoint
             assert (await SyncClient(store, http).sync_once()).pulled == 0
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+async def test_reconnection_storm_with_virtual_time(client, seed):
+    now = [100.0]
+    peers = []
+    async with AsyncExitStack() as resources:
+        for index in range(10):
+            transport = FaultTransport(client, failures=1, status=503)
+            http = await resources.enter_async_context(
+                httpx.AsyncClient(transport=transport, base_url="http://test")
+            )
+            store = resources.enter_context(
+                SQLiteStore(":memory:", client_id=str(index))
+            )
+            rng = random.Random(seed * 100 + index)
+            sdk = SyncClient(
+                store,
+                http,
+                batch_size=2,
+                clock=lambda: now[0],
+                monotonic=lambda: now[0],
+                jitter=rng.random,
+            )
+            parent = enqueue(sdk, f"{index}-parent")
+            child = enqueue(sdk, f"{index}-child", depends_on=[parent.mutation_id])
+            deadline = (await sdk.sync_once()).retry_at
+            assert deadline is not None and 105 < deadline < 106
+            assert (await sdk.sync_once()).retry_at == deadline
+            assert len(transport.requests) == 1
+            transport.after_commit = True
+            transport.failures = 1
+            peers.append((deadline, sdk, store, (parent, child)))
+
+        for deadline, sdk, _, _ in sorted(peers, key=lambda peer: peer[0]):
+            now[0] = deadline
+            report = await sdk.sync_once()
+            assert report.pushed == 0 and report.retry_at is not None
+
+        now[0] = 120
+        for _, sdk, store, mutations in peers:
+            assert (await sdk.sync_once()).pushed == 2
+            assert not store.pending(2)
+            assert [result.mutation_id for result in store.results()] == [
+                mutation.mutation_id for mutation in mutations
+            ]
+        for _, sdk, store, _ in peers:
+            await sdk.sync_once()
+            assert store.cursor == 20
+            for _, _, _, mutations in peers:
+                for mutation in mutations:
+                    assert store.get_record("task", mutation.entity_id)["version"] == 1
 
 
 @pytest.mark.parametrize("cancel", [False, True])

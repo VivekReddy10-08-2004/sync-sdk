@@ -31,6 +31,9 @@ versioning while allowing breaking API changes before version 1.0.
 - Live PostgreSQL, MySQL, and MongoDB partition, epoch, and multi-process tests.
 - Crash-safe client reconciliation and opt-in durable PostgreSQL authoritative
   snapshots with bounded sessions and retention pins.
+- PostgreSQL snapshot quota serialization, session-bound continuation tokens,
+  and an opt-in physical restore and Kafka qualification lab.
+- Advisory playbooks for expired history and unavailable snapshots.
 
 ### Changed
 
@@ -47,10 +50,17 @@ versioning while allowing breaking API changes before version 1.0.
   throughput under the same workload in three repeated runs.
 - Retryable gateway failures preserve HTTP 503 and bounded `Retry-After`
   signaling.
+- Recovery holds cannot be released through the ordinary queue API.
+  Potentially lost acknowledgements block dependent mutations, and local
+  snapshot staging has explicit record and byte limits.
 
 ### Compatibility
 
 - Single-partition mode remains the default and keeps its existing public API.
+- Opening a local SQLite store upgrades it to outbox schema 5. Keep a
+  pre-upgrade backup if you need to reopen it with an older SDK.
+- Deploy the updated PostgreSQL snapshot gateway together. Active sessions
+  using previous numeric continuations can restart after their TTL expires.
 - Partitioned mode is opt-in and requires a fresh partition-aware database,
   trusted host-provided tenant context, and tenant-aware application schemas.
 - Mutation IDs remain globally unique across partitions.

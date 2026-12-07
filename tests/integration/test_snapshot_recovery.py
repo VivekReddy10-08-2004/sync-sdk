@@ -1,3 +1,4 @@
+import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
@@ -117,6 +118,7 @@ async def test_snapshot_recovery_promotes_atomically_and_classifies_outbox(tmp_p
         entity="items", entity_id="uncertain", operation="create", payload={"v": "x"}
     )
     store.mark_dispatched([uncertain.mutation_id])
+    store.quarantine(uncertain.mutation_id, reason="held before recovery")
     missing = client.enqueue(
         entity="items", entity_id="missing", operation="update", payload={"v": "x"}
     )
@@ -129,6 +131,12 @@ async def test_snapshot_recovery_promotes_atomically_and_classifies_outbox(tmp_p
                 mutation_id=applied.mutation_id, status="applied", server_version=1
             )
         ]
+    )
+    dependent = client.enqueue(
+        entity="items",
+        entity_id="dependent",
+        operation="create",
+        depends_on=[applied.mutation_id],
     )
 
     superseded = client.enqueue(
@@ -178,6 +186,15 @@ async def test_snapshot_recovery_promotes_atomically_and_classifies_outbox(tmp_p
         assert statuses[str(missing.mutation_id)] == "quarantined"
         assert store.recovery_potential_data_loss == (str(applied.mutation_id),)
         assert store.recovery_data_loss == store.recovery_potential_data_loss
+        assert [mutation.mutation_id for mutation in store.pending(10)] == [
+            safe.mutation_id
+        ]
+        assert store.blocked()[0].mutation_id == dependent.mutation_id
+        assert store.blocked()[0].prerequisites == {
+            applied.mutation_id: "recovery_unverified"
+        }
+        with pytest.raises(ValueError, match="recovery-held"):
+            store.release(uncertain.mutation_id)
         assert transport.closed
     finally:
         store.close()
@@ -210,6 +227,41 @@ class StoreWithoutSnapshots:
         return True
 
 
+async def test_snapshot_over_staging_budget_preserves_replica(tmp_path, monkeypatch):
+    store, transport = recovery_fixture(tmp_path)
+    monkeypatch.setattr("sync_sdk.store._MAX_STAGED_SNAPSHOT_BYTES", 1)
+    with store, pytest.raises(ProtocolError, match="Invalid snapshot page") as caught:
+        await SyncClient(store, transport=transport).recover(projection="projection-v1")
+    assert "staging byte limit" in str(caught.value.__cause__)
+    with SQLiteStore(tmp_path / "local.db", client_id="device") as reopened:
+        assert reopened.get_record("items", "old") is not None
+        assert reopened.recovery_state is not None
+        assert (
+            reopened.db.execute("SELECT COUNT(*) FROM snapshot_records").fetchone()[0]
+            == 0
+        )
+
+
+def test_existing_recovery_quarantine_migrates_to_durable_hold(tmp_path):
+    path = tmp_path / "local.db"
+    with SQLiteStore(path, client_id="device") as store:
+        client = SyncClient(store, transport=SnapshotTransport(None, []))
+        mutation = client.enqueue(entity="items", entity_id="one", operation="create")
+        store.mark_dispatched([mutation.mutation_id])
+        store.quarantine(
+            mutation.mutation_id,
+            reason="Recovery requires authoritative outcome reconciliation",
+        )
+        with store.db:
+            store.db.execute("ALTER TABLE outbox DROP COLUMN recovery_held")
+            store._set("outbox_schema", "4")
+    with (
+        SQLiteStore(path, client_id="device") as reopened,
+        pytest.raises(ValueError, match="recovery-held"),
+    ):
+        reopened.release(mutation.mutation_id)
+
+
 async def test_unsupported_snapshot_adapter_fails_closed_over_direct_and_http():
     gateway = SyncGateway(StoreWithoutSnapshots(), EntityRegistry([]))
     with pytest.raises(SnapshotUnsupported):
@@ -232,6 +284,10 @@ async def test_snapshot_staging_resumes_after_restart_without_touching_replica(
     descriptor = transport.descriptor
     store.begin_snapshot(descriptor, descriptor.projection)
     store.apply_snapshot_page(transport.pages[None])
+    with store.db:
+        progress = json.loads(store._get("snapshot_progress"))
+        del progress["bytes"]
+        store._set("snapshot_progress", json.dumps(progress))
     store.close()
 
     with SQLiteStore(tmp_path / "local.db", client_id="device") as reopened:

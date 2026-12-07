@@ -1558,9 +1558,26 @@ class SQLAlchemyStore:
             await session.execute(
                 text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             )
-            high_water, epoch, layout_version, tenant_id = await self._snapshot_head(
-                session, partition_id
-            )
+            await session.execute(text("SET LOCAL lock_timeout = '1s'"))
+            try:
+                # Take the quota lock before the first repeatable-read snapshot.
+                await session.execute(
+                    text(
+                        "LOCK TABLE sync_snapshot_sessions IN SHARE ROW EXCLUSIVE MODE"
+                    )
+                )
+                (
+                    high_water,
+                    epoch,
+                    layout_version,
+                    tenant_id,
+                ) = await self._snapshot_head(session, partition_id)
+            except DBAPIError as error:
+                if _is_transient_database_error(error):
+                    raise RetryableError(
+                        "Snapshot capture is busy", reason="storage", retry_after=1
+                    ) from error
+                raise
             now = await session.scalar(select(func.clock_timestamp()))
             if not isinstance(now, datetime):
                 raise TypeError("PostgreSQL did not return its current time")
@@ -1708,7 +1725,7 @@ class SQLAlchemyStore:
                     )
                 )
             ).one_or_none()
-            if row is None:
+            if row is None or row.projection != self.snapshot_projection:
                 raise RetryableError(
                     "The snapshot session expired or is unavailable",
                     reason="protocol",
@@ -1725,10 +1742,16 @@ class SQLAlchemyStore:
                 )
             if page_token is None:
                 start = 0
-            elif not page_token.isascii() or not page_token.isdigit():
-                raise ValueError("Invalid snapshot page token")
             else:
-                start = int(page_token)
+                token_snapshot, _, ordinal = page_token.partition(":")
+                if (
+                    token_snapshot != snapshot_id
+                    or not ordinal.isascii()
+                    or not ordinal.isdigit()
+                    or len(ordinal) > len(str(_SNAPSHOT_MAX_ROWS))
+                ):
+                    raise ValueError("Invalid snapshot page token")
+                start = int(ordinal)
             if start < 0 or start > int(row.record_count):
                 raise ValueError("Invalid snapshot page token")
             result = (
@@ -1755,7 +1778,9 @@ class SQLAlchemyStore:
             return SnapshotPage(
                 snapshot_id=snapshot_id,
                 page_token=page_token,
-                next_page_token=str(end) if end < int(row.record_count) else None,
+                next_page_token=(
+                    f"{snapshot_id}:{end}" if end < int(row.record_count) else None
+                ),
                 records=records,
                 checksum=snapshot_checksum(records),
             )

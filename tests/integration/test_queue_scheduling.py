@@ -66,7 +66,7 @@ async def test_legacy_outbox_is_migrated_in_place(tmp_path):
     db.close()
 
     with SQLiteStore(path, client_id="a") as store:
-        assert store._get("outbox_schema") == "4"
+        assert store._get("outbox_schema") == "5"
         assert store.cursor == 7
         assert ids(store.pending(10)) == [legacy.mutation_id]
         row = store.db.execute("SELECT entity, entity_id, scope FROM outbox").fetchone()

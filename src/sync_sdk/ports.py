@@ -511,7 +511,8 @@ class GatewayTransaction(Protocol):
     Epoch-aware adapters also expose ``epoch`` (the database epoch) and
     ``high_water`` (the latest committed sequence when the transaction took
     the write lock). ``SyncGateway`` checks a client's epoch and cursor
-    against them before applying anything.
+    against them before applying anything. A store that enforces retention
+    also exposes its ``minimum_cursor`` from the same locked view.
     """
 
     async def get_result(self, mutation_id: UUID) -> MutationResult | None: ...

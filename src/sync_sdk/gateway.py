@@ -385,6 +385,7 @@ class SyncGateway:
                             cursor=cursor,
                             server_epoch=getattr(transaction, "epoch", None),
                             high_water=getattr(transaction, "high_water", None),
+                            minimum_cursor=getattr(transaction, "minimum_cursor", None),
                         )
                         for mutation in mutations:
                             result, is_new = await self._apply_mutation(

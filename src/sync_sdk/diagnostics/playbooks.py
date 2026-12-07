@@ -118,12 +118,39 @@ DEFAULT_PLAYBOOKS: tuple[Playbook, ...] = (
         impact="Every gateway batch fails until the metadata exists.",
     ),
     Playbook(
+        id="history-expired",
+        matches=_code("history_expired"),
+        cause="The client's cursor is below the gateway's supported replay floor.",
+        evidence_ids=("error", "error_code"),
+        next_steps=(
+            "Preserve the local SQLite database and its outbox.",
+            "Recover from an authoritative snapshot for this scope.",
+        ),
+        impact="Incremental sync pauses until the client recovers.",
+        references=(f"{_DOCS}/retention.md",),
+    ),
+    Playbook(
+        id="snapshot-unavailable",
+        matches=_error_type("SnapshotUnsupported"),
+        cause="The gateway cannot provide a consistent snapshot for this recovery request.",
+        next_steps=(
+            "Check the adapter's snapshot support and confirm the configured projection.",
+            "Preserve the local replica and outbox while investigating recovery options.",
+        ),
+        impact="The previously readable replica remains in place.",
+        references=(f"{_DOCS}/hybrid-recovery.md",),
+    ),
+    Playbook(
         id="history-diverged",
-        matches=_error_type("RecoveryRequired"),
+        matches=_code(
+            "epoch_changed",
+            "cursor_ahead",
+            "epoch_withdrawn",
+            "scope_changed",
+            "layout_changed",
+        ),
         cause=(
-            "The gateway's history no longer matches this client's checkpoint: "
-            "its database was restored or replaced (a new epoch, or a cursor "
-            "beyond the latest committed change)."
+            "The gateway's history or scope no longer matches the client's checkpoint."
         ),
         next_steps=(
             (

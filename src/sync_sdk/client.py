@@ -161,6 +161,10 @@ class SyncClient:
         if not isinstance(self.store, MutationReconciliationStore):
             raise TypeError("This local store does not support mutation reconciliation")
         async with self._lock:
+            if isinstance(self.store, RecoveryTracking):
+                state = await self._store_call("recovery_state")
+                if state is not None:
+                    raise state.error()
             mutations = await self._store_call("uncertain_mutations", limit)
             if not supports_mutation_history(self.transport):
                 return {
@@ -209,14 +213,19 @@ class SyncClient:
             transport: Any = self.transport
             descriptor = await transport.create_snapshot(projection, **scope)
             try:
-                token, received, complete = await self._store_call(
-                    "begin_snapshot", descriptor, projection
-                )
+                try:
+                    token, received, complete = await self._store_call(
+                        "begin_snapshot", descriptor, projection
+                    )
+                except ValueError as error:
+                    raise ProtocolError("Invalid snapshot descriptor") from error
                 seen_tokens: set[str] = set()
                 while not complete:
                     page = await transport.read_snapshot(
                         descriptor.snapshot_id, token, page_size, **scope
                     )
+                    if len(page.records) > page_size:
+                        raise ProtocolError("Snapshot page exceeded the requested size")
                     if page.next_page_token is not None and not page.records:
                         raise ProtocolError("Snapshot returned an empty non-final page")
                     received += len(page.records)

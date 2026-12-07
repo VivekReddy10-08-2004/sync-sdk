@@ -44,7 +44,10 @@ from .scheduling import (
     stalled,
 )
 
-OUTBOX_SCHEMA_VERSION = 4
+OUTBOX_SCHEMA_VERSION = 5
+_RECOVERY_RECONCILIATION = "Recovery requires authoritative outcome reconciliation"
+_MAX_SNAPSHOT_RECORDS = 100_000
+_MAX_STAGED_SNAPSHOT_BYTES = 64 * 1024 * 1024
 
 # Outbox statuses from which a mutation can never become applied.
 _UNSATISFIABLE = frozenset({"conflict", "rejected", "cancelled"})
@@ -287,6 +290,16 @@ class SQLiteStore:
                     self.db.execute(
                         f"ALTER TABLE outbox ADD COLUMN {column} {definition}"
                     )
+            if "recovery_held" not in existing:
+                self.db.execute(
+                    "ALTER TABLE outbox ADD COLUMN recovery_held INTEGER NOT NULL DEFAULT 0"
+                )
+                self.db.execute(
+                    "UPDATE outbox SET recovery_held=1 WHERE status='quarantined' AND ("
+                    "last_error LIKE 'Recovery %' OR (dispatch_count > 0 AND EXISTS ("
+                    "SELECT 1 FROM metadata WHERE key IN "
+                    "('recovery_potential_data_loss', 'recovery_data_loss'))))"
+                )
             self.db.execute("""
                 CREATE TABLE IF NOT EXISTS outbox_dependencies (
                     mutation_id TEXT NOT NULL,
@@ -788,6 +801,7 @@ class SQLiteStore:
         ).fetchall()
         dependencies: dict[UUID, set[UUID]] = {}
         applied: set[UUID] = set()
+        potential_loss = set(self.recovery_potential_data_loss)
         for row in self.db.execute(
             "SELECT d.mutation_id, d.depends_on, p.status FROM outbox_dependencies d "
             "JOIN outbox m ON m.mutation_id = d.mutation_id "
@@ -796,7 +810,7 @@ class SQLiteStore:
         ):
             prerequisite = UUID(row[1])
             dependencies.setdefault(UUID(row[0]), set()).add(prerequisite)
-            if row[2] == "applied":
+            if row[2] == "applied" and row[1] not in potential_loss:
                 applied.add(prerequisite)
         items: list[QueueItem] = []
         bodies: dict[UUID, str] = {}
@@ -927,14 +941,20 @@ class SQLiteStore:
         held = stalled(items, applied=applied)
         failures = self._failure_roots(items)
         blocked: dict[UUID, dict[UUID, str]] = {}
+        potential_loss = set(self.recovery_potential_data_loss)
         for row in self.db.execute(
             "SELECT d.mutation_id, d.depends_on, p.status FROM outbox_dependencies d "
             "JOIN outbox m ON m.mutation_id = d.mutation_id "
             "JOIN outbox p ON p.mutation_id = d.depends_on "
-            "WHERE m.status = 'pending' AND p.status != 'applied' "
+            "WHERE m.status = 'pending' "
             "ORDER BY m.position, d.depends_on"
         ):
-            blocked.setdefault(UUID(row[0]), {})[UUID(row[1])] = row[2]
+            if row[1] in potential_loss:
+                blocked.setdefault(UUID(row[0]), {})[UUID(row[1])] = (
+                    "recovery_unverified"
+                )
+            elif row[2] != "applied":
+                blocked.setdefault(UUID(row[0]), {})[UUID(row[1])] = row[2]
         return [
             BlockedMutation(
                 mutation_id,
@@ -954,6 +974,7 @@ class SQLiteStore:
         failures = self._failure_roots(items)
         dependencies: dict[UUID, dict[str, set[UUID]]] = {}
         prerequisite_statuses: dict[UUID, dict[UUID, str]] = {}
+        potential_loss = set(self.recovery_potential_data_loss)
         for row in self.db.execute(
             "SELECT d.mutation_id, d.depends_on, d.kind, p.status "
             "FROM outbox_dependencies d "
@@ -963,7 +984,11 @@ class SQLiteStore:
             dependencies.setdefault(
                 mutation_id, {"explicit": set(), "inferred": set()}
             )[row[2]].add(prerequisite)
-            if row[3] != "applied":
+            if row[1] in potential_loss:
+                prerequisite_statuses.setdefault(mutation_id, {})[prerequisite] = (
+                    "recovery_unverified"
+                )
+            elif row[3] != "applied":
                 prerequisite_statuses.setdefault(mutation_id, {})[prerequisite] = row[3]
         result = []
         for row in self.db.execute(
@@ -1076,14 +1101,20 @@ class SQLiteStore:
         self, mutation_id: UUID, source: str, target: str, error: str | None
     ) -> None:
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
-                "SELECT status FROM outbox WHERE mutation_id=?", (str(mutation_id),)
+                "SELECT status, recovery_held FROM outbox WHERE mutation_id=?",
+                (str(mutation_id),),
             ).fetchone()
             if row is None:
                 raise ValueError(f"Unknown mutation {mutation_id}")
             if row["status"] != source:
                 raise ValueError(
                     f"Mutation {mutation_id} is {row['status']}, not {source}"
+                )
+            if target == "pending" and row["recovery_held"]:
+                raise ValueError(
+                    "A recovery-held mutation cannot be released for replay"
                 )
             self.db.execute(
                 "UPDATE outbox SET status=?, last_error=? WHERE mutation_id=?",
@@ -1100,11 +1131,14 @@ class SQLiteStore:
         """Persist gateway results; a result also settles a quarantined item."""
         with self.db:
             for result in results:
-                self.db.execute(
-                    "UPDATE outbox SET status=?, result=? WHERE mutation_id=? "
-                    "AND status IN ('pending', 'quarantined')",
-                    (result.status, result.model_dump_json(), str(result.mutation_id)),
-                )
+                self._acknowledge_result(result)
+
+    def _acknowledge_result(self, result: MutationResult) -> None:
+        self.db.execute(
+            "UPDATE outbox SET status=?, result=? WHERE mutation_id=? "
+            "AND status IN ('pending', 'quarantined')",
+            (result.status, result.model_dump_json(), str(result.mutation_id)),
+        )
 
     @property
     def epoch(self) -> str | None:
@@ -1196,7 +1230,14 @@ class SQLiteStore:
                         ),
                     )
                 return False
-        self.acknowledge([result])
+        with self.db:
+            self._acknowledge_result(result)
+            potential_loss = set(self.recovery_potential_data_loss)
+            if str(mutation.mutation_id) in potential_loss:
+                potential_loss.remove(str(mutation.mutation_id))
+                self._set(
+                    "recovery_potential_data_loss", json.dumps(sorted(potential_loss))
+                )
         return True
 
     @property
@@ -1220,6 +1261,8 @@ class SQLiteStore:
             raise ValueError("Snapshot recovery requires a persisted recovery state")
         if descriptor.projection != projection:
             raise ValueError("Snapshot projection does not match this client")
+        if descriptor.record_count > _MAX_SNAPSHOT_RECORDS:
+            raise ValueError("Snapshot exceeds the local record limit")
         if (
             self.partition_id is not None
             and descriptor.partition_id != self.partition_id
@@ -1236,12 +1279,33 @@ class SQLiteStore:
                         0
                     ]
                 )
+                if "bytes" not in progress:
+                    progress["bytes"] = sum(
+                        len(
+                            SnapshotRecord(
+                                entity=entity,
+                                entity_id=entity_id,
+                                payload=json.loads(payload),
+                                version=version,
+                            )
+                            .model_dump_json()
+                            .encode()
+                        )
+                        for entity, entity_id, payload, version in self.db.execute(
+                            "SELECT entity, entity_id, payload, version FROM snapshot_records"
+                        )
+                    )
+                    self._set("snapshot_progress", json.dumps(progress))
+                if progress["bytes"] > _MAX_STAGED_SNAPSHOT_BYTES:
+                    raise ValueError("Snapshot exceeds the local staging byte limit")
                 return progress.get("token"), count, bool(progress.get("complete"))
             self.db.execute("DELETE FROM snapshot_records")
             self._set("snapshot_descriptor", encoded)
             self._set(
                 "snapshot_progress",
-                json.dumps({"token": None, "complete": False, "last_key": None}),
+                json.dumps(
+                    {"token": None, "complete": False, "last_key": None, "bytes": 0}
+                ),
             )
         return None, 0, False
 
@@ -1256,6 +1320,11 @@ class SQLiteStore:
             raise ValueError("Snapshot page belongs to another session")
         if progress.get("complete") or page.page_token != progress.get("token"):
             raise ValueError("Snapshot page token is not the expected token")
+        staged_bytes = progress["bytes"] + sum(
+            len(record.model_dump_json().encode()) for record in page.records
+        )
+        if staged_bytes > _MAX_STAGED_SNAPSHOT_BYTES:
+            raise ValueError("Snapshot exceeds the local staging byte limit")
         if snapshot_checksum(page.records) != page.checksum:
             raise ValueError("Snapshot page checksum does not match its records")
         last_key = tuple(progress["last_key"]) if progress.get("last_key") else None
@@ -1295,6 +1364,7 @@ class SQLiteStore:
                         "token": page.next_page_token,
                         "complete": page.next_page_token is None,
                         "last_key": last_key,
+                        "bytes": staged_bytes,
                     }
                 ),
             )
@@ -1361,17 +1431,12 @@ class SQLiteStore:
                 "INSERT INTO records SELECT entity, entity_id, payload, version "
                 "FROM snapshot_records"
             )
-            uncertain = self.db.execute(
-                "SELECT mutation_id FROM outbox WHERE status='pending' "
-                "AND dispatch_count > 0 ORDER BY position"
-            ).fetchall()
-            for row in uncertain:
-                self.db.execute(
-                    "UPDATE outbox SET status='quarantined', "
-                    "last_error='Recovery requires authoritative outcome reconciliation' "
-                    "WHERE mutation_id=?",
-                    (row[0],),
-                )
+            self.db.execute(
+                "UPDATE outbox SET status='quarantined', recovery_held=1, "
+                "last_error=? WHERE status IN ('pending', 'quarantined') "
+                "AND dispatch_count > 0 AND result IS NULL",
+                (_RECOVERY_RECONCILIATION,),
+            )
             pending = self.db.execute(
                 "SELECT mutation_id, body FROM outbox WHERE status='pending' "
                 "AND dispatch_count=0 ORDER BY position"
@@ -1390,7 +1455,7 @@ class SQLiteStore:
                     error, inferred = str(conflict), ()
                 if error:
                     self.db.execute(
-                        "UPDATE outbox SET status='quarantined', last_error=? "
+                        "UPDATE outbox SET status='quarantined', recovery_held=1, last_error=? "
                         "WHERE mutation_id=?",
                         (error, mutation_id),
                     )
@@ -1412,7 +1477,7 @@ class SQLiteStore:
                     body,
                     result_json,
                 )
-            potential_loss: list[str] = []
+            potential_loss = set(self.recovery_potential_data_loss)
             for mutation_id, body, result_json in latest.values():
                 mutation = Mutation.model_validate_json(body)
                 result = MutationResult.model_validate_json(result_json)
@@ -1426,7 +1491,7 @@ class SQLiteStore:
                         and current["version"] < result.server_version
                     )
                 ):
-                    potential_loss.append(mutation_id)
+                    potential_loss.add(mutation_id)
             self._set(
                 "recovery_potential_data_loss",
                 json.dumps(sorted(potential_loss)) if potential_loss else "",

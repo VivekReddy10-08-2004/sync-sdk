@@ -445,3 +445,97 @@ async def test_partial_publish_keeps_acknowledged_progress(gateway):
 def test_publish_failed_rejects_negative_counts():
     with pytest.raises(ValueError):
         PublishFailed(-1)
+
+
+async def test_live_kafka_relay_replays_only_unconfirmed_events(gateway):
+    broker = os.getenv("SYNC_TEST_KAFKA_URL")
+    if not broker:
+        pytest.skip("SYNC_TEST_KAFKA_URL is not configured")
+    from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+    from aiokafka.admin import AIOKafkaAdminClient, NewTopic
+
+    sync_gateway, sessions = gateway
+    topic_name = f"sync-sdk-test-{uuid4().hex}"
+    rules = EventRules(
+        dataset="kafka-test",
+        default_topic=topic_name,
+        entities={"tasks": EntityEvents(payload_fields=frozenset({"title"}))},
+    )
+    await sync_gateway.apply_mutations(
+        [
+            mutation(
+                "one",
+                "create" if i == 0 else "update",
+                title=f"value-{i}",
+                owner_email="private@example.test",
+            )
+            for i in range(3)
+        ]
+    )
+
+    class LoseSecondAcknowledgement:
+        def __init__(self, producer):
+            self.producer = producer
+            self.sent = 0
+
+        async def send_and_wait(self, *args, **kwargs):
+            result = await self.producer.send_and_wait(*args, **kwargs)
+            self.sent += 1
+            if self.sent == 2:
+                raise TimeoutError("The relay did not receive the acknowledged result")
+            return result
+
+    admin = AIOKafkaAdminClient(bootstrap_servers=broker, request_timeout_ms=5000)
+    await admin.start()
+    try:
+        await admin.create_topics(
+            [NewTopic(topic_name, num_partitions=1, replication_factor=1)]
+        )
+        checkpoints = SQLAlchemyRelayCheckpoints(sessions)
+        async with AIOKafkaProducer(
+            bootstrap_servers=broker, acks="all", request_timeout_ms=5000
+        ) as producer:
+            first = EventRelay(
+                sync_gateway,
+                KafkaPublisher(LoseSecondAcknowledgement(producer)),
+                checkpoints,
+                rules,
+            )
+            with pytest.raises(PublishFailed):
+                await first.relay_once()
+            assert await checkpoints.load("default") == 1
+
+        async with AIOKafkaProducer(
+            bootstrap_servers=broker, acks="all", request_timeout_ms=5000
+        ) as producer:
+            restarted = EventRelay(
+                sync_gateway,
+                KafkaPublisher(producer),
+                SQLAlchemyRelayCheckpoints(sessions),
+                rules,
+            )
+            assert (await restarted.relay_once()).standby
+            await first.close()
+            assert (await restarted.relay_once()).published == 2
+            assert await checkpoints.load("default") == 3
+            await restarted.close()
+
+        async with AIOKafkaConsumer(
+            topic_name,
+            bootstrap_servers=broker,
+            auto_offset_reset="earliest",
+            enable_auto_commit=False,
+            request_timeout_ms=5000,
+        ) as consumer:
+            async with asyncio.timeout(15):
+                records = [await consumer.getone() for _ in range(4)]
+        events = [json.loads(record.value) for record in records]
+        assert [event["sequence"] for event in events] == [1, 2, 2, 3]
+        assert events[1]["event_id"] == events[2]["event_id"]
+        assert len({event["event_id"] for event in events}) == 3
+        assert [event["payload"] for event in events] == [
+            {"title": f"value-{index}"} for index in (0, 1, 1, 2)
+        ]
+    finally:
+        await admin.delete_topics([topic_name])
+        await admin.close()

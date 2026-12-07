@@ -176,6 +176,25 @@ uv run pytest tests/integration/test_sql_database_adapters.py -q -s
 
 Never use a production database for this test.
 
+## Run the restore and Kafka labs
+
+Set `SYNC_TEST_POSTGRES_URL` to an isolated disposable database. Install
+`pg_dump` and `pg_restore` for that PostgreSQL version. The restore test
+replaces the test database's objects using a backup taken during the test.
+
+```sh
+SYNC_TEST_POSTGRES_RESTORE=1 uv run pytest -q tests/integration/test_postgresql_snapshots.py
+```
+
+Point `SYNC_TEST_KAFKA_URL` at a test broker that permits creating and deleting
+temporary topics. The isolated test installs the producer and consumer driver
+as a lab dependency.
+
+```sh
+SYNC_TEST_KAFKA_URL=127.0.0.1:9092 uv run --with aiokafka \
+  pytest -q tests/integration/test_event_relay.py -k live_kafka
+```
+
 ## Measured database times
 
 These numbers came from one local verification run. They show that metric

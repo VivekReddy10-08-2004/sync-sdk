@@ -1,5 +1,7 @@
 import asyncio
 import os
+import shutil
+import sys
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -7,7 +9,17 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import Column, Integer, MetaData, String, Table, func, select, update
+from sqlalchemy import (
+    Column,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    func,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -18,10 +30,13 @@ from sync_sdk import (
     SnapshotUnsupported,
     SQLiteStore,
     SyncClient,
+    SyncContext,
     snapshot_checksum,
 )
+from sync_sdk.adapters.direct import DirectTransport
 from sync_sdk.adapters.sqlalchemy import (
     processed,
+    provision_partition,
     retention_pins,
     rotate_sync_epoch,
     snapshot_records,
@@ -75,6 +90,298 @@ async def deployment():
             await connection.run_sync(metadata.drop_all)
             await connection.run_sync(sync_metadata.drop_all)
         await engine.dispose()
+
+
+@pytest.fixture
+async def tenant_deployment():
+    engine = create_async_engine(_postgres_url())
+    metadata = MetaData()
+    tasks = Table(
+        "sync_snapshot_test_tenant_tasks",
+        metadata,
+        Column("tenant_id", String(191), primary_key=True),
+        Column("id", Integer, primary_key=True),
+        Column("title", String(200), nullable=False),
+    )
+    config = SQLAlchemyConfig(partitioned=True)
+    binding = config.register_table("tasks", tasks, tenant_column="tenant_id")
+    try:
+        await config.create_tables(engine)
+        for tenant in ("a", "b"):
+            await provision_partition(
+                engine, tenant, partition_id=f"partition-{tenant}"
+            )
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        yield config.build(sessions, snapshot_projection="tasks-v1"), binding
+    finally:
+        async with engine.begin() as connection:
+            await connection.run_sync(metadata.drop_all)
+            await connection.run_sync(sync_metadata.drop_all)
+        await engine.dispose()
+
+
+async def test_postgresql_snapshot_sessions_and_tokens_are_scope_bound(
+    tenant_deployment,
+):
+    gateway, _ = tenant_deployment
+    a = SyncContext(tenant_id="a", client_id="snapshot-test")
+    b = SyncContext(tenant_id="b", client_id="snapshot-test")
+    for context in (a, b):
+        await gateway.apply_mutations(
+            [_mutation(str(i), context.tenant_id) for i in range(2)],
+            context=context,
+            layout=0,
+        )
+    first = await gateway.create_snapshot("tasks-v1", context=a, layout=0)
+    second = await gateway.create_snapshot("tasks-v1", context=b, layout=0)
+    page = await gateway.read_snapshot(first.snapshot_id, None, 1, context=a, layout=0)
+    assert page.records[0].payload == {"title": "a"}
+    assert page.next_page_token
+    with pytest.raises(RetryableError, match="unavailable"):
+        await gateway.read_snapshot(first.snapshot_id, None, context=b, layout=0)
+    with pytest.raises(ValueError, match="Invalid snapshot page token"):
+        await gateway.read_snapshot(
+            second.snapshot_id, page.next_page_token, context=b, layout=0
+        )
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_postgresql_snapshot_quota_serializes_tenant_captures(
+    tenant_deployment, monkeypatch, cancel
+):
+    gateway, binding = tenant_deployment
+    monkeypatch.setattr("sync_sdk.adapters.sqlalchemy._SNAPSHOT_MAX_ACTIVE", 1)
+    a = SyncContext(tenant_id="a", client_id="snapshot-test")
+    b = SyncContext(tenant_id="b", client_id="snapshot-test")
+    capturing = asyncio.Event()
+    release = asyncio.Event()
+    original = binding.read_rows
+
+    async def pause_first(*args, **kwargs):
+        if kwargs["tenant_id"] == "a":
+            capturing.set()
+            await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(binding, "read_rows", pause_first)
+    first = asyncio.create_task(
+        gateway.create_snapshot("tasks-v1", context=a, layout=0)
+    )
+    second = None
+    try:
+        await asyncio.wait_for(capturing.wait(), 5)
+        second = asyncio.create_task(
+            gateway.create_snapshot("tasks-v1", context=b, layout=0)
+        )
+        async with asyncio.timeout(5), gateway.store.session_factory() as session:
+            while not await session.scalar(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                    "WHERE relation='sync_snapshot_sessions'::regclass "
+                    "AND mode='ShareRowExclusiveLock' AND NOT granted)"
+                )
+            ):
+                assert not second.done(), (
+                    "The second capture did not wait for the quota lock"
+                )
+                await asyncio.sleep(0.01)
+        if cancel:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert (await asyncio.wait_for(second, 5)).partition_id == "partition-b"
+        else:
+            release.set()
+            assert (await asyncio.wait_for(first, 5)).partition_id == "partition-a"
+            with pytest.raises(RetryableError, match="session limit"):
+                await asyncio.wait_for(second, 5)
+        growth = await gateway.store.storage_growth()
+        assert growth["snapshot_sessions"] == growth["retention_pins"] == 1
+    finally:
+        first.cancel()
+        if second is not None:
+            second.cancel()
+            await asyncio.gather(second, return_exceptions=True)
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.skipif(
+    os.getenv("SYNC_TEST_POSTGRES_RESTORE") != "1",
+    reason="physical restore requires explicit opt-in and an isolated PostgreSQL test database",
+)
+async def test_postgresql_physical_restore_preserves_outbox(deployment, tmp_path):
+    if not (shutil.which("pg_dump") and shutil.which("pg_restore")):
+        pytest.fail("Install pg_dump and pg_restore for the physical restore rehearsal")
+    engine, sessions, config, _, _ = deployment
+    gateway = config.build(sessions, snapshot_projection="tasks-v1")
+    backup = tmp_path / "backup.dump"
+    url = engine.url
+    env = {
+        **os.environ,
+        "PGHOST": url.host or "",
+        "PGPORT": str(url.port or 5432),
+        "PGUSER": url.username or "",
+        "PGPASSWORD": url.password or "",
+        "PGDATABASE": url.database or "",
+    }
+
+    async def postgres_tool(*args):
+        process = await asyncio.create_subprocess_exec(*args, env=env)
+        assert await asyncio.wait_for(process.wait(), 30) == 0
+
+    app = FastAPI()
+    app.include_router(create_sync_router(lambda: gateway))
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as http:
+        with SQLiteStore(tmp_path / "device.db", client_id="device") as store:
+            client = SyncClient(store, http)
+            client.enqueue(
+                entity="tasks",
+                entity_id="1",
+                operation="create",
+                payload={"title": "survives"},
+            )
+            await client.sync_once()
+            await postgres_tool("pg_dump", "--format=custom", "--file", str(backup))
+
+            lost = client.enqueue(
+                entity="tasks",
+                entity_id="2",
+                operation="create",
+                payload={"title": "lost"},
+            )
+            await client.sync_once()
+            pending = client.enqueue(
+                entity="tasks",
+                entity_id="3",
+                operation="create",
+                payload={"title": "pending"},
+            )
+            uncertain = client.enqueue(
+                entity="tasks",
+                entity_id="4",
+                operation="create",
+                payload={"title": "uncertain"},
+            )
+            store.mark_dispatched([uncertain.mutation_id])
+
+            await engine.dispose()
+            await postgres_tool(
+                "pg_restore",
+                "--clean",
+                "--if-exists",
+                "--exit-on-error",
+                "--dbname",
+                env["PGDATABASE"],
+                str(backup),
+            )
+            await rotate_sync_epoch(engine)
+
+            with pytest.raises(RecoveryRequired):
+                await client.sync_once()
+            await client.recover(projection="tasks-v1")
+            assert store.get_record("tasks", "1")["payload"] == {"title": "survives"}
+            assert store.get_record("tasks", "2") is None
+            assert store.recovery_potential_data_loss == (str(lost.mutation_id),)
+            assert [item.mutation_id for item in store.pending(10)] == [
+                pending.mutation_id
+            ]
+            assert (await client.sync_once()).pushed == 1
+            assert store.get_record("tasks", "3")["payload"] == {"title": "pending"}
+            assert store.get_record("tasks", "4") is None
+
+
+@pytest.mark.parametrize("boundary", ["page", "before_promotion", "after_promotion"])
+async def test_postgresql_recovery_survives_client_process_exit(
+    deployment, tmp_path, boundary
+):
+    engine, sessions, config, _, _ = deployment
+    gateway = config.build(sessions, snapshot_projection="tasks-v1")
+    await gateway.apply_mutations([_mutation("1", "old")])
+    device = tmp_path / "device.db"
+    with SQLiteStore(device, client_id="device") as store:
+        await SyncClient(store, transport=DirectTransport(gateway)).sync_once()
+
+    await rotate_sync_epoch(engine)
+    await gateway.apply_mutations([_mutation("2", "new")])
+    with (
+        SQLiteStore(device, client_id="device") as store,
+        pytest.raises(RecoveryRequired),
+    ):
+        await SyncClient(store, transport=DirectTransport(gateway)).sync_once()
+
+    script = """
+import asyncio
+import os
+import sys
+from sqlalchemy import Column, Integer, MetaData, String, Table
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sync_sdk import SQLiteStore, SyncClient
+from sync_sdk.adapters.direct import DirectTransport
+from sync_sdk.adapters.sqlalchemy_config import SQLAlchemyConfig
+
+apply_page = SQLiteStore.apply_snapshot_page
+promote = SQLiteStore.promote_snapshot
+
+def interrupted_page(self, page):
+    apply_page(self, page)
+    if sys.argv[2] == "page":
+        os._exit(23)
+
+def interrupted_promotion(self, descriptor):
+    if sys.argv[2] == "before_promotion":
+        # Interrupt the SQLite transaction after it replaced the rows.
+        original = self._set
+        def interrupt(key, value):
+            if key == "epoch":
+                os._exit(23)
+            original(key, value)
+        self._set = interrupt
+    promote(self, descriptor)
+    os._exit(23)
+
+SQLiteStore.apply_snapshot_page = interrupted_page
+SQLiteStore.promote_snapshot = interrupted_promotion
+
+async def run():
+    engine = create_async_engine(os.environ["SYNC_TEST_POSTGRES_URL"])
+    tasks = Table(
+        "sync_snapshot_test_tasks", MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("title", String(200), nullable=False),
+    )
+    config = SQLAlchemyConfig()
+    config.register_table("tasks", tasks)
+    gateway = config.build(async_sessionmaker(engine), snapshot_projection="tasks-v1")
+    with SQLiteStore(sys.argv[1], client_id="device") as store:
+        await SyncClient(store, transport=DirectTransport(gateway)).recover(
+            projection="tasks-v1", page_size=1
+        )
+
+asyncio.run(run())
+"""
+    worker = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, str(device), boundary
+    )
+    try:
+        assert await asyncio.wait_for(worker.wait(), 20) == 23
+    finally:
+        if worker.returncode is None:
+            worker.kill()
+            await worker.wait()
+
+    with SQLiteStore(device, client_id="device") as store:
+        client = SyncClient(store, transport=DirectTransport(gateway))
+        if boundary == "after_promotion":
+            assert store.recovery_state is None
+        else:
+            assert store.recovery_state is not None
+            assert store.cursor == 1 and store.get_record("tasks", "2") is None
+            await client.recover(projection="tasks-v1", page_size=1)
+        assert store.cursor == 2 and store.recovery_state is None
+        assert store.get_record("tasks", "1")["payload"] == {"title": "old"}
+        assert store.get_record("tasks", "2")["payload"] == {"title": "new"}
 
 
 async def test_postgresql_snapshot_is_durable_immutable_and_pinned(deployment):

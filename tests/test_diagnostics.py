@@ -423,6 +423,24 @@ async def test_recovery_required_maps_to_the_history_playbook():
 
 
 @pytest.mark.parametrize(
+    ("exception", "playbook"),
+    [("history_expired", "history-expired"), ("unsupported", "snapshot-unavailable")],
+)
+async def test_recovery_playbooks_use_typed_evidence(exception, playbook):
+    from sync_sdk import RecoveryRequired, SnapshotUnsupported
+
+    error = (
+        SnapshotUnsupported()
+        if exception == "unsupported"
+        else RecoveryRequired(exception)
+    )
+    incident = capture_incident(raised(error), stage="client.recover")
+    report = await Investigator().investigate(incident)
+    assert report.playbook_id == playbook
+    assert "restored" not in report.summary
+
+
+@pytest.mark.parametrize(
     "message",
     [
         "(sqlite3.OperationalError) no such column: sync_clock.epoch",
@@ -458,7 +476,10 @@ def overload(reason="overloaded", attempts=None):
             unknown_incident("canceling statement due to lock timeout"),
             ["partition-lock-timeout"],
         ),
-        (unknown_incident("Lock wait timeout exceeded; try restarting"), ["partition-lock-timeout"]),
+        (
+            unknown_incident("Lock wait timeout exceeded; try restarting"),
+            ["partition-lock-timeout"],
+        ),
     ],
 )
 async def test_reconnection_playbooks_report_every_match(incident, expected):

@@ -41,8 +41,9 @@ Before any server history is removed:
 A request below the boundary must return a typed history-expired recovery error.
 The client then follows the hybrid-recovery contract: stage a consistent
 snapshot, classify pending mutations, reconcile uncertain transmissions, and
-promote the recovered replica atomically. This error and pruning mechanism are
-not active in the current milestone.
+promote the recovered replica atomically. `SyncGateway` enforces a floor
+reported by an adapter on pull and when reported by its write transaction.
+The shipped stores provide no operator API for advancing a floor or pruning.
 
 ## Current diagnostics
 
@@ -53,8 +54,9 @@ processed mutations, and relay checkpoints. These methods expose counts only;
 they never include mutation payloads and never delete records.
 
 Operators should alert on sustained growth and capacity, but must not use these
-counters as authorization to delete history. Snapshot recovery, replay-boundary
-enforcement, and safe compaction are a subsequent milestone.
+counters as authorization to delete history. PostgreSQL snapshot recovery
+and protocol enforcement are available. Safe compaction still requires
+fencing incompatible readers and coordinating every durable relay checkpoint.
 
 ## Monitoring and capacity runbook
 

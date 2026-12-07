@@ -28,7 +28,7 @@ duplicate a write, discard data, or choose between conflicting versions.
 | Pending mutation was never transmitted (`dispatch_count == 0`) | Preserve it, validate it against the recovered schema and snapshot, rebuild its dependencies, and resume it when eligible. Invalid or conflicting mutations remain visible for resolution. | Yes, when validation succeeds |
 | Mutation was transmitted but has no authoritative result (`dispatch_count > 0`) | Query authoritative mutation status when available. Keep an unresolved mutation paused; do not replay it merely because it is absent from the restored database. | No, unless the server proves the outcome |
 | Local and snapshot record versions conflict | Apply an explicitly configured deterministic conflict policy. If the policy rejects the mutation or cannot decide, keep it for application resolution. | Policy-dependent |
-| A locally acknowledged write is missing from the restored database | Report potential server-side data loss with the mutation ID and retained result. Do not silently replay or discard it. | No |
+| A locally acknowledged write is missing from the restored database | Preserve the result, report potential data loss, and block work that depends on the suspect acknowledgement. | No |
 | Snapshot download is interrupted | Retain the old replica and recovery marker. Resume a matching snapshot session if the server supports it; otherwise discard only the incomplete staging data and restart. | Yes |
 
 The default is fail closed. “Not found after restoration” is not proof that a
@@ -45,6 +45,16 @@ restart, are shared idempotently within their scope, and expire after a bounded
 TTL. Closing a session is advisory because another recovering client may be
 using the same immutable artifact; expired sessions, rows, and pins are removed
 lazily by later snapshot operations.
+
+The session quota serializes captures across PostgreSQL partitions. Continuation
+tokens belong to their issuing sessions. Keep gateway binaries on one version
+and allow older sessions to expire before retrying a recovery started with a
+numeric token.
+
+SQLite staging accepts up to 100,000 records and 64 MiB of serialized records.
+Recovery holds survive restart and reject ordinary queue release. Once
+promotion succeeds, `SyncClient.reconcile_uncertain()` can settle transmitted
+mutations using matching authoritative history and locally verified effects.
 
 This support assumes registered application rows are changed through the
 gateway, or that outside writers are quiesced during capture. A row without
