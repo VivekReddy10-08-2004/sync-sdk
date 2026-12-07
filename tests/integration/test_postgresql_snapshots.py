@@ -3,19 +3,33 @@ import os
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Column, Integer, MetaData, String, Table, func, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from sync_sdk import Mutation, RetryableError, SnapshotUnsupported, snapshot_checksum
+from sync_sdk import (
+    Mutation,
+    RecoveryRequired,
+    RetryableError,
+    SnapshotUnsupported,
+    SQLiteStore,
+    SyncClient,
+    snapshot_checksum,
+)
 from sync_sdk.adapters.sqlalchemy import (
+    processed,
     retention_pins,
+    rotate_sync_epoch,
     snapshot_records,
     snapshot_sessions,
     sync_metadata,
 )
 from sync_sdk.adapters.sqlalchemy_config import SQLAlchemyConfig
+from sync_sdk.integrations.fastapi import create_sync_router
 
 
 def _postgres_url() -> str:
@@ -188,3 +202,105 @@ async def test_postgresql_snapshot_fails_closed_for_unversioned_rows(deployment)
         await session.execute(tasks.insert().values(id=99, title="outside gateway"))
     with pytest.raises(SnapshotUnsupported):
         await gateway.create_snapshot("tasks-v1")
+
+
+async def test_postgresql_epoch_recovery_completes_over_http(deployment, tmp_path):
+    engine, _, config, _, _ = deployment
+    gateway = config.build(
+        async_sessionmaker(engine, expire_on_commit=False),
+        snapshot_projection="tasks-v1",
+    )
+    app = FastAPI()
+    app.include_router(create_sync_router(lambda: gateway))
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as http:
+        with SQLiteStore(tmp_path / "device.db", client_id="device") as store:
+            client = SyncClient(store, http, batch_size=1)
+            client.enqueue(
+                entity="tasks",
+                entity_id="1",
+                operation="create",
+                payload={"title": "before restore"},
+            )
+            await client.sync_once()
+            previous_epoch = store.epoch
+
+            await rotate_sync_epoch(engine)
+            with pytest.raises(RecoveryRequired, match="epoch"):
+                await client.sync_once()
+            assert store.recovery_state is not None
+            assert store.epoch == previous_epoch
+
+            descriptor = await client.recover(projection="tasks-v1", page_size=1)
+            assert store.recovery_state is None
+            assert (store.epoch, store.cursor) == (
+                descriptor.epoch,
+                descriptor.high_water,
+            )
+            assert store.get_record("tasks", "1") == {
+                "payload": {"title": "before restore"},
+                "version": 1,
+            }
+
+            client.enqueue(
+                entity="tasks",
+                entity_id="2",
+                operation="create",
+                payload={"title": "after recovery"},
+            )
+            report = await client.sync_once()
+            assert report.pushed == report.pulled == 1
+            assert store.get_record("tasks", "2")["version"] == 1
+
+
+class _LoseFirstMutationResponse(httpx.AsyncBaseTransport):
+    def __init__(self, app: FastAPI):
+        self.transport = ASGITransport(app=app)
+        self.lost = False
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await self.transport.handle_async_request(request)
+        if (
+            not self.lost
+            and request.method == "POST"
+            and request.url.path.endswith("/mutations")
+        ):
+            self.lost = True
+            await response.aread()
+            raise httpx.ReadTimeout("response lost after commit", request=request)
+        return response
+
+    async def aclose(self) -> None:
+        await self.transport.aclose()
+
+
+async def test_postgresql_lost_http_response_replays_one_effect(deployment, tmp_path):
+    _, sessions, config, _, tasks = deployment
+    gateway = config.build(sessions)
+    app = FastAPI()
+    app.include_router(create_sync_router(lambda: gateway))
+    path = tmp_path / "device.db"
+    async with AsyncClient(
+        transport=_LoseFirstMutationResponse(app), base_url="http://test"
+    ) as http:
+        with SQLiteStore(path, client_id="device") as store:
+            client = SyncClient(store, http, clock=lambda: 0, jitter=lambda: 0)
+            mutation = client.enqueue(
+                entity="tasks",
+                entity_id="1",
+                operation="create",
+                payload={"title": "once"},
+            )
+            assert (await client.sync_once()).retry_at is not None
+            assert store.pending(1)[0].mutation_id == mutation.mutation_id
+
+        with SQLiteStore(path, client_id="device") as store:
+            await SyncClient(store, http, clock=lambda: 100).sync_once()
+            assert not store.pending(1)
+            assert store.results()[0].mutation_id == mutation.mutation_id
+
+    async with sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(tasks)) == 1
+        assert await session.scalar(select(func.count()).select_from(processed)) == 1
+    assert len((await gateway.get_changes(0)).changes) == 1
