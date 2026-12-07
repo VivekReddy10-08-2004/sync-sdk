@@ -334,6 +334,10 @@ labels. See the
 [observability guide](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/observability.md)
 for metrics, traces, SigNoz setup, and alert suggestions.
 
+Native [diagnostic playbooks](docs/diagnostics.md) can explain failures locally.
+The [optional AI diagnostics add-on](docs/sync-sdk-ai-diagnostics-orchestration.md)
+runs a read-only LangChain investigator as a separate service.
+
 ## Test and develop
 
 Run the normal suite:

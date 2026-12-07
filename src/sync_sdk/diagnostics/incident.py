@@ -3,10 +3,12 @@
 import hashlib
 import re
 import traceback
+from collections import deque
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from functools import cache
 from importlib import metadata
+from itertools import islice
 from pathlib import PurePath
 from typing import Literal
 from uuid import uuid4
@@ -19,6 +21,7 @@ TransactionOutcome = Literal["committed", "rolled_back", "unknown", "not_applica
 FactValue = str | int | float | bool
 
 _MAX_FRAMES = 30
+_MAX_FACTS = 32
 
 
 @cache
@@ -126,16 +129,18 @@ def _error_code(error: BaseException) -> str | None:
 
 def _frames(error: BaseException, *, include_host_frames: bool) -> list[StackFrame]:
     frames: list[StackFrame] = []
-    for summary in traceback.extract_tb(error.__traceback__)[-_MAX_FRAMES:]:
-        parts = PurePath(summary.filename).with_suffix("").parts
+    for frame, lineno in deque(
+        traceback.walk_tb(error.__traceback__), maxlen=_MAX_FRAMES
+    ):
+        parts = PurePath(frame.f_code.co_filename).with_suffix("").parts
         if "sync_sdk" in parts:
             module = ".".join(parts[len(parts) - parts[::-1].index("sync_sdk") - 1 :])
             frames.append(
-                StackFrame(module=module, function=summary.name, line=summary.lineno)
+                StackFrame(module=module, function=frame.f_code.co_name, line=lineno)
             )
         elif include_host_frames:
             frames.append(
-                StackFrame(module="<host>", function=summary.name, line=summary.lineno)
+                StackFrame(module="<host>", function=frame.f_code.co_name, line=lineno)
             )
     return frames
 
@@ -192,15 +197,20 @@ def capture_incident(
     """
     sanitizer = sanitizer or Sanitizer()
     clean_facts: dict[str, FactValue] = {}
-    for name, value in (facts or {}).items():
-        clean_facts[name] = sanitizer.clean(value) if isinstance(value, str) else value
+    for name, value in islice((facts or {}).items(), _MAX_FACTS):
+        clean_facts[sanitizer.clean(name)] = (
+            sanitizer.clean(value) if isinstance(value, str) else value
+        )
+    code = _error_code(error)
     incident = Incident(
-        stage=stage,
-        component=component,
-        correlation_id=correlation_id,
+        stage=sanitizer.clean(stage),
+        component=sanitizer.clean(component) if component is not None else None,
+        correlation_id=sanitizer.clean(correlation_id)
+        if correlation_id is not None
+        else None,
         error_type=_qualified_name(error),
         error_message=sanitizer.clean(str(error)),
-        error_code=_error_code(error),
+        error_code=sanitizer.clean(code) if code is not None else None,
         stack=_frames(error, include_host_frames=include_host_frames),
         transaction_outcome=transaction_outcome,
         retry=RetryState(attempts=retry[0], retry_at=retry[1]) if retry else None,

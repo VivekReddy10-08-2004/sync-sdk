@@ -7,7 +7,9 @@ operate (bring your own model). Reports are advice for a developer: nothing in
 this package retries, replays, writes data, edits code, or changes sync
 behavior.
 
-> Status: implemented on the `diagnostics-mvp` branch; not yet released.
+> Status: available on the development branch. See the
+> [optional LangChain service](sync-sdk-ai-diagnostics-orchestration.md) for
+> active multi-step investigation and its evidence boundaries.
 
 ## Quick start
 
@@ -28,7 +30,8 @@ async with DiagnosticDispatcher(Investigator(), show) as diagnostics:
 
 `capture_incidents` records any `Exception` raised in the block and re-raises
 it unchanged. Cancellation is not recorded. With `store=`, the incident
-includes the store's retry state, pending count, and cursor.
+includes the store's retry state, pending count, and cursor. Capture retains
+up to 30 stack frames and 32 host-supplied facts.
 
 Without a model, this already gives deterministic explanations for the
 failures listed under [Playbooks](#playbooks), and a fact-only report for
@@ -46,8 +49,8 @@ capture → sanitize → fingerprint → classify → investigate → validate �
 | Sanitize | Messages and string facts pass through `Sanitizer`. Host stack frames are omitted unless `include_host_frames=True`, and even then only function names and line numbers are kept. Payloads and source are never captured. |
 | Fingerprint | A hash of SDK release, stage, error type, code, the message with numbers and UUIDs normalized, and SDK frames. Repeats of one failure share a fingerprint. |
 | Classify | Every playbook is checked. The first match produces the report and `matched_playbooks` lists all of them. No model is called. |
-| Investigate | Without a playbook match: the evidence is sent to the model in one request. An invalid reply is retried within `max_model_calls`. |
-| Validate | The report must belong to the incident, contain no secret-like text, and cite only existing evidence IDs. Hypotheses citing unknown evidence are removed and the removal is noted. |
+| Investigate | Without a playbook match, a configured provider receives structured evidence. An invalid reply can be retried within `max_model_calls`. |
+| Validate | The report must match the incident ID and fingerprint, pass redaction checks, and cite available evidence. Model hypotheses can cite only evidence included in the prompt. A reply with no usable hypothesis falls back. |
 | Report | `observed_facts` always come from the incident. Model content is limited to hypotheses, impact, next steps, and missing evidence. |
 
 If the model is not configured, unavailable, slow, or keeps replying with
@@ -57,8 +60,9 @@ invalid output, the report has `source="fallback"`, the observed facts, and an
 When more than one playbook matches, the cause is ambiguous (overload and
 synchronized retries often appear together). Call
 `investigate(incident, investigate_ambiguous=True)` to ask the configured model
-to weigh the matching causes against the evidence. It receives the sanitized
-incident and the candidates, and its reply passes the same validation. If no
+to weigh matching causes against the evidence. On the background dispatcher,
+set `investigate_ambiguous=True` to make the same opt-in. The model receives
+structured evidence and the candidate descriptions. If no
 model is configured or it cannot answer, the first playbook's report is kept
 with an `unavailable_reason`. Nothing in this path changes sync state.
 
@@ -97,10 +101,12 @@ hypothesis as something to check.
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `max_queue` | 100 | When full, `submit()` drops the incident and counts `sync.diagnostics.incidents.dropped`. It never blocks. |
-| `dedup_seconds` | 300 | Repeats of a fingerprint inside the window are coalesced and counted in `dispatcher.suppressed`. |
+| `dedup_seconds` | 300 | Repeats of a retained fingerprint inside the window are coalesced and counted in `dispatcher.suppressed`. Zero disables coalescing. |
+| `max_fingerprints` | 1024 | Caps recent fingerprints and their associated suppression counts. The oldest entry is evicted first. |
 | `workers` | 1 | Concurrent investigations. |
 
-The report callback may be a function or a coroutine. Errors raised in
+Use one dispatcher per authorization scope and give it a report destination
+owned by that scope. The report callback may be a short function or a coroutine. Errors raised in
 investigation or in the callback are counted as `sync.diagnostics.failures` and
 suppressed; they never create another incident. `stop()` discards incidents
 still queued; call `drain()` first to finish them.
@@ -138,14 +144,31 @@ environment parsing in your application.
 | HTTPS is required. Plain HTTP is accepted only for `localhost` or a loopback IP with `allow_http_loopback=True`. | Incident data stays encrypted in transit. |
 | `base_url` may not contain credentials, a query, or a fragment. The key is read from the environment variable named in `api_key_env` at call time. | Secrets never sit in configuration or reports. |
 | Redirects are never followed. | Credentials cannot be forwarded to another host. |
-| 429, 5xx, timeouts, and connection errors are retried up to `max_retries` (default 1) within `timeout_seconds`, honoring `Retry-After`. Other statuses fail immediately. | Bounded cost; no retry storms. |
+| 429, 5xx, HTTP timeouts, and connection errors are retried up to `max_retries` (default 1) within `timeout_seconds`, honoring numeric `Retry-After`. The deadline covers all attempts. | Bounds time and attempts. |
+| Response bodies must be uncompressed and fit in 1 MiB. Completion text is capped at 64 KiB. | Bounds buffering and parsing. |
 | `json_mode=True` adds `response_format={"type": "json_object"}`. | Enable only if your server supports it. |
 | There is no fallback to any other provider. | You control where data goes. |
 
-The prompt tells the model that incident values are untrusted data, not
-instructions. That instruction is not a security boundary: the model has no
-tools, its reply is parsed as data, and validation, not the prompt, enforces
-what can reach a report.
+The provider prompt contains the exception type, stage label, recognized
+failure code, transaction outcome, retry attempts, queue depth, and selected
+host-supplied numeric observations. Where relevant it includes descriptions
+of matching playbooks. Raw exception messages, stack frames, free-form
+facts, and incident and correlation identifiers stay in the host. The
+[evidence table](sync-sdk-ai-diagnostics-orchestration.md#2-implemented-evidence-and-limits)
+lists the supported host observations.
+
+In embedded mode the model has no tools. Its reply is parsed as advisory data and checked
+against the evidence sent to it. Valid citations still require human
+judgment about whether evidence supports the conclusion.
+
+## Remote investigation
+
+Pass a `RemoteDiagnosticClient` to `Investigator(remote=...)` to send
+eligible incidents to the separately deployed diagnostics service. Enable
+`investigate_ambiguous=True` on the dispatcher to investigate multiple
+matching playbooks. The SDK verifies returned citations against the
+retrieved evidence and preserves the native playbook on failure. See the
+[service deployment and tool contracts](sync-sdk-ai-diagnostics-orchestration.md).
 
 ## Playbooks
 

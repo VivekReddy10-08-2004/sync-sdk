@@ -15,6 +15,7 @@ from .provider import (
     ModelProvider,
     OpenAICompatibleProvider,
 )
+from .remote import RemoteDiagnosticClient
 from .report import DiagnosticReport, Hypothesis, ReportRejected, validate_report
 from .sanitize import Sanitizer
 
@@ -32,6 +33,7 @@ __all__ = [
     "ModelProvider",
     "OpenAICompatibleProvider",
     "Playbook",
+    "RemoteDiagnosticClient",
     "ReportRejected",
     "Sanitizer",
     "StackFrame",

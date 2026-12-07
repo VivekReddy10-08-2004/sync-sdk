@@ -8,6 +8,7 @@ never produces another incident.
 
 import asyncio
 import inspect
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -26,8 +27,8 @@ class DiagnosticDispatcher:
     """Queue incidents, coalesce repeats, and deliver reports to a callback.
 
     Use as an async context manager, or call ``start()`` and ``stop()``.
-    Incidents with the same fingerprint within ``dedup_seconds`` are coalesced:
-    only the first is investigated.
+    Use one dispatcher per host authorization scope. Incidents with the same
+    fingerprint within ``dedup_seconds`` are coalesced while retained in the cache.
     """
 
     def __init__(
@@ -38,22 +39,32 @@ class DiagnosticDispatcher:
         max_queue: int = 100,
         workers: int = 1,
         dedup_seconds: float = 300,
+        max_fingerprints: int = 1024,
+        investigate_ambiguous: bool = False,
         telemetry: PipelineTelemetry | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
-        if max_queue < 1 or workers < 1 or dedup_seconds < 0:
+        if (
+            max_queue < 1
+            or workers < 1
+            or max_fingerprints < 1
+            or not math.isfinite(dedup_seconds)
+            or dedup_seconds < 0
+        ):
             raise ValueError("Invalid dispatcher limits")
         self.investigator = investigator
         self.on_report = on_report
         self.workers = workers
         self.dedup_seconds = dedup_seconds
+        self.max_fingerprints = max_fingerprints
+        self.investigate_ambiguous = investigate_ambiguous
         self.telemetry = safe_telemetry(telemetry)
         self.clock = clock
         self._queue: asyncio.Queue[Incident] = asyncio.Queue(max_queue)
         self._seen: dict[str, float] = {}
         self._tasks: list[asyncio.Task[None]] = []
         self.suppressed: dict[str, int] = {}
-        """Coalesced repeats per fingerprint since the dispatcher started."""
+        """Coalesced repeats for fingerprints still in the cache."""
 
     def submit(self, incident: Incident) -> bool:
         """Queue an incident; return False if it was coalesced or dropped."""
@@ -73,24 +84,27 @@ class DiagnosticDispatcher:
         except Exception:  # noqa: BLE001 -- diagnostics must not affect sync
             self.telemetry.count("sync.diagnostics.failures")
             return False
-        self._seen[incident.fingerprint] = now
-        self._expire(now)
+        if self.dedup_seconds:
+            self._seen.pop(incident.fingerprint, None)
+            self.suppressed.pop(incident.fingerprint, None)
+            if len(self._seen) == self.max_fingerprints:
+                oldest = next(iter(self._seen))
+                self._seen.pop(oldest)
+                self.suppressed.pop(oldest, None)
+            self._seen[incident.fingerprint] = now
         self.telemetry.count("sync.diagnostics.incidents.accepted")
         return True
-
-    def _expire(self, now: float) -> None:
-        if len(self._seen) > 1024:
-            self._seen = {
-                key: seen
-                for key, seen in self._seen.items()
-                if now - seen < self.dedup_seconds
-            }
 
     async def _work(self) -> None:
         while True:
             incident = await self._queue.get()
             try:
-                report = await self.investigator.investigate(incident)
+                options = (
+                    {"investigate_ambiguous": True}
+                    if self.investigate_ambiguous
+                    else {}
+                )
+                report = await self.investigator.investigate(incident, **options)
                 self.telemetry.count(
                     "sync.diagnostics.reports",
                     attributes={"sync.diagnostics.source": report.source},
@@ -117,12 +131,20 @@ class DiagnosticDispatcher:
 
     async def stop(self) -> None:
         """Cancel workers. Incidents still queued are discarded."""
-        tasks, self._tasks = self._tasks, []
+        tasks = self._tasks
         for task in tasks:
             task.cancel()
         for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
+        if self._tasks is not tasks:
+            return
+        while not self._queue.empty():
+            self._queue.get_nowait()
+            self._queue.task_done()
+        self._seen.clear()
+        self.suppressed.clear()
+        self._tasks = []
 
     async def __aenter__(self) -> Self:
         self.start()

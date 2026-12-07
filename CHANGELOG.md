@@ -37,6 +37,10 @@ versioning while allowing breaking API changes before version 1.0.
 - PostgreSQL snapshot quota serialization, session-bound continuation tokens,
   and an opt-in physical restore and Kafka qualification lab.
 - Advisory playbooks for expired history and unavailable snapshots.
+- Offline diagnostic replay evaluation for native and embedded investigation
+  paths, plus background opt-in for ambiguous cases.
+- Optional standalone LangChain investigator with authenticated read-only
+  tools, bounded execution, and SDK-side evidence validation.
 
 ### Changed
 
@@ -56,6 +60,9 @@ versioning while allowing breaking API changes before version 1.0.
 - Recovery holds cannot be released through the ordinary queue API.
   Potentially lost acknowledgements block dependent mutations, and local
   snapshot staging has explicit record and byte limits.
+- Diagnostic model prompts use an allowlist of structured evidence. The
+  dispatcher caps fingerprint memory, and provider deadlines and response
+  byte limits bound model work.
 
 ### Compatibility
 

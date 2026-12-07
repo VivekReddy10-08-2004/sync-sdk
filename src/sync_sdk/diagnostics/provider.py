@@ -6,6 +6,7 @@ the model name, and an optional key. Requires the ``http`` extra (httpx).
 
 import asyncio
 import ipaddress
+import json
 import math
 import os
 import time
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     import httpx
 
 _LOOPBACK_NAMES = {"localhost"}
+_MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 class DiagnosticUnavailable(Exception):
@@ -99,7 +101,7 @@ class OpenAICompatibleProvider:
         self._http = http
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
         if self.config.api_key_env:
             key = os.environ.get(self.config.api_key_env)
             if not key:
@@ -109,7 +111,7 @@ class OpenAICompatibleProvider:
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
-    def _body(self, messages: list[dict[str, str]]) -> dict[str, Any]:
+    def _body(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
@@ -122,51 +124,73 @@ class OpenAICompatibleProvider:
         return body
 
     async def complete(self, messages: list[dict[str, str]]) -> str:
+        message = await self.complete_message([dict(item) for item in messages])
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise DiagnosticUnavailable("Model response has no text content")
+        return content
+
+    async def complete_message(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Return a text or tool-call turn using the same BYOM transport."""
         import httpx
 
         headers = self._headers()
         body = self._body(messages)
+        if tools is not None:
+            body["tools"] = tools
+            body.pop("response_format", None)
         url = f"{self.config.base_url}/chat/completions"
         deadline = time.monotonic() + self.config.timeout_seconds
         owned = self._http is None
         http = self._http or httpx.AsyncClient()
         try:
-            attempt = 0
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise DiagnosticUnavailable("Model request timed out")
-                try:
-                    response = await http.post(
-                        url,
-                        json=body,
-                        headers=headers,
-                        timeout=remaining,
-                        follow_redirects=False,
-                    )
-                except httpx.TimeoutException:
-                    retry_after = 0.0
-                    reason = "Model request timed out"
-                except httpx.TransportError as error:
-                    retry_after = 0.0
-                    reason = f"Model endpoint unreachable ({type(error).__name__})"
-                else:
-                    if response.status_code == 200:
-                        return _completion_text(response)
-                    if response.status_code != 429 and response.status_code < 500:
-                        raise DiagnosticUnavailable(
-                            f"Model endpoint returned HTTP {response.status_code}"
-                        )
-                    retry_after = _retry_after(response)
-                    reason = f"Model endpoint returned HTTP {response.status_code}"
-                attempt += 1
-                wait = max(retry_after, 0.5 * attempt)
-                if (
-                    attempt > self.config.max_retries
-                    or time.monotonic() + wait >= deadline
-                ):
-                    raise DiagnosticUnavailable(reason)
-                await asyncio.sleep(wait)
+            async with asyncio.timeout(self.config.timeout_seconds):
+                attempt = 0
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise DiagnosticUnavailable("Model request timed out")
+                    try:
+                        async with http.stream(
+                            "POST",
+                            url,
+                            json=body,
+                            headers=headers,
+                            timeout=remaining,
+                            follow_redirects=False,
+                        ) as response:
+                            if response.status_code == 200:
+                                return await _completion_message(response)
+                            reason = (
+                                f"Model endpoint returned HTTP {response.status_code}"
+                            )
+                            if (
+                                response.status_code != 429
+                                and response.status_code < 500
+                            ):
+                                raise DiagnosticUnavailable(reason)
+                            retry_after = _retry_after(response)
+                    except httpx.TimeoutException:
+                        retry_after = 0.0
+                        reason = "Model request timed out"
+                    except httpx.TransportError as error:
+                        retry_after = 0.0
+                        reason = f"Model endpoint unreachable ({type(error).__name__})"
+                    attempt += 1
+                    wait = max(retry_after, 0.5 * attempt)
+                    if (
+                        attempt > self.config.max_retries
+                        or time.monotonic() + wait >= deadline
+                    ):
+                        raise DiagnosticUnavailable(reason)
+                    await asyncio.sleep(wait)
+        except TimeoutError:
+            raise DiagnosticUnavailable("Model request timed out") from None
         finally:
             if owned:
                 await http.aclose()
@@ -180,13 +204,29 @@ def _retry_after(response: "httpx.Response") -> float:
     return value if math.isfinite(value) and value > 0 else 0.0
 
 
-def _completion_text(response: "httpx.Response") -> str:
+async def read_response(
+    response: "httpx.Response", *, byte_limit: int, subject: str
+) -> bytearray:
+    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+        raise DiagnosticUnavailable(f"{subject} response must be uncompressed")
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > byte_limit:
+            raise DiagnosticUnavailable(f"{subject} response exceeds the byte limit")
+        body.extend(chunk)
+    return body
+
+
+async def _completion_message(response: "httpx.Response") -> dict[str, Any]:
+    body = await read_response(
+        response, byte_limit=_MAX_RESPONSE_BYTES, subject="Model"
+    )
     try:
-        content = response.json()["choices"][0]["message"]["content"]
-    except (ValueError, KeyError, IndexError, TypeError) as error:
+        message = json.loads(body)["choices"][0]["message"]
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError) as error:
         raise DiagnosticUnavailable(
             "Model response is not a chat completion"
         ) from error
-    if not isinstance(content, str) or not content.strip():
-        raise DiagnosticUnavailable("Model response has no text content")
-    return content
+    if not isinstance(message, dict):
+        raise DiagnosticUnavailable("Model response is not a chat completion")
+    return message

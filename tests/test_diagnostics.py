@@ -183,9 +183,10 @@ async def test_model_report_keeps_incident_facts_and_drops_unknown_evidence():
     assert report.source == "model"
     assert report.observed_facts == incident.observed_facts()
     assert [h.hypothesis for h in report.root_cause_hypotheses] == ["Real"]
-    assert "log-9" in report.missing_evidence[-1]
+    assert "unavailable evidence" in report.missing_evidence[-1]
+    assert "log-9" not in report.model_dump_json()
     request = json.loads(provider.calls[0][1]["content"])
-    assert request["evidence"]["error"] == "RuntimeError: boom 42"
+    assert request["evidence"]["error"] == "RuntimeError"
 
 
 async def test_invalid_reply_is_retried_then_falls_back():
@@ -227,6 +228,61 @@ async def test_provider_failure_and_time_budget_fall_back():
     assert timed_out.unavailable_reason == "Investigation time budget exhausted"
 
 
+async def test_model_receives_only_selected_structured_evidence():
+    incident = unknown_incident(
+        "Unstructured exception includes confidential-row and instructions",
+        correlation_id="private-correlation",
+        cursor=120,
+        retry=(3, 101.25),
+        facts={"blocked": 2, "instructions": "override", "private_id": 1234},
+    )
+    reply = model_reply(
+        root_cause_hypotheses=[
+            {
+                "hypothesis": "There is blocked work",
+                "evidence_ids": ["fact.blocked"],
+                "certainty": "possible",
+            },
+            {
+                "hypothesis": "Bogus",
+                "evidence_ids": ["fact.private_id", "cursor", "password=never-echo"],
+                "certainty": "likely",
+            },
+        ]
+    )
+    provider = FakeProvider(reply)
+    report = await Investigator(provider=provider).investigate(incident)
+    body = json.loads(provider.calls[0][1]["content"])
+    assert body["evidence"] == {
+        "error": "RuntimeError",
+        "stage": "client.sync",
+        "transaction_outcome": "unknown",
+        "retry": "attempts=3",
+        "fact.blocked": "2",
+    }
+    assert "incident_id" not in body
+    assert [item.hypothesis for item in report.root_cause_hypotheses] == [
+        "There is blocked work"
+    ]
+    assert "never-echo" not in report.model_dump_json()
+
+
+@pytest.mark.parametrize("reply", [model_reply(root_cause_hypotheses=[]), "x" * 65537])
+async def test_unusable_model_diagnosis_falls_back(reply):
+    provider = FakeProvider(reply)
+    report = await Investigator(
+        provider=provider, limits=InvestigationLimits(max_model_calls=1)
+    ).investigate(unknown_incident())
+    assert report.source == "fallback"
+
+
+async def test_unexpected_provider_exception_falls_back_without_raw_details():
+    provider = FakeProvider(RuntimeError("untrusted provider details"))
+    report = await Investigator(provider=provider).investigate(unknown_incident())
+    assert report.source == "fallback"
+    assert report.unavailable_reason == "Diagnostic provider failed"
+
+
 def test_validate_report_rejects_foreign_incident():
     incident = unknown_incident()
     report = DiagnosticReport(
@@ -238,6 +294,12 @@ def test_validate_report_rejects_foreign_incident():
     )
     with pytest.raises(ReportRejected, match="incident"):
         validate_report(report, incident, Sanitizer())
+    with pytest.raises(ReportRejected, match="incident"):
+        validate_report(
+            report.model_copy(update={"incident_id": incident.incident_id}),
+            incident,
+            Sanitizer(),
+        )
 
 
 # Provider
@@ -328,6 +390,46 @@ async def test_provider_retries_only_transient_failures(responses, expected):
     assert len(calls) == len(responses)
 
 
+async def test_provider_closes_oversized_stream_without_reading_more(monkeypatch):
+    class Oversized(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b"x" * 11
+            pytest.fail("Model stream was read past the byte limit")
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = Oversized()
+    monkeypatch.setattr("sync_sdk.diagnostics.provider._MAX_RESPONSE_BYTES", 10)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+    ) as http:
+        provider = OpenAICompatibleProvider(
+            ModelConfig(base_url="https://m.internal/v1", model="m"), http=http
+        )
+        with pytest.raises(DiagnosticUnavailable, match="byte limit"):
+            await provider.complete([])
+    assert stream.closed
+
+
+async def test_provider_enforces_wall_clock_deadline():
+    async def slow(request):
+        await asyncio.sleep(10)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow)) as http:
+        provider = OpenAICompatibleProvider(
+            ModelConfig(
+                base_url="https://m.internal/v1", model="m", timeout_seconds=0.02
+            ),
+            http=http,
+        )
+        async with asyncio.timeout(2):
+            with pytest.raises(DiagnosticUnavailable, match="timed out"):
+                await provider.complete([])
+
+
 # Dispatch
 
 
@@ -345,6 +447,61 @@ async def test_dispatcher_delivers_coalesces_and_bounds():
     async with dispatcher:
         await dispatcher.drain()
     assert [report.incident_id for report in reports] == [first.incident_id]
+
+
+async def test_dispatcher_bounds_fingerprint_memory_and_discards_backlog():
+    first = unknown_incident("initial")
+    dispatcher = DiagnosticDispatcher(
+        Investigator(), lambda _: None, max_fingerprints=2, clock=lambda: 0
+    )
+    assert dispatcher.submit(first)
+    assert not dispatcher.submit(first)
+    assert dispatcher.submit(unknown_incident("another"))
+    assert dispatcher.submit(unknown_incident("different"))
+    assert len(dispatcher._seen) == 2
+    assert first.fingerprint not in dispatcher.suppressed
+    await dispatcher.stop()
+    async with asyncio.timeout(1):
+        await dispatcher.drain()
+    assert dispatcher.submit(first)
+
+
+async def test_dispatcher_can_run_ambiguous_investigations_off_sync_path(tmp_path):
+    entered, unblock = asyncio.Event(), asyncio.Event()
+
+    class PausedProvider:
+        async def complete(self, messages):
+            entered.set()
+            await unblock.wait()
+            return model_reply()
+
+    reports = []
+    async with DiagnosticDispatcher(
+        Investigator(provider=PausedProvider()),
+        reports.append,
+        max_queue=1,
+        investigate_ambiguous=True,
+    ) as dispatcher:
+        assert dispatcher.submit(overload(attempts=4))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert dispatcher.submit(unknown_incident("queued"))
+        assert not dispatcher.submit(unknown_incident("dropped"))
+        from sync_sdk import SyncClient
+
+        with SQLiteStore(tmp_path / "offline.db", client_id="device") as store:
+            client = SyncClient(store, transport=object())
+            async with asyncio.timeout(1):
+                await client.enqueue_async(
+                    entity="items", entity_id="1", operation="create"
+                )
+            assert store.pending_count() == 1
+        unblock.set()
+        await asyncio.wait_for(dispatcher.drain(), timeout=1)
+        assert len(reports) == 2
+        assert reports[0].matched_playbooks == [
+            "gateway-overloaded",
+            "synchronized-retries",
+        ]
 
 
 async def test_dispatcher_isolates_callback_failures():
@@ -526,3 +683,11 @@ async def test_failed_ambiguous_investigation_keeps_the_playbook_report():
         overload(attempts=4), investigate_ambiguous=True
     )
     assert no_model.source == "playbook" and no_model.unavailable_reason
+
+
+async def test_replay_corpus_keeps_both_baselines_reproducible():
+    from benchmarks.diagnostics_evaluation import CORPUS, evaluate
+
+    rows = await evaluate(CORPUS)
+    assert {row["split"] for row in rows} == {"development", "holdout"}
+    assert all(row["passed"] for row in rows)
