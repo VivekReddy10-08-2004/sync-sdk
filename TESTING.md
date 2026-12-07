@@ -1,5 +1,8 @@
 # Testing and verification report
 
+The [qualification evidence guide](docs/qualification-evidence.md) lists the
+current local and hosted workloads, correctness checks, and raw artifacts.
+
 ## Unreleased distributed scalability verification
 
 On December 4, 2026, [GitHub Actions run 47440481839](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47440481839) ran clean PostgreSQL 16, MySQL 8.4, and MongoDB 8.0 services. The SQL job passed 42 tests with 3 expected environment/backend skips; the MongoDB job passed 7 tests without skips. The suites cover adapter contracts, tenant isolation, partition ordering, epoch rotation, change capture, primary stepdown, and independent gateway processes.

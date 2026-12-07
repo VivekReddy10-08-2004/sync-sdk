@@ -189,9 +189,14 @@ async def benchmark(
     measured = make_batches(
         warmup_count + 1, mutation_count, batch_size, contexts, hot_share
     )
-    elapsed, latencies, applied_count, failed_count, errors, retries = (
-        await apply_batches(gateway, measured, concurrency=concurrency)
-    )
+    (
+        elapsed,
+        latencies,
+        applied_count,
+        failed_count,
+        errors,
+        retries,
+    ) = await apply_batches(gateway, measured, concurrency=concurrency)
     contiguous, read, per_partition = True, 0, []
     for context, cursor in zip(contexts, cursors, strict=True):
         final_cursor, sequences = await read_feed(gateway, cursor, context)
@@ -208,9 +213,6 @@ async def benchmark(
         "per_partition_applied": per_partition,
         "passed": read == applied_count and row_count == expected_rows and contiguous,
     }
-    if not audit["passed"]:
-        raise RuntimeError(f"Post-run correctness audit failed: {audit}")
-
     return {
         "schema_version": 1,
         "measured_at": datetime.now(UTC).isoformat(),
@@ -242,6 +244,7 @@ async def benchmark(
             "batch_errors": errors,
             "warmup_batch_errors": warmup_errors,
             "transaction_retries": retries,
+            "batch_latency_samples_ms": latencies,
             "batch_latency_ms": {
                 "mean": round(statistics.mean(latencies), 3),
                 "p50": round(percentile(latencies, 0.50), 3),
@@ -432,7 +435,9 @@ async def main() -> None:
     print(rendered, end="")
     if args.output is not None:
         args.output.write_text(rendered)
-    if args.fail_on_errors and not report["results"]["benchmark_passed"]:
+    if not report["correctness_audit"]["passed"] or (
+        args.fail_on_errors and not report["results"]["benchmark_passed"]
+    ):
         raise SystemExit(2)
 
 

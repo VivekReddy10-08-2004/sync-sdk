@@ -5,12 +5,25 @@ on:
   push:
     branches: [master, "release/**"]
   workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: PostgreSQL soak duration in seconds
+        default: "1800"
+        type: string
+      soak_records:
+        description: Number of rows in the PostgreSQL recovery replica
+        default: "1000"
+        type: choice
+        options: ["1000", "10000"]
+  schedule:
+    - cron: "23 4 * * 1"
 
 permissions:
   contents: read
 
 jobs:
   live-sql:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -51,11 +64,28 @@ jobs:
       - name: Install test dependencies
         run: uv sync --locked --group dev --extra postgres --extra mysql
 
-      - name: Test SQL adapters, partitioning, and multi-process coordination
+      - name: Record SQL environment and expose container-native restore tools
+        env:
+          SYNC_PG_CONTAINER: ${{ job.services.postgres.id }}
+          SYNC_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/postgres-tools"
+          for tool in pg_dump pg_restore; do
+            install -m 0755 .github/scripts/postgres-container-tool.sh "$RUNNER_TEMP/postgres-tools/$tool"
+          done
+          echo "$RUNNER_TEMP/postgres-tools" >> "$GITHUB_PATH"
+          uv run python benchmarks/environment.py --output sql-environment.json \
+            --service "postgresql=$(docker exec "$SYNC_PG_CONTAINER" postgres --version)" \
+            --service "mysql=$(docker exec "$SYNC_MYSQL_CONTAINER" mysqld --version)" \
+            --service "docker=$(docker version --format '{{.Server.Version}}')"
+
+      - name: Test SQL adapters, including a PostgreSQL backup and restore
         env:
           SYNC_TEST_POSTGRES_URL: postgresql+asyncpg://sync:sync@127.0.0.1:5432/sync_test
           SYNC_TEST_MYSQL_URL: mysql+asyncmy://sync:sync@127.0.0.1:3306/sync_test
           SYNC_TEST_METRICS_PATH: database-adapter-metrics.json
+          SYNC_TEST_POSTGRES_RESTORE: "1"
+          SYNC_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: >-
           uv run pytest tests/integration/test_sql_database_adapters.py
           tests/integration/test_postgresql_snapshots.py
@@ -81,6 +111,10 @@ jobs:
                 --output "benchmark-postgresql-p${partitions}-r${repeat}.json"
             done
           done
+          uv run python benchmarks/sync_throughput.py \
+            --database-url "$SYNC_TEST_POSTGRES_URL" --mutations 2000 --warmup 200 --batch-size 25 \
+            --concurrency 8 --partitions 4 --hot-share 0.8 --fail-on-errors \
+            --output "benchmark-postgresql-hot-p4.json"
 
       - name: Benchmark MySQL single and four-partition throughput
         env:
@@ -100,6 +134,10 @@ jobs:
                 --output "benchmark-mysql-p${partitions}-r${repeat}.json"
             done
           done
+          uv run python benchmarks/sync_throughput.py \
+            --database-url "$SYNC_TEST_MYSQL_URL" --mutations 2000 --warmup 200 --batch-size 25 \
+            --concurrency 8 --partitions 4 --hot-share 0.8 --fail-on-errors \
+            --output "benchmark-mysql-hot-p4.json"
 
       - name: Show metric report
         if: always()
@@ -129,12 +167,15 @@ jobs:
         with:
           name: database-adapter-reports
           path: |
+            sql-environment.json
             database-adapter-metrics.json
             database-adapter-tests.xml
             benchmark-*-p*-r*.json
+            benchmark-*-hot-p4.json
           if-no-files-found: ignore
 
   live-mongodb:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -178,6 +219,12 @@ jobs:
       - name: Install test dependencies
         run: uv sync --locked --group dev --extra mongodb
 
+      - name: Record MongoDB environment
+        run: |
+          uv run python benchmarks/environment.py --output mongodb-environment.json \
+            --service "mongodb=$(docker exec sync-mongodb-27017 mongod --version | head -n 1)" \
+            --service "docker=$(docker version --format '{{.Server.Version}}')"
+
       - name: Test MongoDB adapter and multi-process coordination
         env:
           SYNC_TEST_MONGODB_URL: "mongodb://127.0.0.1:27017,127.0.0.1:27018,127.0.0.1:27019/sync_test?replicaSet=rs0"
@@ -204,6 +251,10 @@ jobs:
                 --output "benchmark-mongodb-p${partitions}-r${repeat}.json"
             done
           done
+          uv run python benchmarks/sync_throughput.py \
+            --mongodb-url "$SYNC_TEST_MONGODB_URL" --mutations 2000 --warmup 200 --batch-size 25 \
+            --concurrency 8 --partitions 4 --hot-share 0.8 --fail-on-errors \
+            --output "benchmark-mongodb-hot-p4.json"
 
       - name: Show MongoDB benchmark reports
         if: always()
@@ -225,6 +276,117 @@ jobs:
         with:
           name: mongodb-adapter-report
           path: |
+            mongodb-environment.json
             mongodb-adapter-tests.xml
             benchmark-mongodb-p*-r*.json
+            benchmark-mongodb-hot-p4.json
           if-no-files-found: ignore
+
+  live-kafka:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          version: "0.12.13"
+      - name: Start a Kafka broker and record its environment
+        run: |
+          docker run -d --name sync-kafka -p 127.0.0.1:9092:9092 apache/kafka:4.1.2
+          for attempt in $(seq 1 45); do
+            if docker exec sync-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list; then
+              break
+            fi
+            test "$attempt" -lt 45 || exit 1
+            sleep 2
+          done
+          uv run --locked --with aiokafka==0.15.0 python benchmarks/environment.py \
+            --output kafka-environment.json \
+            --service "kafka=$(docker exec sync-kafka /opt/kafka/bin/kafka-topics.sh --version)" \
+            --service "docker=$(docker version --format '{{.Server.Version}}')"
+
+      - name: Verify real broker acknowledgement loss and relay handoff
+        env:
+          SYNC_TEST_KAFKA_URL: 127.0.0.1:9092
+        run: >-
+          uv run --locked --with aiokafka==0.15.0 pytest
+          tests/integration/test_event_relay.py -q -rs --junitxml=kafka-tests.xml
+
+      - name: Capture Kafka logs
+        if: always()
+        run: docker logs sync-kafka > kafka-broker.log 2>&1 || true
+
+      - name: Save Kafka evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kafka-shared-runner-evidence
+          path: |
+            kafka-environment.json
+            kafka-tests.xml
+            kafka-broker.log
+
+  postgres-soak:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16.15-alpine
+        env:
+          POSTGRES_USER: sync
+          POSTGRES_PASSWORD: sync
+          POSTGRES_DB: sync_soak_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sync -d sync_soak_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          version: "0.12.13"
+          python-version: "3.12"
+      - name: Run sustained writes, periodic recovery and state audits
+        shell: bash
+        env:
+          SYNC_TEST_POSTGRES_URL: postgresql+asyncpg://sync:sync@127.0.0.1:5432/sync_soak_test
+          SYNC_PG_CONTAINER: ${{ job.services.postgres.id }}
+          SOAK_SECONDS: ${{ inputs.soak_seconds || '1800' }}
+          SOAK_RECORDS: ${{ inputs.soak_records || '1000' }}
+        run: |
+          mkdir -p artifacts/qualification/postgres
+          if ! [[ "$SOAK_SECONDS" =~ ^[0-9]{1,4}$ ]] || ! (( 10#$SOAK_SECONDS >= 30 && 10#$SOAK_SECONDS <= 1800 )); then
+            echo "soak_seconds must be between 30 and 1800" >&2
+            exit 2
+          fi
+          uv sync --locked --extra postgres
+          uv run --locked --extra postgres python benchmarks/environment.py \
+            --output artifacts/qualification/postgres/environment.json \
+            --service "postgresql=$(docker exec "$SYNC_PG_CONTAINER" postgres --version)" \
+            --service "docker=$(docker version --format '{{.Server.Version}}')"
+          recovery_every=$((10#$SOAK_SECONDS / 3))
+          uv run --locked --extra postgres python benchmarks/postgres_recovery.py \
+            --duration-seconds "$SOAK_SECONDS" --recovery-interval-seconds "$recovery_every" \
+            --records "$SOAK_RECORDS" --updates 100 --batch-size 25 --concurrency 4 --page-size 100 --seed 42 \
+            --output artifacts/qualification/postgres/sustained-recovery.jsonl 2>&1 \
+            | tee artifacts/qualification/postgres/sustained-recovery.log
+
+      - name: Capture PostgreSQL logs
+        if: always()
+        env:
+          SYNC_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          mkdir -p artifacts/qualification/postgres
+          docker logs "$SYNC_PG_CONTAINER" > artifacts/qualification/postgres/postgresql.log 2>&1 || true
+
+      - name: Save sustained workload evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: postgres-soak-shared-runner-evidence
+          path: artifacts/qualification/postgres/

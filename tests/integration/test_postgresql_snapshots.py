@@ -225,9 +225,14 @@ async def test_postgresql_physical_restore_preserves_outbox(deployment, tmp_path
         "PGDATABASE": url.database or "",
     }
 
-    async def postgres_tool(*args):
-        process = await asyncio.create_subprocess_exec(*args, env=env)
-        assert await asyncio.wait_for(process.wait(), 30) == 0
+    async def postgres_tool(*args, **streams):
+        process = await asyncio.create_subprocess_exec(*args, env=env, **streams)
+        try:
+            assert await asyncio.wait_for(process.wait(), 30) == 0
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
 
     app = FastAPI()
     app.include_router(create_sync_router(lambda: gateway))
@@ -243,7 +248,8 @@ async def test_postgresql_physical_restore_preserves_outbox(deployment, tmp_path
                 payload={"title": "survives"},
             )
             await client.sync_once()
-            await postgres_tool("pg_dump", "--format=custom", "--file", str(backup))
+            with backup.open("wb") as archive:
+                await postgres_tool("pg_dump", "--format=custom", stdout=archive)
 
             lost = client.enqueue(
                 entity="tasks",
@@ -267,15 +273,16 @@ async def test_postgresql_physical_restore_preserves_outbox(deployment, tmp_path
             store.mark_dispatched([uncertain.mutation_id])
 
             await engine.dispose()
-            await postgres_tool(
-                "pg_restore",
-                "--clean",
-                "--if-exists",
-                "--exit-on-error",
-                "--dbname",
-                env["PGDATABASE"],
-                str(backup),
-            )
+            with backup.open("rb") as archive:
+                await postgres_tool(
+                    "pg_restore",
+                    "--clean",
+                    "--if-exists",
+                    "--exit-on-error",
+                    "--dbname",
+                    env["PGDATABASE"],
+                    stdin=archive,
+                )
             await rotate_sync_epoch(engine)
 
             with pytest.raises(RecoveryRequired):

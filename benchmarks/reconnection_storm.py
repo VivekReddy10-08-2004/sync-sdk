@@ -100,6 +100,14 @@ async def run(variant: str, seed: int, args) -> dict[str, float]:
     await asyncio.gather(*(client(i, t) for i, t in enumerate(tenants)))
     elapsed = (loop.time() - started) / args.scale
     completed = args.clients * args.requests
+    if (
+        len(drain) != args.clients
+        or attempts - rejections != completed
+        or peak > args.max_concurrency
+    ):
+        raise RuntimeError(
+            "Reconnection simulation violated its completion or admission invariant"
+        )
     small = [drain[i] for i, t in enumerate(tenants) if t != "hot"]
     return {
         "attempts_per_request": attempts / completed,
@@ -110,6 +118,8 @@ async def run(variant: str, seed: int, args) -> dict[str, float]:
         "p99_drain_s": percentile(list(drain.values()), 0.99),
         "small_tenant_p95_drain_s": percentile(small, 0.95) if small else 0.0,
         "peak_in_flight": peak,
+        "completed_requests": completed,
+        "rejected_attempts": rejections,
     }
 
 
@@ -127,17 +137,21 @@ def summarize(runs: list[dict[str, float]]) -> dict[str, list[float]]:
 
 async def main(args) -> None:
     results: dict[str, dict] = {}
+    raw: dict[str, dict] = {}
     for scenario, spread in (("storm", 0.0), ("steady", args.steady_spread)):
         args.arrival_spread = spread
-        results[scenario] = {
-            variant: summarize(
-                [await run(variant, seed, args) for seed in range(args.seeds)]
-            )
-            for variant in VARIANTS
-        }
+        results[scenario], raw[scenario] = {}, {}
+        for variant in VARIANTS:
+            runs = [await run(variant, seed, args) for seed in range(args.seeds)]
+            results[scenario][variant] = summarize(runs)
+            raw[scenario][variant] = [
+                {"seed": seed, **run_result} for seed, run_result in enumerate(runs)
+            ]
     results["parameters"] = {
         k: v for k, v in vars(args).items() if k != "arrival_spread"
     }
+    results["raw_runs"] = raw
+    results["correctness"] = {"passed": True}
     print(json.dumps(results, indent=2))
 
 
@@ -160,4 +174,16 @@ if __name__ == "__main__":
         "--scale", type=float, default=0.02, help="real s per simulated s"
     )
     parser.add_argument("--seeds", type=int, default=5)
-    asyncio.run(main(parser.parse_args()))
+    args = parser.parse_args()
+    if not (
+        args.clients > 0
+        and args.requests > 0
+        and args.seeds > 0
+        and args.scale > 0
+        and args.max_concurrency > 0
+        and 0 <= args.hot_share <= 1
+    ):
+        parser.error(
+            "Use positive workload counts and scale, and hot-share between zero and one"
+        )
+    asyncio.run(main(args))
