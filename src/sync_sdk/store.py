@@ -434,14 +434,12 @@ class SQLiteStore:
             )
             self._schema_versions[name] = version
 
-    def register_entity(
-        self,
-        *,
+    @staticmethod
+    def _normalize_entity_schema(
         name: str,
         foreign_keys: Mapping[str, str] | Sequence[ForeignKey],
-        version: int = 1,
-    ) -> None:
-        """Persist relationships; a higher version explicitly replaces a schema."""
+        version: int,
+    ) -> tuple[str, tuple[ForeignKey, ...], int, str]:
         if not name:
             raise ValueError("Entity name must be nonempty")
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
@@ -454,11 +452,7 @@ class SQLiteStore:
                     not field
                     or not entity
                     or not separator
-                    or target_field
-                    not in {
-                        "id",
-                        "entity_id",
-                    }
+                    or target_field not in {"id", "entity_id"}
                 ):
                     raise ValueError(
                         "Foreign keys must map a payload field to '<entity>.id'"
@@ -476,13 +470,31 @@ class SQLiteStore:
         encoded = json.dumps(
             [asdict(item) for item in normalized], sort_keys=True, separators=(",", ":")
         )
+        return name, normalized, version, encoded
+
+    def register_entities(
+        self,
+        entities: Iterable[tuple[str, Mapping[str, str] | Sequence[ForeignKey], int]],
+    ) -> None:
+        """Validate and persist a complete set of entity schemas atomically."""
+        prepared = [self._normalize_entity_schema(*entity) for entity in entities]
+        names = [name for name, _, _, _ in prepared]
+        if len(set(names)) != len(names):
+            raise ValueError("Entity names must be unique within a registration batch")
+        if not prepared:
+            return
+
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            row = self.db.execute(
-                "SELECT version, foreign_keys FROM entity_schemas WHERE name=?",
-                (name,),
-            ).fetchone()
-            if row is not None:
+            changed = []
+            for name, normalized, version, encoded in prepared:
+                row = self.db.execute(
+                    "SELECT version, foreign_keys FROM entity_schemas WHERE name=?",
+                    (name,),
+                ).fetchone()
+                if row is None:
+                    changed.append((name, version, encoded))
+                    continue
                 existing = tuple(
                     ForeignKey(
                         fields=tuple(item["fields"]),
@@ -493,20 +505,30 @@ class SQLiteStore:
                     for item in json.loads(row[1])
                 )
                 if existing == normalized and row[0] == version:
-                    self._foreign_keys[name] = normalized
-                    self._schema_versions[name] = version
-                    return
+                    continue
                 if version <= row[0]:
                     raise ValueError(
                         f"Entity {name!r} has schema version {row[0]}; "
                         "use a higher version for a migration"
                     )
-            self.db.execute(
-                "INSERT OR REPLACE INTO entity_schemas VALUES (?, ?, ?)",
-                (name, version, encoded),
+                changed.append((name, version, encoded))
+            self.db.executemany(
+                "INSERT OR REPLACE INTO entity_schemas VALUES (?, ?, ?)", changed
             )
-        self._foreign_keys[name] = normalized
-        self._schema_versions[name] = version
+
+        for name, normalized, version, _ in prepared:
+            self._foreign_keys[name] = normalized
+            self._schema_versions[name] = version
+
+    def register_entity(
+        self,
+        *,
+        name: str,
+        foreign_keys: Mapping[str, str] | Sequence[ForeignKey],
+        version: int = 1,
+    ) -> None:
+        """Persist relationships; a higher version explicitly replaces a schema."""
+        self.register_entities([(name, foreign_keys, version)])
 
     @staticmethod
     def _values(payload: Mapping, fields: Sequence[str]) -> tuple | None:

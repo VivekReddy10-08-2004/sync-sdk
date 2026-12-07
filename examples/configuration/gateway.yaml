@@ -1,0 +1,14 @@
+version: 1
+gateway:
+  adapter: sqlalchemy
+  max_concurrency: 16
+  admission_timeout: 1
+entities:
+  - name: customer
+    gateway:
+      binding: customers
+      fields: [name]
+  - name: order
+    gateway:
+      binding: orders
+      fields: [customer_id, total]

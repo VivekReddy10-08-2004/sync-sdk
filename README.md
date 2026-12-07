@@ -47,6 +47,9 @@ pip install 'offline-sync-sdk[http,fastapi,postgres,observability]'
 Python 3.12 or newer is required. The device outbox uses Python's built-in SQLite
 support. You provide the gateway database connection and credentials.
 
+Install `offline-sync-sdk[config]` to load versioned YAML and construct a
+client or gateway with host-provided bindings. See [declarative configuration](docs/configuration.md).
+
 ## Integration overview
 
 | Part | What you add |

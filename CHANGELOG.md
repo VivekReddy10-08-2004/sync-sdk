@@ -31,6 +31,9 @@ versioning while allowing breaking API changes before version 1.0.
 - Live PostgreSQL, MySQL, and MongoDB partition, epoch, and multi-process tests.
 - Crash-safe client reconciliation and opt-in durable PostgreSQL authoritative
   snapshots with bounded sessions and retention pins.
+- Optional v1 YAML configuration with strict parsing, host-owned SQLAlchemy
+  and MongoDB bindings, atomic local schema registration, and a published
+  JSON Schema.
 - PostgreSQL snapshot quota serialization, session-bound continuation tokens,
   and an opt-in physical restore and Kafka qualification lab.
 - Advisory playbooks for expired history and unavailable snapshots.
