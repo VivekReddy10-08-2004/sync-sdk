@@ -3,7 +3,7 @@ name: Database adapters
 on:
   pull_request:
   push:
-    branches: [master, "release/**"]
+    branches: [master, "release/**", "qualification/**"]
   workflow_dispatch:
     inputs:
       soak_seconds:
@@ -204,14 +204,10 @@ jobs:
             ]})'
           for attempt in $(seq 1 60); do
             docker exec sync-mongodb-27017 mongosh --quiet --port 27017 \
-              --eval 'db.hello().isWritablePrimary' | grep -q true && break
-            test "$attempt" -lt 60 || exit 1
-            sleep 1
-          done
-          for attempt in $(seq 1 60); do
-            docker exec sync-mongodb-27017 mongosh --quiet --port 27017 \
-              --eval 'rs.status().members.filter(m => m.stateStr === "SECONDARY").length' \
-              | grep -q 2 && break
+              --eval 'const states = rs.status().members.map(m => m.stateStr);
+                states.filter(s => s === "PRIMARY").length === 1 &&
+                states.filter(s => s === "SECONDARY").length === 2' \
+              | grep -qx true && break
             test "$attempt" -lt 60 || exit 1
             sleep 1
           done
@@ -270,6 +266,13 @@ jobs:
             fi
           done
 
+      - name: Capture MongoDB replica logs
+        if: always()
+        run: |
+          for port in 27017 27018 27019; do
+            docker logs "sync-mongodb-$port" > "mongodb-$port.log" 2>&1 || true
+          done
+
       - name: Save MongoDB test report
         if: always()
         uses: actions/upload-artifact@v7
@@ -278,6 +281,7 @@ jobs:
           path: |
             mongodb-environment.json
             mongodb-adapter-tests.xml
+            mongodb-*.log
             benchmark-mongodb-p*-r*.json
             benchmark-mongodb-hot-p4.json
           if-no-files-found: ignore

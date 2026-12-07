@@ -13,12 +13,12 @@ RUN uv build --wheel --no-sources \
  && rm /usr/local/bin/uv
 
 FROM python:3.12-slim
-RUN useradd --create-home --uid 10001 sync
+RUN useradd --create-home --user-group --uid 10001 syncsdk
 COPY --from=builder /usr/local /usr/local
 WORKDIR /srv
-COPY --chown=sync:sync app ./app
+COPY --chown=syncsdk:syncsdk app ./app
 # Named volumes mounted here inherit this owner; Docker would create it root-owned.
-RUN mkdir -p /var/lib/sync-client && chown sync:sync /var/lib/sync-client
-USER sync
+RUN mkdir -p /var/lib/sync-client && chown syncsdk:syncsdk /var/lib/sync-client
+USER syncsdk
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
