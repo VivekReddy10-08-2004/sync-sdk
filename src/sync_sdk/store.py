@@ -210,6 +210,12 @@ class SQLiteStore:
         self._schema_versions: dict[str, int] = {}
         try:
             self._migrate()
+            # An additive index also applies to existing stores with the current schema version.
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS outbox_unresolved_by_record "
+                "ON outbox (entity, entity_id) "
+                "WHERE status IN ('pending', 'quarantined')"
+            )
             self._load_schemas()
         except BaseException:
             self.db.close()
@@ -574,7 +580,7 @@ class SQLiteStore:
             "SELECT mutation_id, body FROM outbox WHERE entity=? AND entity_id=? "
             "AND status IN ('pending', 'quarantined') ORDER BY position",
             (entity, entity_id),
-        ).fetchall()
+        )
 
     def _forward_dependencies(self, mutation: Mutation) -> set[str]:
         inferred: set[str] = set()
@@ -585,19 +591,20 @@ class SQLiteStore:
             local = self._record_with_key(
                 relation.entity, relation.target_fields, values
             )
-            candidates = self.db.execute(
-                "SELECT mutation_id, body FROM outbox WHERE entity=? "
-                "AND status IN ('pending', 'quarantined') ORDER BY position",
-                (relation.entity,),
-            )
+            by_id = relation.target_fields in (("id",), ("entity_id",))
+            if by_id:
+                candidates = self._pending_for_record(relation.entity, values[0])
+            else:
+                candidates = self.db.execute(
+                    "SELECT mutation_id, body FROM outbox WHERE entity=? "
+                    "AND status IN ('pending', 'quarantined') ORDER BY position",
+                    (relation.entity,),
+                )
             for mutation_id, body in candidates:
                 target = Mutation.model_validate_json(body)
                 target_values = self._target_values(target, relation.target_fields)
                 same_record = local is not None and target.entity_id == local[0]
-                if target.operation == "update" and not (
-                    len(relation.target_fields) == 1
-                    and relation.target_fields[0] in {"id", "entity_id"}
-                ):
+                if target.operation == "update" and not by_id:
                     current = self.get_record(relation.entity, target.entity_id)
                     if current is not None:
                         target_values = self._values(

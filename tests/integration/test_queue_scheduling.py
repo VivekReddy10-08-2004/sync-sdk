@@ -182,6 +182,45 @@ async def test_inferred_dependency_survives_restart(tmp_path):
         assert ids(store.pending(10)) == [order.mutation_id]
 
 
+async def test_existing_store_looks_up_only_the_first_matching_parent(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "local.db"
+    parent = mutation("10", entity="customer")
+    order = mutation("50", entity="order", payload={"customer_id": 10})
+    with SQLiteStore(path, client_id="a") as store:
+        store.register_entity(
+            name="order", foreign_keys={"customer_id": "customer.entity_id"}
+        )
+        store.enqueue(mutation("other", entity="customer"))
+        store.enqueue(mutation("10", entity="other"))
+        store.enqueue(parent)
+        store.quarantine(parent.mutation_id, reason="awaiting recovery")
+        store.enqueue(mutation("10", entity="customer", operation="update"))
+        store.db.execute("DROP INDEX outbox_unresolved_by_record")
+
+    parsed = []
+    validate = Mutation.model_validate_json
+
+    def record_validation(cls, body):
+        item = validate(body)
+        parsed.append(item.mutation_id)
+        return item
+
+    monkeypatch.setattr(Mutation, "model_validate_json", classmethod(record_validation))
+    with SQLiteStore(path, client_id="a") as store:
+        assert store.db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='outbox_unresolved_by_record'"
+        ).fetchone()
+        await store.run_async("enqueue", order, priority=100)
+        assert parsed == [parent.mutation_id]
+        diagnostic = {item.mutation_id: item for item in store.diagnostics()}[
+            order.mutation_id
+        ]
+        assert diagnostic.inferred_dependencies == frozenset({parent.mutation_id})
+        assert order.mutation_id not in ids(store.pending(10))
+
+
 async def test_schema_registry_survives_restart_and_requires_versioned_migration(
     tmp_path,
 ):
