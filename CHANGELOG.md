@@ -79,8 +79,8 @@ versioning while allowing breaking API changes before version 1.0.
 - Hardened tenant resolution, local SQLite file permissions, HTTP redirect
   handling, and diagnostic ingress. See the
   [security controls](docs/sync-sdk-security-hardening.md).
-- Snapshot recovery validates ordered unsent edits against earlier queued
-  changes to the same record. History and snapshot routes return typed
+- Snapshot recovery keeps follow-up edits available for validation after
+  earlier queued writes to the same record. History and snapshot routes return typed
   recovery and compatibility errors. SQL bindings accept valid self-references
   and honor database-enforced deferred foreign keys.
 
