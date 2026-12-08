@@ -144,6 +144,24 @@ async def test_postgresql_snapshot_sessions_and_tokens_are_scope_bound(
             second.snapshot_id, page.next_page_token, context=b, layout=0
         )
 
+    app = FastAPI()
+    app.include_router(create_sync_router(lambda: gateway, get_context=lambda: b))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway"
+    ) as http:
+        for snapshot_id in (first.snapshot_id, "absent-session"):
+            unavailable = await http.get(
+                f"/v1/sync/snapshots/{snapshot_id}", params={"layout": 0}
+            )
+            assert unavailable.status_code == 503
+            assert unavailable.json() == {"detail": {"code": "retryable_error"}}
+        invalid = await http.get(
+            f"/v1/sync/snapshots/{second.snapshot_id}",
+            params={"layout": 0, "token": page.next_page_token},
+        )
+        assert invalid.status_code == 422
+        assert page.next_page_token not in invalid.text
+
 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_postgresql_snapshot_quota_serializes_tenant_captures(

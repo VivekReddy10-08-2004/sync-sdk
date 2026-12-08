@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import sys
 import time
@@ -74,7 +75,9 @@ class StorageOwnershipError(RuntimeError):
 class _StoreOwnership:
     def __init__(self, database_path: Path):
         self.path = Path(f"{database_path}.owner.lock")
-        self.file = self.path.open("a+b")
+        self.file = os.fdopen(
+            os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "a+b"
+        )
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -169,7 +172,21 @@ class SQLiteStore:
             else str(persistent_path or raw_path)
         )
         self._connect_uri = raw_path == ":memory:" or shared_memory
-        self.db = sqlite3.connect(self._connect_path, uri=self._connect_uri)
+        try:
+            if persistent_path is not None:
+                try:
+                    fd = os.open(
+                        persistent_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                    )
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(fd)
+            self.db = sqlite3.connect(self._connect_path, uri=self._connect_uri)
+        except BaseException:
+            if self._ownership is not None:
+                self._ownership.close()
+            raise
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")

@@ -317,8 +317,9 @@ def test_model_config_enforces_transport_security():
         ("ftp://models.internal", False),
         ("https://models.internal/v1?key=1", False),
     ]:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as failure:
             ModelConfig(base_url=url, model="m", allow_http_loopback=loopback)
+        assert url not in str(failure.value)
 
 
 async def test_provider_request_shape_and_auth(monkeypatch):

@@ -1,7 +1,11 @@
 from datetime import UTC, datetime
 from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi import FastAPI
+
+from sync_sdk.integrations.fastapi import create_sync_router
 
 pytestmark = pytest.mark.asyncio
 
@@ -25,6 +29,58 @@ def make_mutation(
         "base_version": base_version,
         "created_at": datetime.now(UTC).isoformat(),
     }
+
+
+async def test_configured_sync_context_fails_closed_on_all_routes():
+    app = FastAPI()
+    app.include_router(create_sync_router(lambda: object(), get_context=lambda: None))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway"
+    ) as http:
+        responses = [
+            await http.get("/v1/sync/changes"),
+            await http.post("/v1/sync/mutations", json=[make_mutation()]),
+            await http.post(
+                "/v1/sync/mutation-history",
+                json={
+                    "mutation_id": str(uuid4()),
+                    "client_id": "client",
+                    "fingerprint_version": 1,
+                    "fingerprint": "0" * 64,
+                },
+            ),
+            await http.post("/v1/sync/snapshots", json={"projection": "tasks"}),
+            await http.get("/v1/sync/snapshots/session"),
+            await http.delete("/v1/sync/snapshots/session"),
+        ]
+    assert [response.status_code for response in responses] == [401] * 6
+
+
+async def test_request_validation_omits_raw_input(client):
+    body = make_mutation(operation="private-input-example")
+    response = await client.post("/v1/sync/mutations", json=[body])
+    assert response.status_code == 422
+    assert "private-input-example" not in response.text
+    assert (await client.get("/v1/sync/changes")).json()["changes"] == []
+
+
+async def test_chunked_request_limit_checks_actual_bytes():
+    app = FastAPI()
+    app.include_router(create_sync_router(lambda: object(), max_request_bytes=8))
+
+    async def chunks():
+        yield b" " * 5
+        yield b" " * 5
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway"
+    ) as http:
+        response = await http.post("/v1/sync/mutations", content=chunks())
+        assert response.status_code == 413
+        response = await http.post(
+            "/v1/sync/mutations", headers={"Content-Length": "-1"}, content=b"[]"
+        )
+        assert response.status_code == 400
 
 
 async def test_create_mutation_is_applied(client):

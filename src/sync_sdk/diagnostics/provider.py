@@ -13,7 +13,7 @@ import time
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 if TYPE_CHECKING:
     import httpx
@@ -38,6 +38,8 @@ class ModelProvider(Protocol):
 
 class ModelConfig(BaseModel):
     """Connection settings for a developer-operated inference endpoint."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     base_url: str
     """Base URL including any version prefix, for example ``https://host/v1``."""

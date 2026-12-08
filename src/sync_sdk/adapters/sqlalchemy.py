@@ -75,6 +75,7 @@ from ..models import (
 )
 from ..ports import (
     FeedHead,
+    InvalidSnapshotPageToken,
     MutationHistoryEntry,
     MutationIdentity,
     MutationRejected,
@@ -1750,10 +1751,10 @@ class SQLAlchemyStore:
                     or not ordinal.isdigit()
                     or len(ordinal) > len(str(_SNAPSHOT_MAX_ROWS))
                 ):
-                    raise ValueError("Invalid snapshot page token")
+                    raise InvalidSnapshotPageToken("Invalid snapshot page token")
                 start = int(ordinal)
             if start < 0 or start > int(row.record_count):
-                raise ValueError("Invalid snapshot page token")
+                raise InvalidSnapshotPageToken("Invalid snapshot page token")
             result = (
                 await session.execute(
                     select(snapshot_records)

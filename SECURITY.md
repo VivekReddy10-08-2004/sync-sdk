@@ -18,6 +18,31 @@ and disclosure.
 
 ## Application responsibilities
 
-The host application owns authentication, authorization, tenant isolation,
-database credentials, TLS termination, schema migrations, backups, and retention.
-The SDK's FastAPI routes do not provide those controls automatically.
+The host owns identity verification, business authorization, credential rotation,
+TLS termination, migrations, backups, and infrastructure rate limits. The
+reference gateway and Compose deployment are for trusted development access.
+
+For remote single-scope use, authenticate and authorize the entire sync router
+through host middleware or router dependencies. For a partitioned gateway, use
+`create_sync_router(..., get_context=...)` to derive a trusted `SyncContext`
+from the host's verified identity. A context grants access to the full scoped
+feed and configured snapshot projection. Give callers a scope whose read
+permissions cover that data. Keep partition feeds and relay credentials inside
+trusted infrastructure, with least-privilege database roles and broker ACLs.
+
+Configure the final HTTPS gateway URL and use a certificate-verifying HTTP
+client. Plain HTTP is suitable for trusted development or in-process testing.
+Keep query strings, request bodies, credentials and authorization headers out
+of proxy access logs, application logs, and telemetry.
+
+Use a private, host-owned directory for SQLite files, WAL and SHM files, and
+backups. New SDK database and ownership files use restrictive POSIX modes.
+Review permissions on existing files and apply device storage encryption where
+required. The ordinary SQLite database stores plaintext.
+
+Provide the optional diagnostics add-on with scoped credentials, trusted
+model endpoints and read-only evidence bindings. Use a host egress policy
+for approved destinations, including any private BYOM endpoint. Keep secrets in
+host configuration and use environment-variable references in YAML. See the
+[hardening review](docs/sync-sdk-security-hardening.md) for enforced controls
+and qualification scope.

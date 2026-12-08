@@ -7,6 +7,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..compatibility import SchemaCompatibilityError
 from ..gateway import MAX_MUTATIONS_PER_BATCH
 from ..models import (
+    MUTATION_FINGERPRINT_VERSION,
     ChangeBatch,
     Mutation,
     MutationHistory,
@@ -30,6 +32,7 @@ from ..operations import (
     check_startup,
 )
 from ..ports import (
+    InvalidSnapshotPageToken,
     MutationIdentityConflict,
     PartitioningRequired,
     RecoveryRequired,
@@ -67,7 +70,9 @@ class _MutationHistoryRequest(BaseModel):
 
     mutation_id: UUID
     client_id: str = Field(min_length=1, max_length=191)
-    fingerprint_version: int = Field(ge=1)
+    fingerprint_version: int = Field(
+        ge=MUTATION_FINGERPRINT_VERSION, le=MUTATION_FINGERPRINT_VERSION
+    )
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -126,8 +131,15 @@ def _limited_route(max_request_bytes: int) -> type[APIRoute]:
             handler = super().get_route_handler()
 
             async def limited(request: Request):
-                length = request.headers.get("content-length")
-                if length is not None:
+                lengths = request.headers.getlist("content-length")
+                if lengths:
+                    length = lengths[0]
+                    if (
+                        len(lengths) != 1
+                        or not length.isascii()
+                        or not length.isdigit()
+                    ):
+                        raise HTTPException(400, "Invalid Content-Length")
                     try:
                         if int(length) > max_request_bytes:
                             raise HTTPException(413, "Sync request body is too large")
@@ -146,7 +158,11 @@ def _limited_route(max_request_bytes: int) -> type[APIRoute]:
                             raise HTTPException(413, "Sync request body is too large")
                     return message
 
-                return await handler(Request(request.scope, limited_receive))
+                try:
+                    return await handler(Request(request.scope, limited_receive))
+                except RequestValidationError:
+                    # Framework validation errors can echo credential-bearing input.
+                    raise HTTPException(422, "Invalid sync request") from None
 
             return limited
 
@@ -168,7 +184,8 @@ def create_sync_router(
     detail.
 
     ``get_context`` is a FastAPI dependency that authenticates the request and
-    returns its trusted ``SyncContext``; partitioned gateways require it. Its
+    returns its trusted ``SyncContext``; a configured provider must return a
+    context. Partitioned gateways require a provider. Its
     tenant must come from authenticated state, never from client input. Both
     routes then also accept ``partition`` and ``layout``. A request outside the
     authenticated scope gets HTTP 403, and a client too old to send its
@@ -186,11 +203,18 @@ def create_sync_router(
         route_class=_limited_route(max_request_bytes),
     )
 
+    async def resolve_context(
+        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+    ) -> SyncContext | None:
+        if get_context is not None and not isinstance(context, SyncContext):
+            raise HTTPException(401, "Authentication required")
+        return context
+
     @router.post("/mutations", response_model=list[MutationResult])
     async def push(
         mutations: Annotated[list[Mutation], Field(max_length=MAX_MUTATIONS_PER_BATCH)],
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
-        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        context: Annotated[SyncContext | None, Depends(resolve_context)],
         epoch: Annotated[str | None, _EPOCH_QUERY] = None,
         cursor: Annotated[
             int | None,
@@ -225,7 +249,7 @@ def create_sync_router(
     @router.get("/changes", response_model=ChangeBatch)
     async def pull(
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
-        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        context: Annotated[SyncContext | None, Depends(resolve_context)],
         cursor: int = Query(0, ge=0),
         limit: int = Query(100, ge=1, le=1000),
         epoch: Annotated[str | None, _EPOCH_QUERY] = None,
@@ -256,7 +280,7 @@ def create_sync_router(
     async def mutation_history(
         request: _MutationHistoryRequest,
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
-        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        context: Annotated[SyncContext | None, Depends(resolve_context)],
         partition: Annotated[str | None, _PARTITION_QUERY] = None,
         layout: Annotated[int | None, _LAYOUT_QUERY] = None,
     ):
@@ -281,7 +305,7 @@ def create_sync_router(
     async def create_snapshot(
         request: _SnapshotRequest,
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
-        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        context: Annotated[SyncContext | None, Depends(resolve_context)],
         partition: Annotated[str | None, _PARTITION_QUERY] = None,
         layout: Annotated[int | None, _LAYOUT_QUERY] = None,
     ):
@@ -301,7 +325,7 @@ def create_sync_router(
     @router.get("/snapshots/{snapshot_id}", response_model=SnapshotPage)
     async def read_snapshot(
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
-        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        context: Annotated[SyncContext | None, Depends(resolve_context)],
         snapshot_id: Annotated[
             str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
         ],
@@ -314,6 +338,8 @@ def create_sync_router(
         try:
             aware: Any = gateway
             return await aware.read_snapshot(snapshot_id, token, limit, **scope)
+        except InvalidSnapshotPageToken:
+            raise HTTPException(422, "Invalid snapshot page request") from None
         except SnapshotUnsupported as error:
             raise HTTPException(501, detail=error.to_wire()) from error
         except TenantAuthorizationError as error:
@@ -326,7 +352,7 @@ def create_sync_router(
     @router.delete("/snapshots/{snapshot_id}", status_code=204)
     async def close_snapshot(
         gateway: Annotated[RemoteStore, Depends(get_gateway)],
-        context: Annotated[SyncContext | None, Depends(get_context or _no_context)],
+        context: Annotated[SyncContext | None, Depends(resolve_context)],
         snapshot_id: Annotated[
             str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
         ],

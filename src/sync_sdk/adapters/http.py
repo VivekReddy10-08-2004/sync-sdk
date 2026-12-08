@@ -107,45 +107,50 @@ class HTTPTransport:
 
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         try:
-            response = await self.client.request(method, self.prefix + path, **kwargs)
+            response = await self.client.request(
+                method, self.prefix + path, follow_redirects=False, **kwargs
+            )
             response.raise_for_status()
             return response
         except httpx.TransportError as exc:
             reason = (
                 "timeout" if isinstance(exc, httpx.TimeoutException) else "connection"
             )
-            raise RetryableError(str(exc), reason=reason) from exc
+            raise RetryableError(
+                "Sync gateway transport failed", reason=reason
+            ) from None
         except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            message = f"Sync gateway returned HTTP {status}"
             if self._error_code(exc.response) == "schema_incompatible":
                 raise SchemaCompatibilityError(
                     "The gateway metadata schema is incompatible with this client"
-                ) from exc
+                ) from None
             unsupported = self._snapshot_unsupported(exc.response)
             if unsupported is not None:
-                raise unsupported from exc
-            if exc.response.status_code == 409:
+                raise unsupported from None
+            if status == 409:
                 recovery = self._recovery(exc.response)
                 if recovery is not None:
-                    raise recovery from exc
+                    raise recovery from None
                 identity_conflict = self._identity_conflict(exc.response)
                 if identity_conflict is not None:
-                    raise identity_conflict from exc
-            if (
-                exc.response.status_code in (408, 429)
-                or exc.response.status_code >= 500
-            ):
-                if exc.response.status_code == 408:
+                    raise identity_conflict from None
+            if status in (408, 429) or status >= 500:
+                if status == 408:
                     reason = "timeout"
-                elif exc.response.status_code == 429:
+                elif status == 429:
                     reason = "rate_limit"
                 else:
                     reason = "server"
                 raise RetryableError(
-                    str(exc),
+                    message,
                     retry_after=self._retry_after(exc.response),
                     reason=reason,
-                ) from exc
-            raise
+                ) from None
+            raise httpx.HTTPStatusError(
+                message, request=exc.request, response=exc.response
+            ) from None
 
     async def push(
         self,

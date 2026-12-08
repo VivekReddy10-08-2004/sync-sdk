@@ -698,7 +698,7 @@ class SyncGateway:
             identity = entry.identity
             tenant_id = context.tenant_id if context is not None else None
             if identity.client_id != client_id or identity.tenant_id != tenant_id:
-                return MutationHistory(state="identity_conflict")
+                return MutationHistory(state="not_found_ambiguous")
             if identity.fingerprint is None or entry.epoch is None:
                 return MutationHistory(state="history_unavailable")
             if (

@@ -137,6 +137,10 @@ class SnapshotUnsupported(Exception):
         return None
 
 
+class InvalidSnapshotPageToken(ValueError):
+    """A continuation does not address a page of the requested snapshot."""
+
+
 class QueueFull(Exception):
     """The local outbox reached its admission limit; nothing was enqueued.
 

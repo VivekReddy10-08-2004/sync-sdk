@@ -1,6 +1,7 @@
 import asyncio
 import os
 import random
+import stat
 import subprocess
 import sys
 import threading
@@ -11,8 +12,62 @@ import httpx
 import pytest
 
 from sync_sdk import ChangeBatch, SQLiteStore, SyncClient
+from sync_sdk.adapters.http import HTTPTransport
+from sync_sdk.ports import RetryableError
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+async def test_sqlite_secures_new_files_and_respects_existing_modes(tmp_path):
+    path = tmp_path / "private.db"
+    old = os.umask(0)
+    try:
+        with SQLiteStore(path, client_id="a"):
+            for suffix in ("", "-wal", "-shm", ".owner.lock"):
+                assert (
+                    stat.S_IMODE((tmp_path / f"{path.name}{suffix}").stat().st_mode)
+                    == 0o600
+                )
+        path.chmod(0o640)
+        with SQLiteStore(path, client_id="a"):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    finally:
+        os.umask(old)
+
+
+@pytest.mark.parametrize(
+    "status, error_type", [(401, httpx.HTTPStatusError), (503, RetryableError)]
+)
+async def test_snapshot_http_errors_omit_query_credentials(status, error_type):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(status)),
+        base_url="https://gateway.invalid",
+    ) as http:
+        with pytest.raises(error_type) as failure:
+            await HTTPTransport(http).read_snapshot(
+                "session", "sensitive-test-value", 1
+            )
+    assert "sensitive-test-value" not in str(failure.value)
+    assert failure.value.__suppress_context__
+
+
+async def test_sync_transport_does_not_forward_requests_to_redirects():
+    destinations = []
+
+    def respond(request):
+        destinations.append(request.url.host)
+        return httpx.Response(307, headers={"Location": "https://other.invalid/"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond),
+        base_url="https://gateway.invalid",
+        follow_redirects=True,
+    ) as http:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            await HTTPTransport(http).create_snapshot("tasks")
+    assert failure.value.response.status_code == 307
+    assert destinations == ["gateway.invalid"]
 
 
 async def test_persistent_sqlite_store_has_one_process_owner(tmp_path):

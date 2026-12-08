@@ -151,6 +151,42 @@ jobs:
           name: container-images-shared-runner-evidence
           path: artifacts/qualification/images/
 
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          version: "0.12.13"
+          python-version: "3.12"
+      - name: Audit locked SDK and diagnostics dependencies
+        run: |
+          mkdir -p artifacts/qualification/dependency-audit
+          uv export --locked --all-extras --no-hashes --no-emit-project \
+            --output-file artifacts/qualification/dependency-audit/core.txt > /dev/null
+          uv export --project services/ai-diagnostics --locked --no-hashes \
+            --no-emit-project --no-emit-package offline-sync-sdk \
+            --output-file artifacts/qualification/dependency-audit/addon.txt > /dev/null
+          status=0
+          for group in core addon; do
+            if ! uvx --from pip-audit==2.9.0 pip-audit --no-deps --disable-pip \
+              --requirement "artifacts/qualification/dependency-audit/$group.txt" \
+              --format json --output "artifacts/qualification/dependency-audit/$group.json"; then
+              if test -s "artifacts/qualification/dependency-audit/$group.json"; then
+                echo "::warning::Dependency advisories require review for $group"
+              else
+                status=1
+              fi
+            fi
+          done
+          exit "$status"
+      - name: Save dependency advisory reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dependency-advisory-reports
+          path: artifacts/qualification/dependency-audit/*.json
+
   package:
     runs-on: ubuntu-latest
     steps:
