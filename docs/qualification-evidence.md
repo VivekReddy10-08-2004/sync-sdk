@@ -192,3 +192,23 @@ and its durable SQLite write.
 
 Local samples and environment metadata are in
 `artifacts/qualification/worker-notification-evidence.tar.gz`.
+
+## Dispatch claim and byte batching follow-up
+
+The subsequent local rerun used the same isolated SQLite enqueue workload
+and scripted-link dispatch scenarios, after atomic dispatch claims and
+byte-aware batching were added.
+
+| Measurement | Result |
+| --- | --- |
+| 20,000 durable enqueues | 28.54 s, 700.83 mutations/s, and seven SQL statements per mutation |
+| Idle durable commit to successful dispatch entry | 3.39 ms p50, 7.29 ms p95, and 10.76 ms p99 |
+| Local integrated correctness suite | 440 core tests passed with six adapter-specific skips, plus seven optional diagnostics service tests |
+
+These figures describe that local qualification run. The separate hosted
+30-minute PostgreSQL recovery soak recorded 180,800 committed writes.
+[Hosted soak](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47948522998/job/147080202491)
+
+Local raw samples, environment records and JUnit reports are in
+`artifacts/qualification/dispatch-correctness-evidence.tar.gz` where the local
+qualification artifacts were retained.
