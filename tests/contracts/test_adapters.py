@@ -10,7 +10,16 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Column, Integer, MetaData, String, Table, inspect, select
+from sqlalchemy import (
+    Column,
+    ForeignKey,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    inspect,
+    select,
+)
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from sync_sdk import (
@@ -501,6 +510,48 @@ async def test_sql_storage_growth_diagnostics(backend):
         "processed_mutations": 1,
         "relay_checkpoints": 0,
     }
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_sql_foreign_key_accepts_references_satisfied_by_the_write(
+    tmp_path, deferred
+):
+    metadata = MetaData()
+    nodes = Table(
+        "nodes",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column(
+            "parent_id",
+            Integer,
+            ForeignKey(
+                "nodes.id",
+                deferrable=deferred,
+                initially="DEFERRED" if deferred else None,
+            ),
+            nullable=False,
+        ),
+    )
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'nodes.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            await connection.run_sync(metadata.create_all)
+        sessions = async_sessionmaker(engine)
+        binding = TableBinding(nodes, fields={"parent_id": "parent_id"}, parse_key=int)
+        first = mutation(entity_id="1", payload={"parent_id": 2 if deferred else 1})
+        async with sessions.begin() as session:
+            await binding.write(session, first, 1)
+            if deferred:
+                await binding.write(
+                    session, mutation(entity_id="2", payload={"parent_id": 2}), 1
+                )
+        async with sessions() as session:
+            assert (
+                await session.execute(select(nodes).order_by(nodes.c.id))
+            ).all() == ([(1, 2), (2, 2)] if deferred else [(1, 1)])
+    finally:
+        await engine.dispose()
 
 
 async def test_sql_cancellation_rolls_back_inflight_business_write(backend):

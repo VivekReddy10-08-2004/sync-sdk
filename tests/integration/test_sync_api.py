@@ -5,7 +5,9 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from sync_sdk import RecoveryRequired, SchemaCompatibilityError
 from sync_sdk.integrations.fastapi import create_sync_router
+from sync_sdk.operations import RuntimeUnavailableError
 
 pytestmark = pytest.mark.asyncio
 
@@ -62,6 +64,46 @@ async def test_request_validation_omits_raw_input(client):
     assert response.status_code == 422
     assert "private-input-example" not in response.text
     assert (await client.get("/v1/sync/changes")).json()["changes"] == []
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "code"),
+    [
+        (RecoveryRequired("layout_changed"), 409, "sync.recovery_required"),
+        (SchemaCompatibilityError(), 503, "schema_incompatible"),
+        (RuntimeUnavailableError(), 503, "draining"),
+    ],
+)
+async def test_recovery_routes_map_gateway_errors(error, status, code):
+    class Gateway:
+        async def fail(self, *args, **kwargs):
+            raise error
+
+        mutation_history = create_snapshot = read_snapshot = close_snapshot = fail
+
+    app = FastAPI()
+    app.include_router(create_sync_router(Gateway))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway"
+    ) as client:
+        responses = [
+            await client.post(
+                "/v1/sync/mutation-history",
+                json={
+                    "mutation_id": str(uuid4()),
+                    "client_id": "test-client",
+                    "fingerprint_version": 1,
+                    "fingerprint": "0" * 64,
+                },
+            ),
+            await client.post("/v1/sync/snapshots", json={"projection": "tasks"}),
+            await client.get("/v1/sync/snapshots/test"),
+            await client.delete("/v1/sync/snapshots/test"),
+        ]
+    assert [
+        (response.status_code, response.json()["detail"]["code"])
+        for response in responses
+    ] == [(status, code)] * 4
 
 
 async def test_chunked_request_limit_checks_actual_bytes():

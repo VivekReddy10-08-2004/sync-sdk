@@ -795,11 +795,23 @@ class TableBinding:
             ) from exc
         row = {**keys, **values}
         for constraint in self.table.foreign_key_constraints:
+            if constraint.deferrable and (
+                session.get_bind().dialect.name != "sqlite"
+                or await session.scalar(text("PRAGMA foreign_keys"))
+            ):
+                continue
             pairs = [
                 (element.parent, element.column) for element in constraint.elements
             ]
             if any(column.name not in row for column, _ in pairs) or any(
                 row[column.name] is None for column, _ in pairs
+            ):
+                continue
+            if all(
+                remote.table is self.table
+                and remote.name in row
+                and row[remote.name] == row[local.name]
+                for local, remote in pairs
             ):
                 continue
             if (

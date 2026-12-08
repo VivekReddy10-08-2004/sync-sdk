@@ -164,6 +164,14 @@ def _limited_route(max_request_bytes: int) -> type[APIRoute]:
                 except RequestValidationError:
                     # Framework validation errors can echo credential-bearing input.
                     raise HTTPException(422, "Invalid sync request") from None
+                except RecoveryRequired as error:
+                    raise _recovery_response(error) from error
+                except RuntimeUnavailableError as error:
+                    raise HTTPException(503, detail={"code": "draining"}) from error
+                except SchemaCompatibilityError as error:
+                    raise HTTPException(
+                        503, detail={"code": "schema_incompatible"}
+                    ) from error
 
             return limited
 
@@ -232,8 +240,6 @@ def create_sync_router(
                     mutations, epoch=epoch, cursor=cursor, **scope
                 )
             return await gateway.apply_mutations(mutations)
-        except RecoveryRequired as error:
-            raise _recovery_response(error) from error
         except MutationIdentityConflict as error:
             raise HTTPException(status_code=409, detail=error.to_wire()) from error
         except TenantAuthorizationError as error:
@@ -242,10 +248,6 @@ def create_sync_router(
             raise HTTPException(status_code=426, detail=error.to_wire()) from error
         except RetryableError as error:
             raise _retryable_response(error) from error
-        except RuntimeUnavailableError as error:
-            raise HTTPException(503, detail={"code": "draining"}) from error
-        except SchemaCompatibilityError as error:
-            raise HTTPException(503, detail={"code": "schema_incompatible"}) from error
 
     @router.get("/changes", response_model=ChangeBatch)
     async def pull(
@@ -263,19 +265,12 @@ def create_sync_router(
                 aware: Any = gateway
                 return await aware.get_changes(cursor, limit, epoch=epoch, **scope)
             return await gateway.get_changes(cursor, limit)
-        except RecoveryRequired as error:
-            raise _recovery_response(error) from error
         except TenantAuthorizationError as error:
             raise HTTPException(status_code=403, detail=error.to_wire()) from error
         except PartitioningRequired as error:
             raise HTTPException(status_code=426, detail=error.to_wire()) from error
         except RetryableError as error:
             raise _retryable_response(error) from error
-        except RuntimeUnavailableError as error:
-            raise HTTPException(503, detail={"code": "draining"}) from error
-
-        except SchemaCompatibilityError as error:
-            raise HTTPException(503, detail={"code": "schema_incompatible"}) from error
 
     @router.post("/mutation-history", response_model=MutationHistory)
     async def mutation_history(

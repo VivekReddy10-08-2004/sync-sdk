@@ -1513,16 +1513,17 @@ class SQLiteStore:
         digest.update(b"]")
         return count, digest.hexdigest()
 
-    def _revalidate_recovered_mutation(self, mutation: Mutation) -> str | None:
-        current = self.get_record(mutation.entity, mutation.entity_id)
-        if mutation.operation == "create" and current is not None:
+    def _revalidate_recovered_mutation(
+        self, mutation: Mutation, exists: bool, version: int | None
+    ) -> str | None:
+        if mutation.operation == "create" and exists:
             return "Recovery conflict: record already exists"
-        if mutation.operation in {"update", "delete"} and current is None:
+        if mutation.operation in {"update", "delete"} and not exists:
             return "Recovery conflict: record no longer exists"
         if (
-            current is not None
+            version is not None
             and mutation.base_version is not None
-            and current["version"] != mutation.base_version
+            and version != mutation.base_version
         ):
             return "Recovery conflict: record version changed"
         return None
@@ -1558,6 +1559,7 @@ class SQLiteStore:
                 "ORDER BY position",
                 (_OVERSIZED_UNSENT,),
             ).fetchall()
+            projected: dict[tuple[str, str], tuple[bool, int | None]] = {}
             for mutation_id, body in pending:
                 self.db.execute(
                     "DELETE FROM outbox_dependencies WHERE mutation_id=? "
@@ -1565,7 +1567,14 @@ class SQLiteStore:
                     (mutation_id,),
                 )
                 mutation = Mutation.model_validate_json(body)
-                error = self._revalidate_recovered_mutation(mutation)
+                key = (mutation.entity, mutation.entity_id)
+                if key not in projected:
+                    record = self.get_record(*key)
+                    projected[key] = (
+                        (True, record["version"]) if record else (False, None)
+                    )
+                exists, version = projected[key]
+                error = self._revalidate_recovered_mutation(mutation, exists, version)
                 try:
                     inferred = () if error else self._infer_dependencies(mutation)
                 except ValueError as conflict:
@@ -1577,6 +1586,14 @@ class SQLiteStore:
                         (error, mutation_id),
                     )
                     continue
+                # Snapshots omit delete tombstones, so some versions remain unknown.
+                known_version = (
+                    version if version is not None else mutation.base_version
+                )
+                projected[key] = (
+                    mutation.operation != "delete",
+                    known_version + 1 if known_version is not None else None,
+                )
                 self.db.executemany(
                     "INSERT OR IGNORE INTO outbox_dependencies "
                     "(mutation_id, depends_on, kind) VALUES (?, ?, 'inferred')",

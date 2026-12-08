@@ -216,6 +216,32 @@ async def test_snapshot_revalidates_unsent_oversized_hold(tmp_path):
             store.release(mutation.mutation_id)
 
 
+async def test_snapshot_preserves_ordered_unsent_edits_for_one_record(tmp_path):
+    store, transport = recovery_fixture(tmp_path)
+    with store:
+        client = SyncClient(store, transport=transport)
+        create = client.enqueue(
+            entity="items", entity_id="new", operation="create", base_version=0
+        )
+        update = client.enqueue(
+            entity="items", entity_id="new", operation="update", base_version=1
+        )
+        stale = client.enqueue(
+            entity="items", entity_id="new", operation="update", base_version=1
+        )
+        await client.recover(projection="projection-v1")
+        assert [item.mutation_id for item in store.pending(10)] == [
+            create.mutation_id,
+            update.mutation_id,
+        ]
+        diagnostics = {item.mutation_id: item for item in store.diagnostics()}
+        assert (
+            diagnostics[stale.mutation_id].last_error
+            == "Recovery conflict: record version changed"
+        )
+        assert store.get_record("items", "new") is None
+
+
 async def test_corrupt_snapshot_never_changes_readable_replica(tmp_path):
     store, transport = recovery_fixture(tmp_path, corrupt=True)
     client = SyncClient(store, transport=transport)
