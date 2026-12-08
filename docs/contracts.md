@@ -1,14 +1,8 @@
 # Sync contracts and failure taxonomy
 
-This page records the guarantees Sync SDK provides and how each kind of
-failure behaves. It describes 0.2.0 plus the outbox scheduling on the
-`queueing-support` branch and the restore detection on the `restore-epochs`
-branch. Planned work (diagnostics, event streaming,
-partitioning) must keep these guarantees or change them explicitly
-in a versioned contract.
-
-Every statement here is checked against the source and the test suite at the
-time of writing. File references point to the code that implements the rule.
+These are the sync and failure-handling guarantees of the development checkout.
+See the [technical submission](sync-sdk-release-qualification.md) for version
+and release scope.
 
 ## Device-side contracts
 
@@ -28,6 +22,7 @@ time of writing. File references point to the code that implements the rule.
 | Feed validation | Sequences must exceed the cursor and strictly increase; `page.cursor` must equal the last sequence; `has_more` with no changes is invalid. | `SQLiteStore.apply_page` |
 | Bounded work | One `sync_once()` sends at most `max_batches` batches of `batch_size` (1–1000) and pulls at most `max_batches` pages. | `SyncClient` |
 | Non-blocking async storage | SQLite work performed by `sync_once()` and `enqueue_async()` runs on one bounded serialized worker connection. | `SQLiteStore.run_async` |
+| Worker wakeup | A successful client enqueue wakes the active worker. Periodic polling detects remote changes and direct store writes. Retry deadlines still gate network attempts. | `SyncClient.run` |
 | Single worker | One `SyncClient` serializes its cycles with an `asyncio.Lock`; use one worker per local file. | `SyncClient`, `LocalStore` |
 
 ## Gateway contracts
@@ -79,7 +74,7 @@ The HTTP transport maps failures as follows:
 
 | Failure | `RetryableError.reason` | Retried |
 | --- | --- | --- |
-| `httpx.TransportError` (connect, read timeout, …) | `connection` | Yes |
+| `httpx.TransportError` | `timeout` for timeout exceptions, otherwise `connection` | Yes |
 | HTTP 408 | `timeout` | Yes, honoring `Retry-After` |
 | HTTP 429 | `rate_limit` | Yes, honoring `Retry-After` |
 | HTTP 5xx | `server` | Yes, honoring `Retry-After` |
@@ -98,7 +93,7 @@ non-finite values count as zero.
 | F2 | Ambiguous commit | Response lost after the gateway committed | Treated as F1 | Same IDs are replayed; gateway returns saved results | Nobody |
 | F3 | Cancellation | Task cancelled during push or pull | `CancelledError` propagates | Unacknowledged work stays pending; replay is idempotent | Caller restarts the worker |
 | F4 | Permanent request failure | 401, 403, 404, 422 | `HTTPStatusError` propagates; no retry is scheduled; `run()` stops | Outbox unchanged | Developer fixes auth, routing, or contract |
-| F5 | Protocol violation | Mismatched acknowledgements; invalid feed checkpoint | `ValueError`; nothing is persisted | Outbox and cursor unchanged | Developer fixes the gateway or transport |
+| F5 | Invalid wire response | Mismatched acknowledgements or invalid feed checkpoint | `ProtocolError` is retryable | Invalid results or pages are not applied. Work from earlier successful batches or pages stays committed. | Developer fixes the gateway or transport |
 | F6 | Per-mutation outcome | `conflict`, `rejected` | Stored as the mutation's result | Mutation leaves the outbox; not retried | Application resolves the conflict or rejection |
 | F7 | Gateway storage failure | SQLite `database is locked`, unclassified SQL constraint error, MongoDB transient transaction error | Batch rolls back. MongoDB transient errors become `RetryableError(reason="storage")`. SQL errors propagate: over HTTP the gateway answers 500, which the client retries as F1; with `DirectTransport` the exception reaches the caller | No partial writes | Operator for capacity; developer for constraint errors |
 | F8 | Poison batch | A binding raises a non-`MutationRejected` error for one mutation (for example, a missing binding or custom constraint failure) | The whole batch rolls back on every attempt. `TableBinding` checks declared foreign-key targets first, so a missing target is instead an F6 rejection | Every later mutation is blocked behind an unclassified failure | Developer: `quarantine()` or `defer()` the mutation once identified; there is no automatic detection |
@@ -106,10 +101,7 @@ non-finite values count as zero.
 | F10 | Telemetry failure | Exporter raises | Suppressed by `SafeTelemetry` | None | Operator, if monitoring matters |
 | F11 | History divergence | Gateway database restored or replaced: epoch changed, cursor beyond the latest committed change, or epoch withdrawn | `RecoveryRequired`; sync stops, also across restarts, and is never retried | Recovery state persisted; outbox, records, cursor, and epoch unchanged | Operator rotates the epoch after every restore; application reconciles the client (see [restores](restores.md)) |
 
-### Known gaps
-
-These behaviors motivate the planned branches listed in
-[`implementation/README.md`](implementation/README.md).
+### Operational limits
 
 - **Head-of-line blocking (F8).** A single bad mutation still blocks the queue
   until someone identifies it. `quarantine()`, `defer()`, and declared
@@ -117,14 +109,12 @@ These behaviors motivate the planned branches listed in
 - **Legacy replay identity.** Processed rows created before fingerprints can
   verify their stored `client_id`, but their original payload is unavailable.
   They retain that explicit compatibility limitation.
-- **Shared clock.** Every gateway write serializes on one clock row or document.
-  SQLite fails under concurrent writers (see [benchmarks](benchmarks.md));
-  PostgreSQL and MySQL stay correct but do not scale writes horizontally.
-- **No incident capture.** Failures produce spans and counters, but no
-  structured, sanitized incident record.
-- **No downstream events.** Committed changes are only available to devices
-  through the pull feed.
+- **Scoped clocks.** Writes within a feed serialize on its clock. A
+  [partitioned gateway](partitioning.md) gives each provisioned tenant a feed.
+  SQLite still serializes writes per database file.
 - **Restores (F11).** A restore without an epoch rotation is detected only
   while the client's cursor is beyond the restored head. Older transports,
-  stores, and servers get weaker checks. Recovery after detection is manual.
-  See [restores](restores.md#guarantees).
+  stores, and servers have compatibility limits. Opt-in PostgreSQL snapshot
+  recovery stages and promotes a replacement replica. Uncertain mutations
+  require reconciliation. See [restores](restores.md#guarantees) and
+  [hybrid recovery](hybrid-recovery.md).

@@ -1,114 +1,74 @@
-# Partitioned sync
+# Tenant-partitioned sync
 
-Today every gateway write takes one shared clock lock, which keeps the change
-feed in commit order but serializes all writers (see
-[benchmarks](benchmarks.md)). Partitioned sync gives each tenant or dataset
-partition its own clock and feed, so unrelated partitions stop contending.
+[Return to the docs index](README.md#integrate-a-client-and-gateway) · [Tenant example](../README.md#tenant-partitioned-sync) · [Operations](operations.md)
 
-> Status: the building blocks below are implemented on the `partitioning`
-> branch. They are **not** wired into the gateway, adapters, or client yet,
-> and nothing about current sync behavior has changed.
+A partitioned gateway serves one authenticated tenant per request. Each
+provisioned tenant has a stable partition ID, layout version, and independent
+commit-ordered feed. One push batch runs in one partition. A device keeps its
+cursor, partition ID, and layout version together in its local SQLite store.
 
-## Model
+## Provision a tenant and mount the gateway
 
-| Concept | Rule |
+1. Register tenant-scoped business tables or collections with the adapter.
+   SQL tenant keys are part of the primary key and tenant-scoped foreign keys
+   include the tenant column. A MongoDB tenant-scoped document uses a composite
+   `_id` containing the tenant and record ID.
+2. Initialize partitioned SDK metadata once. Use
+   `initialize_sync_metadata(engine, partitioned=True)` for SQLAlchemy or
+   `initialize_mongodb_metadata(database, partitioned=True)` for MongoDB.
+3. Use `provision_partition(engine, tenant_id)` or
+   `provision_mongodb_partition(database, tenant_id)` in an administrative job.
+   Provisioning is idempotent and the registry is bounded.
+4. Build the partitioned gateway. Mount `create_sync_router` with a host
+   dependency that verifies credentials and derives a trusted `SyncContext`.
+   Grant access to a scope whose complete feed and snapshot projection the
+   authenticated caller may read.
+5. Bind the device store to the signed-in tenant. Use one persistent SQLite file
+   per client identity and remote dataset.
+
+```python
+from fastapi import Depends
+from sync_sdk import SyncContext
+from sync_sdk.integrations.fastapi import create_sync_router
+
+async def sync_context(principal=Depends(current_principal)) -> SyncContext:
+    return SyncContext(tenant_id=principal.tenant_id, client_id=principal.device_id)
+
+app.include_router(create_sync_router(lambda: gateway, get_context=sync_context))
+```
+
+`current_principal` is the host's verified identity dependency. The
+[tenant gateway example](../examples/tenant_gateway.py) demonstrates the full
+flow locally with development credentials.
+
+## Request and checkpoint behavior
+
+| Condition | Gateway behavior |
 | --- | --- |
-| Partition | A tenant or dataset whose records and invariants live together. |
-| Routing | The host chooses the partition from the caller's **authenticated** identity. A client-supplied tenant field is never trusted. |
-| Batches | A pushed batch is atomic, so it must stay within one partition. Cross-partition batches are rejected, not split. |
-| Write authority | Each partition has one owner at a time, identified by an epoch that increases on every handoff. |
-| Ordering | Commit order is kept per partition. There is no global order and no cross-partition atomicity. |
-| Checkpoint | Pull progress is one offset per partition, within one partition layout. |
+| Missing trusted identity or unknown tenant | Refuses the scope |
+| Mutation claims a different client ID | Rejects the batch before writes |
+| Client reports a different partition or an unscoped saved cursor | Returns `RecoveryRequired("scope_changed")` |
+| Client reports an incompatible layout | Returns `RecoveryRequired("layout_changed")` |
+| Client omits the layout for a partitioned gateway | Returns HTTP 426 with `sync.partitioning_required` |
 
-## Building blocks
+The initial client handshake can use layout zero and cursor zero to learn the
+scope. Incremental sync uses the saved partition and layout. A partition or
+layout mismatch stops sync and preserves the outbox. See [restores](restores.md)
+and [security](../SECURITY.md).
 
-All live in `sync_sdk.partitioning` and are pure Python with no I/O.
+## Concurrency, relay, and limits
 
-### Routing
-
-```python
-from sync_sdk.partitioning import PartitionRouter
-
-router = PartitionRouter(lambda principal, mutation: f"tenant:{principal.tenant_id}")
-routed = router.route(current_user, mutations)   # RoutedBatch(partition, mutations)
-```
-
-The resolver receives your authenticated principal and each mutation. If the
-batch resolves to more than one partition, `route()` raises
-`CrossPartitionBatch`.
-
-To spread keys over a fixed number of partitions, use `stable_partition(key,
-count)`. It uses BLAKE2b, so it gives the same answer in every process and
-run. Python's `hash()` does not.
-
-### Ownership and fencing
-
-```python
-from sync_sdk.partitioning import OwnershipMap
-
-ownership = OwnershipMap().assign("tenant:acme", "worker-a")
-token = ownership.token("tenant:acme", "worker-a")   # FencingToken(partition, owner, epoch)
-
-ownership = ownership.assign("tenant:acme", "worker-b")
-ownership.check(token)   # raises StaleOwner: worker-a was fenced by the handoff
-```
-
-`OwnershipMap` is immutable and versioned. Reassigning a partition, even to
-the same owner, increases its epoch. Other partitions are unaffected.
-
-An in-memory check is not enough on its own: a writer that paused before the
-handoff could still commit. The adapter integration must store each
-partition's epoch in the database and compare it in the same transaction as
-the write.
-
-### Checkpoint token
-
-```python
-from sync_sdk.partitioning import PartitionedCheckpoint
-
-checkpoint = PartitionedCheckpoint(layout=1).advance("tenant:acme", 120)
-token = checkpoint.encode()   # "p1.eyJsYXlvdXQiOjEsIm9mZnNldHMiOnsidGVuYW50OmFjbWUiOjEyMH0sInYiOjF9"
-restored = PartitionedCheckpoint.decode(token)
-```
-
-| Property | Behavior |
-| --- | --- |
-| Format | `p1.` plus unpadded base64url JSON: `{"layout", "offsets", "v": 1}`. |
-| Canonical | Equal checkpoints encode identically; partitions are sorted and zero offsets omitted. Non-canonical tokens are rejected. |
-| Monotonic | `advance()` refuses to move an offset backwards. |
-| Bounded | Tokens over 64 KiB, or naming more than `max_partitions` (default 1,024), are rejected. |
-| Not trusted | The token is opaque, not signed. The gateway must call `ensure_within(authorized_partitions)` before reading. |
-| Layout-bound | Offsets only mean something within one partition layout. `check_layout(current)` raises `ResnapshotRequired` rather than translating offsets. |
-| Legacy | `from_legacy(cursor, partition=..., layout=...)` carries a single-feed cursor into a one-partition layout. |
-
-## Integration plan
-
-This branch is stacked after `queueing-support` and `kafka-relay`, because
-integration changes the code they change.
-
-1. **Storage.** Add `partition` and a per-partition clock to the SQL and
-   MongoDB metadata, keyed sequences per partition, and a stored ownership
-   epoch per partition. Keep the existing single clock as the `default`
-   partition so 0.2.0 data needs no rewrite.
-2. **Gateway.** Route each batch, check the fencing token inside the
-   transaction, and lock only that partition's clock.
-3. **Pull API.** Add a versioned endpoint that accepts and returns checkpoint
-   tokens, merging pages from authorized partitions while keeping order within
-   each. Keep the integer cursor endpoint for single-feed users.
-4. **Client.** Store the token instead of the integer cursor, still in the
-   same SQLite transaction as the records it covers.
-5. **Relay.** Give `EventRelay` one checkpoint per partition.
-6. **Tests and benchmarks.** Partition isolation, handoff with a stale
-   writer, cursor migration, resnapshot, and the concurrency benchmark per
-   partition count.
-
-Physical sharding across databases comes only after this, and only if
-measurements show one database is the limit.
-
-## Open decisions
-
-- The partition key for real workloads, and whether partitions are named
-  tenants or hashed buckets.
-- Where the ownership map lives and who may change it.
-- Snapshot and bootstrap for new devices and after `ResnapshotRequired`.
-- Retention: how long per-partition offsets stay valid.
+- PostgreSQL and MySQL lock the layout and then the tenant's partition clock.
+  Distinct partitions can process writes independently.
+- SQLite keeps one writer per database file. Partitioning isolates logical
+  histories within that file.
+- MongoDB uses transactional partition clocks and majority history reads.
+- Gateway builds can set `max_concurrency`, `max_tenant_concurrency`, and
+  `admission_timeout`. Limits apply to one gateway process. An admission
+  timeout returns retryable HTTP 503 with a `Retry-After` hint.
+- Trusted infrastructure can use `gateway.partition_feed(partition_id)` for
+  a Kafka relay with partition-scoped checkpoints and leases.
+- Placement is explicit and static. The runtime serves one partition per
+  client store and push transaction. In-place partition migration, multi-feed
+  subscriptions, and physical sharding are tracked separately on
+  [GitHub](https://github.com/VivekReddy10-08-2004/sync-sdk/issues).

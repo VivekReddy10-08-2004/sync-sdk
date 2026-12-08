@@ -1,5 +1,6 @@
 """HTTP transport; HTTP-specific failures stay outside the sync engine."""
 
+import json
 import math
 import time
 from collections.abc import Callable
@@ -19,8 +20,10 @@ from ..models import (
     SnapshotPage,
 )
 from ..ports import (
+    DEFAULT_MAX_REQUEST_BYTES,
     MutationIdentityConflict,
     ProtocolError,
+    PushTooLarge,
     RecoveryRequired,
     RetryableError,
     SnapshotUnsupported,
@@ -47,8 +50,30 @@ class HTTPTransport:
         *,
         prefix: str = "/v1/sync",
         clock: Callable[[], float] = time.time,
+        max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
     ):
+        if type(max_request_bytes) is not int or max_request_bytes < 1:
+            raise ValueError("max_request_bytes must be a positive integer")
         self.client, self.prefix, self.clock = client, prefix.rstrip("/"), clock
+        self.max_request_bytes = max_request_bytes
+
+    @staticmethod
+    def _encode_mutation(mutation: Mutation) -> bytes:
+        return json.dumps(
+            mutation.model_dump(mode="json"),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+
+    def fitting_prefix(self, mutations: list[Mutation]) -> int:
+        """Count a prefix that fits in one serialized HTTP request body."""
+        size = 2  # JSON array brackets
+        for index, mutation in enumerate(mutations):
+            size += len(self._encode_mutation(mutation)) + bool(index)
+            if size > self.max_request_bytes:
+                return index
+        return len(mutations)
 
     def _retry_after(self, response: httpx.Response) -> float:
         value = response.headers.get("Retry-After", "")
@@ -164,12 +189,25 @@ class HTTPTransport:
         params = self._scope(epoch=epoch, partition=partition, layout=layout)
         if cursor is not None:
             params["cursor"] = cursor
-        response = await self._request(
-            "POST",
-            "/mutations",
-            json=[m.model_dump(mode="json") for m in mutations],
-            params=params,
-        )
+        body = b"[" + b",".join(map(self._encode_mutation, mutations)) + b"]"
+        if len(body) > self.max_request_bytes:
+            raise PushTooLarge(
+                "Mutation request exceeds the configured HTTP byte limit"
+            )
+        try:
+            response = await self._request(
+                "POST",
+                "/mutations",
+                content=body,
+                headers={"Content-Type": "application/json"},
+                params=params,
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 413:
+                raise PushTooLarge(
+                    "Gateway rejected mutation request with HTTP 413"
+                ) from None
+            raise
         try:
             return TypeAdapter(list[MutationResult]).validate_python(response.json())
         except (ValueError, UnicodeError) as error:

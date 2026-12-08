@@ -1,5 +1,7 @@
 # Advisory diagnostics
 
+[Return to the docs index](README.md#deploy-and-operate) · [Failure taxonomy](contracts.md#failure-taxonomy) · [Optional service](sync-sdk-ai-diagnostics-orchestration.md)
+
 `sync_sdk.diagnostics` turns sync failures into sanitized incident records and
 explains them. Known failures are explained by built-in playbooks with no
 model. Unknown failures can optionally be sent to a model endpoint that you
@@ -7,9 +9,8 @@ operate (bring your own model). Reports are advice for a developer: nothing in
 this package retries, replays, writes data, edits code, or changes sync
 behavior.
 
-> Status: available on the development branch. See the
-> [optional LangChain service](sync-sdk-ai-diagnostics-orchestration.md) for
-> active multi-step investigation and its evidence boundaries.
+See the [optional LangChain service](sync-sdk-ai-diagnostics-orchestration.md)
+for multi-step investigation and its evidence boundaries.
 
 ## Quick start
 
@@ -154,7 +155,7 @@ failure code, transaction outcome, retry attempts, queue depth, and selected
 host-supplied numeric observations. Where relevant it includes descriptions
 of matching playbooks. Raw exception messages, stack frames, free-form
 facts, and incident and correlation identifiers stay in the host. The
-[evidence table](sync-sdk-ai-diagnostics-orchestration.md#2-implemented-evidence-and-limits)
+[evidence table](sync-sdk-ai-diagnostics-orchestration.md#read-only-tools)
 lists the supported host observations.
 
 In embedded mode the model has no tools. Its reply is parsed as advisory data and checked

@@ -1,5 +1,7 @@
 # Deployment
 
+[Return to the docs index](README.md#deploy-and-operate) · [Operations](operations.md) · [Security policy](../SECURITY.md)
+
 Sync-SDK is an embeddable library. The host owns authentication, HTTP server,
 ports, process signals, secrets, database pools, migration coordination, and
 container orchestration. The SDK owns synchronization validation, admission

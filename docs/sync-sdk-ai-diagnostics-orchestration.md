@@ -1,5 +1,7 @@
 # Sync-SDK production failure investigator
 
+[Return to the docs index](README.md#deploy-and-operate) · [Native diagnostics](diagnostics.md) · [Service quick start](../README.md#optional-ai-diagnostics-service)
+
 The optional diagnostics service runs a [LangChain agent](https://docs.langchain.com/oss/python/langchain/agents)
 in a separate FastAPI process. It investigates failures and proposes
 developer actions. The SDK retains control of synchronization and validates

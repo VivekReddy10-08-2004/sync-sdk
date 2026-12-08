@@ -7,6 +7,7 @@ validation, conflict, HTTP, and client pipeline as the SQL adapter.
 
 - MongoDB must run as a replica set or sharded cluster. Standalone servers do not
   support the multi-document transactions required by the storage contract.
+  The live qualification suite uses a three-member replica set.
 - Business collections and SDK metadata collections must be in the same database.
 - Initialize collections before starting gateway workers.
 - Reuse one `AsyncMongoClient` per event loop and close it during application

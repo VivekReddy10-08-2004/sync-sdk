@@ -47,6 +47,7 @@ from .scheduling import (
 
 OUTBOX_SCHEMA_VERSION = 5
 _RECOVERY_RECONCILIATION = "Recovery requires authoritative outcome reconciliation"
+_OVERSIZED_UNSENT = "request_too_large: exceeds configured HTTP byte limit"
 _MAX_SNAPSHOT_RECORDS = 100_000
 _MAX_STAGED_SNAPSHOT_BYTES = 64 * 1024 * 1024
 
@@ -263,16 +264,37 @@ class SQLiteStore:
         target = getattr(self._worker_store, operation)
         return target(*args, **kwargs) if callable(target) else target
 
-    async def run_async(self, operation: str, /, *args, **kwargs):
+    async def run_async(
+        self,
+        operation: str,
+        /,
+        *args,
+        _on_success: Callable[[], None] | None = None,
+        **kwargs,
+    ):
         """Run one complete store operation on the serialized worker connection."""
         if self._executor is None:
             if self._worker_enabled:
                 raise RuntimeError("SQLite store is closed")
-            return getattr(self, operation)(*args, **kwargs)
+            result = getattr(self, operation)(*args, **kwargs)
+            if _on_success is not None:
+                _on_success()
+            return result
         while not self._worker_slots.acquire(blocking=False):
             await asyncio.sleep(0.001)
         future = self._executor.submit(self._run_worker, operation, args, kwargs)
-        future.add_done_callback(lambda _: self._worker_slots.release())
+
+        def finished(completed):
+            self._worker_slots.release()
+            # A cancelled waiter can leave a successfully committed operation behind.
+            if (
+                _on_success is not None
+                and not completed.cancelled()
+                and completed.exception() is None
+            ):
+                _on_success()
+
+        future.add_done_callback(finished)
         return await asyncio.shield(asyncio.wrap_future(future))
 
     def bind_tenant(self, tenant_id: str) -> None:
@@ -897,6 +919,35 @@ class SQLiteStore:
         ).fetchone()
         return int(row[0])
 
+    def _sync_status(
+        self,
+    ) -> tuple[int, tuple[int, float], RecoveryState | None, RetryTiming | None]:
+        return (
+            self.pending_count(),
+            self.retry_state,
+            self.recovery_state,
+            self.retry_timing,
+        )
+
+    def _prepare_dispatch(
+        self,
+        limit: int,
+        fitting_prefix: Callable[[list[Mutation]], int] | None = None,
+    ) -> tuple[list[Mutation], int, str | None, bool]:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            batch = self.pending(limit)
+            if not batch:
+                return [], 0, None, False
+            if fitting_prefix is not None:
+                count = fitting_prefix(batch)
+                if count == 0:
+                    self._hold_oversized(batch[0].mutation_id, _OVERSIZED_UNSENT)
+                    return [], 0, None, True
+                batch = batch[:count]
+            self._mark_dispatched([mutation.mutation_id for mutation in batch])
+            return batch, self.cursor, self.epoch, False
+
     def summary(self) -> QueueSummary:
         """Count outbox items by scheduling state."""
         items, _, applied = self._load_pending()
@@ -1073,12 +1124,29 @@ class SQLiteStore:
 
     def mark_dispatched(self, mutation_ids: Sequence[UUID]) -> None:
         """Record that these mutations are about to be sent (see DispatchTracking)."""
-        now = self.clock()
         with self.db:
-            self.db.executemany(
-                "UPDATE outbox SET dispatch_count = dispatch_count + 1, "
-                "last_dispatched_at = ? WHERE mutation_id = ? AND status = 'pending'",
-                [(now, str(mutation_id)) for mutation_id in mutation_ids],
+            self._mark_dispatched(mutation_ids)
+
+    def _mark_dispatched(self, mutation_ids: Sequence[UUID]) -> None:
+        now = self.clock()
+        self.db.executemany(
+            "UPDATE outbox SET dispatch_count = dispatch_count + 1, "
+            "last_dispatched_at = ? WHERE mutation_id = ? AND status = 'pending'",
+            [(now, str(mutation_id)) for mutation_id in mutation_ids],
+        )
+
+    def _hold_oversized(self, mutation_id: UUID, reason: str) -> None:
+        self.db.execute(
+            "UPDATE outbox SET status='quarantined', last_error=? "
+            "WHERE mutation_id=? AND status='pending'",
+            (reason, str(mutation_id)),
+        )
+
+    def _hold_rejected_dispatch(self, mutation_id: UUID) -> None:
+        with self.db:
+            # Preserve any earlier dispatch uncertainty, including across restart.
+            self._hold_oversized(
+                mutation_id, "request_too_large: gateway returned HTTP 413"
             )
 
     def defer(
@@ -1123,6 +1191,7 @@ class SQLiteStore:
         Dependents of a cancelled mutation stay blocked.
         """
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT status, dispatch_count FROM outbox WHERE mutation_id=?",
                 (str(mutation_id),),
@@ -1484,8 +1553,10 @@ class SQLiteStore:
                 (_RECOVERY_RECONCILIATION,),
             )
             pending = self.db.execute(
-                "SELECT mutation_id, body FROM outbox WHERE status='pending' "
-                "AND dispatch_count=0 ORDER BY position"
+                "SELECT mutation_id, body FROM outbox WHERE dispatch_count=0 "
+                "AND (status='pending' OR (status='quarantined' AND last_error=?)) "
+                "ORDER BY position",
+                (_OVERSIZED_UNSENT,),
             ).fetchall()
             for mutation_id, body in pending:
                 self.db.execute(

@@ -41,6 +41,10 @@ versioning while allowing breaking API changes before version 1.0.
   paths, plus background opt-in for ambiguous cases.
 - Optional standalone LangChain investigator with authenticated read-only
   tools, bounded execution, and SDK-side evidence validation.
+- Commit-triggered synchronization after durable SQLite enqueue, with
+  coalesced wakeups, asynchronous enqueue, and periodic remote polling.
+- A [developer documentation index](docs/README.md) covering integration,
+  deployment, recovery, diagnostics, and verification.
 
 ### Changed
 
@@ -63,6 +67,18 @@ versioning while allowing breaking API changes before version 1.0.
 - Diagnostic model prompts use an allowlist of structured evidence. The
   dispatcher caps fingerprint memory, and provider deadlines and response
   byte limits bound model work.
+- SQLite outbox dependency lookups use targeted indexes. Enqueue scales
+  approximately linearly across the measured 1,000–20,000 mutation workloads.
+- SQLite selects eligible mutations and durably claims them in one
+  transaction. Cancellation can succeed only before the claim commits.
+- HTTP dispatch batches honor serialized JSON byte limits as well as mutation
+  counts. HTTP 413 triggers smaller batches with the original mutation IDs.
+  Individually oversized mutations enter durable quarantine and retain any
+  uncertain dispatch history. Unrelated eligible work can still proceed.
+  See [HTTP batch limits](docs/scheduling.md#http-batch-limits).
+- Hardened tenant resolution, local SQLite file permissions, HTTP redirect
+  handling, and diagnostic ingress. See the
+  [security controls](docs/sync-sdk-security-hardening.md).
 
 ### Compatibility
 
@@ -74,6 +90,22 @@ versioning while allowing breaking API changes before version 1.0.
 - Partitioned mode is opt-in and requires a fresh partition-aware database,
   trusted host-provided tenant context, and tenant-aware application schemas.
 - Mutation IDs remain globally unique across partitions.
+- The client and FastAPI router default to an 8 MiB request body limit. Set
+  `HTTPTransport(max_request_bytes=...)` to match a lower gateway or proxy
+  limit. Inspect quarantined items and reconcile uncertain results before
+  resolving them. See [HTTP batch limits](docs/scheduling.md#http-batch-limits).
+
+### Verified
+
+- Local qualification passed 440 core tests with six adapter-specific skips,
+  plus seven AI add-on tests. The core run used PostgreSQL, MySQL, MongoDB and
+  Kafka and included a PostgreSQL backup and restore.
+- Local enqueue took 28.54 seconds at 20,000 mutations with seven SQL
+  statements per mutation. The corresponding indexed baseline was 28.33
+  seconds.
+- In the local scripted dispatch benchmark, idle durable commit-to-dispatch
+  latency was 3.39 ms at p50, 7.29 ms at p95, and 10.76 ms at p99. See the
+  [qualification report](docs/sync-sdk-release-qualification.md).
 
 ### Known limitations
 

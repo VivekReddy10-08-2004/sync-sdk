@@ -1,5 +1,7 @@
 # Declarative configuration
 
+[Return to the docs index](README.md#integrate-a-client-and-gateway) · [YAML quick start](../README.md#declarative-yaml)
+
 Install `offline-sync-sdk[config]` for YAML support. A configured gateway
 also needs its normal adapter extra, such as `postgres`, `mysql`, `sqlite`,
 or `mongodb`. The YAML adapter name is `sqlalchemy` for all three SQL

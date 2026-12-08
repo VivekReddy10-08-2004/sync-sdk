@@ -1,5 +1,7 @@
 # Database restores and epochs
 
+[Return to the docs index](README.md#deploy-and-operate) · [PostgreSQL snapshot recovery](hybrid-recovery.md) · [PostgreSQL reliability lab](postgresql-reliability-lab.md)
+
 Restoring a gateway database from a backup rewinds its change log. New writes
 then reuse the sequence numbers of the changes that were lost. A client whose
 cursor is past the restore point asks for "changes after N", gets an empty or
@@ -11,10 +13,9 @@ Sync SDK detects this with a **database epoch** and a **high-water check**.
 When the gateway's history no longer matches a client's checkpoint, the
 client stops with `RecoveryRequired` instead of diverging.
 
-> Status: divergence detection (milestone 1) is implemented on the
-> `restore-epochs` branch and not yet released. Automatic recovery
-> (milestone 2) is not implemented; see [Recovering a client](#recovering-a-client)
-> and the proposed [hybrid recovery contract](hybrid-recovery.md).
+An opted-in PostgreSQL gateway provides authoritative snapshots for
+[client recovery](hybrid-recovery.md). See [Recovering a client](#recovering-a-client)
+for the recovery path and operator responsibilities.
 
 ## How it works
 
@@ -65,7 +66,7 @@ restore.
 | `epoch_changed` | The gateway has a different epoch: its database was restored or replaced since the client last synced. |
 | `cursor_ahead` | The client's cursor is beyond the gateway's latest committed change: the history moved backwards without an epoch rotation. |
 | `epoch_withdrawn` | A gateway that reported epochs stopped reporting them, for example after a downgrade, so the client can no longer verify its history. |
-| `scope_changed` | In [tenant-partitioned mode](scalability-implementation.md), the gateway serves this client a different partition than its local data belongs to: the user signed in to another tenant, or a cursor saved without a partition was sent to a partitioned gateway. |
+| `scope_changed` | In [tenant-partitioned mode](partitioning.md), the client provides a partition that differs from its authenticated scope or sends a saved cursor without a partition. |
 | `layout_changed` | The partition layout version the client saved no longer matches the gateway's. |
 
 In partitioned mode, `rotate_sync_epoch` and `rotate_mongodb_epoch` give every
@@ -193,33 +194,19 @@ instead of retrying. See [events](events.md#delivery-guarantees).
 
 ## Recovering a client
 
-Automatic recovery is milestone 2 and is **not implemented**. It is expected
-to use a hybrid policy: automatically reconcile only outcomes the SDK can
-prove safe, and require an application or operator decision for ambiguous
-outcomes. The complete proposed behavior, safety invariants, exclusions, and
-issue-ready backlog are in [Hybrid recovery after database restoration](hybrid-recovery.md).
+For an opted-in PostgreSQL gateway, call
+`await client.recover(projection="your-projection")` after restoring the
+database and rotating its epoch. Recovery stages a consistent snapshot,
+validates it, and installs the new replica and checkpoint in one transaction.
+Use `await client.reconcile_uncertain()` to check held transmissions against
+authoritative mutation history. The [recovery guide](hybrid-recovery.md)
+explains what remains held and how to inspect it.
 
-At a minimum, milestone 2 is expected to cover:
-
-- a consistent snapshot download from the restored database;
-- reconciling local records against that snapshot;
-- revalidating pending mutations, and those acknowledged after the restore
-  point, against the restored server;
-- adopting the new epoch and resuming sync in a controlled way.
-
-Until then, a stopped client needs a decision from the application or
-operator. What is at stake:
-
-- **Mutations acknowledged as applied after the restore point.** The client
-  holds their results (`store.results()`), but the restored database no
-  longer has their writes.
-- **Pending mutations.** They were never applied, or their result is unknown.
-  If the restored database lost a result, sending the same mutation ID again
-  would apply it again.
-- **Local records.** They reflect the discarded history.
-
-Keep the local database file until these are reconciled. Do not clear the
-recovery state by editing the file: the SDK offers no such call, on purpose.
+Preserve the local SQLite file. Its pending mutations and saved results are
+evidence for reconciliation, including acknowledged writes that the restored
+server may have lost. With adapters that cannot provide snapshots, the host
+must reconcile the affected device and retained writes before resetting its
+local database.
 
 ## Limits
 
@@ -229,6 +216,6 @@ recovery state by editing the file: the SDK offers no such call, on purpose.
 - `EventRelay` keeps its epoch in memory. A relay whose checkpoint is stored
   outside the gateway database, and that was not running during the restore,
   is protected by the high-water check only.
-- The MongoDB change feed is read with the database's default read concern.
-  A failover that rolls back majority-unacknowledged writes is a restore
-  without rotation.
+- The MongoDB adapter reads the feed with majority read concern and commits
+  sync writes with majority write concern. The restore runbook still applies
+  when an operator replaces the authoritative database.

@@ -5,8 +5,10 @@ import math
 import random
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
@@ -24,9 +26,11 @@ from .ports import (
     MutationReconciliationStore,
     PartitionTracking,
     ProtocolError,
+    PushTooLarge,
     RecoveryRequired,
     RecoveryTracking,
     RetryableError,
+    RetryTiming,
     RetryTimingTracking,
     SnapshotRecoveryStore,
     SnapshotUnsupported,
@@ -37,6 +41,7 @@ from .ports import (
     supports_partitions,
     supports_snapshots,
 )
+from .store import SQLiteStore
 from .telemetry import PipelineTelemetry, safe_telemetry
 
 if TYPE_CHECKING:
@@ -130,11 +135,17 @@ class SyncClient:
         self.store, self.transport = store, transport
         self.tenant_id = tenant_id
         self.batch_size, self.max_batches = batch_size, max_batches
+        self._push_batch_size = batch_size
         self.backoff_base, self.backoff_cap = backoff_base, backoff_cap
         self.max_retry_after = max_retry_after
         self.clock, self.monotonic, self.jitter = clock, monotonic, jitter
         self.telemetry = safe_telemetry(telemetry)
         self._lock = asyncio.Lock()
+        self._wake_lock = Lock()
+        self._worker_wakeup: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = (
+            None
+        )
+        self._wake_requested = False
         self._retry_attempts: int | None = None
         self._retry_deadline: float | None = None
 
@@ -293,6 +304,7 @@ class SyncClient:
             self.store.enqueue(mutation, **options)  # type: ignore[call-arg]
         else:
             self.store.enqueue(mutation)
+        self._notify_worker()
         self.telemetry.gauge("sync.client.queue.depth", self.store.pending_count())
         return mutation
 
@@ -321,10 +333,26 @@ class SyncClient:
             scope,
             not_before,
         )
-        await self._store_call("enqueue", mutation, **options)
+        if isinstance(self.store, SQLiteStore):
+            await self.store.run_async(
+                "enqueue", mutation, _on_success=self._notify_worker, **options
+            )
+        else:
+            await self._store_call("enqueue", mutation, **options)
+            self._notify_worker()
         depth = await self._store_call("pending_count")
         self.telemetry.gauge("sync.client.queue.depth", depth)
         return mutation
+
+    def _notify_worker(self) -> None:
+        with self._wake_lock:
+            if self._worker_wakeup is None or self._wake_requested:
+                return
+            loop, event = self._worker_wakeup
+            self._wake_requested = True
+            # The SQLite commit callback can run off-loop as the worker shuts down.
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
 
     def _prepare_enqueue(
         self,
@@ -381,9 +409,7 @@ class SyncClient:
             "layout": await self._store_call("layout_version") or 0,
         }
 
-    async def _initialize_partition_scope(
-        self, *, epoch: str | None
-    ) -> ChangeBatch | None:
+    async def _initialize_partition_scope(self) -> ChangeBatch | None:
         """Learn a partition before the first push, without trusting an unbound DB."""
         if not supports_partitions(self.transport) or not isinstance(
             self.store, PartitionTracking
@@ -391,6 +417,11 @@ class SyncClient:
             return None
         if await self._store_call("partition_id") is not None:
             return None
+        epoch = (
+            await self._store_call("epoch")
+            if isinstance(self.store, RecoveryTracking)
+            else None
+        )
         page = await self._pull(epoch=epoch, cursor=await self._store_call("cursor"))
         if page.partition_id is not None and self.tenant_id is None:
             raise TenantAuthorizationError(
@@ -436,13 +467,11 @@ class SyncClient:
         self._retry_attempts = attempts
         self._retry_deadline = self.monotonic() + delay
 
-    async def _retry_wait(self, attempts: int, retry_at: float) -> tuple[float, bool]:
+    async def _retry_wait(
+        self, attempts: int, retry_at: float, timing: RetryTiming | None
+    ) -> tuple[float, bool]:
         now = self.clock()
         adjusted = False
-        if isinstance(self.store, RetryTimingTracking):
-            timing = await self._store_call("retry_timing")
-        else:
-            timing = None
         if timing is not None and timing.attempts == attempts:
             if now < timing.scheduled_at:
                 remaining = timing.delay
@@ -480,21 +509,41 @@ class SyncClient:
         """
         async with self._lock:
             started = time.perf_counter()
-            queue_depth = await self._store_call("pending_count")
+            sqlite = isinstance(self.store, SQLiteStore)
+            if sqlite:
+                (
+                    queue_depth,
+                    (attempts, retry_at),
+                    state,
+                    timing,
+                ) = await self._store_call("_sync_status")
+            else:
+                queue_depth = await self._store_call("pending_count")
             self.telemetry.gauge("sync.client.queue.depth", queue_depth)
             with self.telemetry.span(
                 "sync.client.sync", {"sync.queue.depth": queue_depth}
             ) as sync_span:
-                attempts, retry_at = await self._store_call("retry_state")
+                if not sqlite:
+                    attempts, retry_at = await self._store_call("retry_state")
                 pushed = pulled = 0
                 outcome = "ok"
                 try:
-                    if isinstance(self.store, RecoveryTracking):
-                        state = await self._store_call("recovery_state")
-                        if state is not None:
-                            raise state.error()
+                    if not sqlite:
+                        state = (
+                            await self._store_call("recovery_state")
+                            if isinstance(self.store, RecoveryTracking)
+                            else None
+                        )
+                        timing = (
+                            await self._store_call("retry_timing")
+                            if state is None
+                            and isinstance(self.store, RetryTimingTracking)
+                            else None
+                        )
+                    if state is not None:
+                        raise state.error()
                     retry_wait, clock_adjusted = await self._retry_wait(
-                        attempts, retry_at
+                        attempts, retry_at, timing
                     )
                     if retry_wait > 0:
                         outcome = "waiting"
@@ -508,13 +557,8 @@ class SyncClient:
                             retry_clock_adjusted=clock_adjusted,
                         )
 
-                    epoch = (
-                        await self._store_call("epoch")
-                        if isinstance(self.store, RecoveryTracking)
-                        else None
-                    )
                     first_page = (
-                        await self._initialize_partition_scope(epoch=epoch)
+                        await self._initialize_partition_scope()
                         if queue_depth
                         else None
                     )
@@ -525,27 +569,58 @@ class SyncClient:
                             raise ProtocolError("Invalid change-feed page") from error
                         pulled += len(first_page.changes)
 
+                    fitting_prefix = getattr(self.transport, "fitting_prefix", None)
                     for _ in range(self.max_batches):
-                        batch = await self._store_call("pending", self.batch_size)
+                        if sqlite:
+                            batch, cursor, epoch, held = await self._store_call(
+                                "_prepare_dispatch",
+                                self._push_batch_size,
+                                fitting_prefix,
+                            )
+                            if held:
+                                continue
+                        else:
+                            batch = await self._store_call(
+                                "pending", self._push_batch_size
+                            )
+                            if not batch:
+                                break
+                            if fitting_prefix is not None:
+                                batch = batch[: fitting_prefix(batch)]
+                                if not batch:
+                                    raise PushTooLarge(
+                                        "Local store cannot hold an oversized mutation"
+                                    )
+                            if isinstance(self.store, DispatchTracking):
+                                await self._store_call(
+                                    "mark_dispatched",
+                                    [mutation.mutation_id for mutation in batch],
+                                )
+                            cursor = await self._store_call("cursor")
+                            epoch = (
+                                await self._store_call("epoch")
+                                if isinstance(self.store, RecoveryTracking)
+                                else None
+                            )
                         if not batch:
                             break
-                        if isinstance(self.store, DispatchTracking):
-                            await self._store_call(
-                                "mark_dispatched",
-                                [mutation.mutation_id for mutation in batch],
-                            )
-                        cursor = await self._store_call("cursor")
-                        epoch = (
-                            await self._store_call("epoch")
-                            if isinstance(self.store, RecoveryTracking)
-                            else None
-                        )
-                        with self.telemetry.span(
-                            "sync.client.push", {"sync.batch.size": len(batch)}
-                        ):
-                            results = await self._push(
-                                batch, epoch=epoch, cursor=cursor
-                            )
+                        try:
+                            with self.telemetry.span(
+                                "sync.client.push", {"sync.batch.size": len(batch)}
+                            ):
+                                results = await self._push(
+                                    batch, epoch=epoch, cursor=cursor
+                                )
+                        except PushTooLarge:
+                            if len(batch) > 1:
+                                self._push_batch_size = len(batch) // 2
+                            elif sqlite:
+                                await self._store_call(
+                                    "_hold_rejected_dispatch", batch[0].mutation_id
+                                )
+                            else:
+                                raise
+                            continue
                         if len(results) != len(batch) or {
                             result.mutation_id for result in results
                         } != {mutation.mutation_id for mutation in batch}:
@@ -654,18 +729,33 @@ class SyncClient:
                     sync_span.set_attribute("sync.queue.depth", depth)
 
     async def run(self, *, poll_interval: float = 1) -> None:
-        """Reconnect until cancelled; the caller owns HTTP and SQLite lifetimes.
+        """Sync on local commits and poll for remote changes until cancelled.
 
+        The caller owns HTTP and SQLite lifetimes. Run one worker per client.
         Stops by raising on errors that retrying cannot fix, including
         ``RecoveryRequired``.
         """
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
-        while True:
-            report = await self.sync_once()
-            delay = (
-                max(0, (self._retry_deadline or self.monotonic()) - self.monotonic())
-                if report.retry_at is not None
-                else poll_interval
-            )
-            await asyncio.sleep(delay)
+        event = asyncio.Event()
+        with self._wake_lock:
+            if self._worker_wakeup is not None:
+                raise RuntimeError("A sync worker is already running for this client")
+            self._worker_wakeup = (asyncio.get_running_loop(), event)
+        try:
+            while True:
+                # Clear before scanning so commits during the cycle trigger another pass.
+                with self._wake_lock:
+                    event.clear()
+                    self._wake_requested = False
+                report = await self.sync_once()
+                if report.retry_at is not None:
+                    deadline = self._retry_deadline or self.monotonic()
+                    await asyncio.sleep(max(0, deadline - self.monotonic()))
+                else:
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(poll_interval):
+                            await event.wait()
+        finally:
+            with self._wake_lock:
+                self._worker_wakeup = None

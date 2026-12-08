@@ -1,11 +1,11 @@
 # Event streaming
 
+[Return to the docs index](README.md#deploy-and-operate) · [Relay operations](operations.md#partition-relay-supervisor) · [Live relay tests](../TESTING.md#live-integrations)
+
 The event relay publishes committed changes to a broker you operate, such as
 Kafka, for consumers like analytics or evaluation services. It is optional:
 sync works the same with or without it, and a broker outage never affects
 devices.
-
-> Status: implemented on the `kafka-relay` branch; not yet released.
 
 ## How it works
 

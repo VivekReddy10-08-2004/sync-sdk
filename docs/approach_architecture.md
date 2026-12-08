@@ -1,5 +1,7 @@
 # Setup and adapter guide
 
+[Return to the docs index](README.md#integrate-a-client-and-gateway) · [Integration example](../README.md#add-sync-sdk-to-an-application) · [Sync contracts](contracts.md)
+
 The app chooses what data to store and where to store it. The SDK moves that data
 and keeps track of what was sent.
 
@@ -20,20 +22,24 @@ a new database. Start with the [README](../README.md) for the basic setup.
 | Cursor or checkpoint | The saved position in the server change list |
 | Transaction | A group of database writes that all save or all undo together |
 
-## What each part does
+## Component boundaries
 
-```text
-Your app
-  -> local queue
-  -> sync client
-  -> HTTP or a direct call
-  -> gateway
-  -> chosen database adapter
-  -> your tables and the SDK tracking tables
-```
+The [architecture diagram](../README.md#how-it-works) shows the main sync path
+and the recovery and Kafka paths. The host chooses the data model, mounts the
+gateway, and manages routes, connections, and service lifetimes. FastAPI and
+SQLAlchemy are optional integrations.
 
-The main sync code does not need FastAPI or SQLAlchemy. Those are optional parts.
-The base package uses Pydantic to check data.
+| Component | Current behavior | Source and guide |
+| --- | --- | --- |
+| Device client and outbox | `SyncClient` coordinates enqueue, dispatch, retry, and pull. `SQLiteStore` commits outbox changes and checkpoints locally. The local development worker wakes after a successful enqueue and polls for remote changes. | [Client](../src/sync_sdk/client.py), [store](../src/sync_sdk/store.py), [scheduling](scheduling.md) |
+| Transport and gateway | The host provides an HTTP client or uses in-process transport. FastAPI can validate the boundary and pass trusted tenant context. The gateway applies scoped admission, validates mutations, and coordinates replay and ordered feeds through the adapter. | [Gateway](../src/sync_sdk/gateway.py), [HTTP routes](../src/sync_sdk/integrations/fastapi.py), [partitioning](partitioning.md) |
+| Configuration | Python registration or versioned YAML builds the same client and gateway. The host supplies the bindings, connection objects, and credentials. | [Configuration builders](../src/sync_sdk/configuration/builders.py), [YAML guide](configuration.md) |
+| Recovery | A PostgreSQL gateway can serve a consistent snapshot. The client stages and verifies the replacement, then promotes it in SQLite and preserves uncertain writes for reconciliation. | [Recovery guide](hybrid-recovery.md) |
+| Event delivery | A host-run relay reads a committed feed and publishes to Kafka. Coordinated deployments use checkpoints and leases. Delivery does not sit in the mutation transaction. | [Relay code](../src/sync_sdk/events/relay.py), [event guide](events.md) |
+| Diagnostics and telemetry | Telemetry and native playbooks are optional. The separate AI service can read configured evidence and return a validated advisory report. The operator owns corrective actions. | [Observability](observability.md), [diagnostics service](sync-sdk-ai-diagnostics-orchestration.md) |
+
+The [technical submission](sync-sdk-release-qualification.md#release-and-implementation-status)
+distinguishes local development from pushed and published versions.
 
 ## Choose fields and data checks
 
@@ -155,10 +161,11 @@ table or collection setup. The main pipeline does not need database-specific cod
 
 1. Save each group's data, row versions, change entries, and results together.
    A failed group must not leave only some of those writes saved.
-2. If the same mutation ID arrives again, return its saved result. Do not apply it
-   again. This must also hold when two requests arrive at the same time.
-3. Keep each mutation ID unique within the store. It must always refer to the same
-   request and client.
+2. An identical retry receives its saved result without applying the write again.
+   The gateway verifies client, tenant scope, and fingerprint where supported.
+   Keep this property under concurrent requests.
+3. Keep mutation IDs unique within the store. A reused ID with incompatible
+   identity must be refused.
 4. Check a row's version and save its new value as one protected step. Two writers
    must not both accept the same old version. Keep the version after a row is deleted.
 5. Give saved changes increasing numbers in the order they become visible. Once a
@@ -188,25 +195,28 @@ Do not commit inside the binding or write to an outside service.
 A binding may raise `MutationRejected` only before it changes any data for that
 mutation. Other write errors must stop and undo the whole group.
 
-The SDK keeps its tracking data in separate tables:
+The SDK keeps its tracking data in separate tables. Key tables include:
 
 | Table | What it keeps |
 | --- | --- |
-| `sync_clock` | The last server change number |
+| `sync_clock` | The last server change number and epoch in single-scope mode |
 | `sync_versions` | The last version of each row, including deleted rows |
 | `sync_processed_mutations` | Results for requests already handled |
 | `sync_change_log` | The list of server changes |
 | `sync_capture_checkpoints` | Whether each entity has a capture baseline |
 | `sync_captured_rows` | The last sync-visible database snapshot |
+| `sync_layout`, `sync_partitions`, `sync_partition_change_log` | Partition layout, tenant registry and clocks, and partition-scoped feed entries |
+| `sync_relay_checkpoints`, `sync_relay_leases` | Relay progress and fenced ownership |
+| `sync_schema_compatibility` | Schema version, minimum gateway version, and deployment mode |
 
-`initialize_sync_metadata(engine)` creates only these tables and the clock's
-starting row. If your own migrations create them, include `sync_metadata` and
-start `sync_clock` with ID `1` and sequence `0` for a new store.
+`initialize_sync_metadata(engine)` initializes SDK tracking tables and the
+metadata for the selected mode. Run it separately from the host's business-table
+migrations. See [release engineering](release-engineering.md#applying-migrations).
 
-The SQL adapter lets one gateway group write at a time. PostgreSQL and MySQL use
-a lock on the clock row; SQLite uses `BEGIN IMMEDIATE`. This keeps change numbers
-in the right order. Changing this to allow more writers needs another way to keep
-that promise.
+PostgreSQL and MySQL serialize writes on the clock for the requested scope.
+Tenant partitions can have independent clocks and feeds. SQLite uses
+`BEGIN IMMEDIATE` and serializes writes per database file. See
+[coordination and scaling](coordination-and-scaling.md).
 
 Your data and the tracking tables must share one database transaction. MySQL tables
 must use a storage engine that supports transactions. Outside writers do not take
@@ -242,9 +252,10 @@ state.
 `DirectTransport` calls the gateway in the same process.
 `create_sync_router()` adds sync routes to an existing FastAPI app.
 
-Your app checks who is allowed to call the routes and which data they may see.
-A gateway returns its whole store's change list. Use separate stores or a custom
-adapter to keep different users' data apart.
+The host authenticates callers and authorizes the full feed and snapshot
+projection in each scope. A single-scope gateway exposes one feed. A
+[partitioned gateway](partitioning.md) serves the feed selected by the host's
+verified `SyncContext`.
 
 `SyncClient(local, http)` still works. You can also pass `transport=` and use any
 store that follows `LocalStore`.

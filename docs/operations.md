@@ -1,5 +1,7 @@
 # Operations
 
+[Return to the docs index](README.md#deploy-and-operate) · [Deployment](deployment.md) · [Recovery runbook](restores.md#restore-procedure)
+
 ## Lifecycle and health
 
 `SyncRuntime` is optional. `start()` validates schema and database access;
@@ -103,9 +105,9 @@ floor.
 
 - Automatic feed/result retention is disabled pending replay-floor, relay and
   mutation-identity retention contracts; storage growth is unbounded.
-- Hybrid snapshot recovery is supported only for explicitly configured
-  PostgreSQL gateways. MySQL, MongoDB, SQLite and custom gateway snapshots fail
-  closed; replay of uncertain mutations still requires authoritative evidence.
+- Among the built-in adapters, hybrid snapshot recovery is supported for
+  explicitly configured PostgreSQL gateways. Replay of uncertain mutations
+  still requires authoritative evidence.
 - SQLite shared-WAL multi-host operation is unsupported.
 - Lock timeout does not guarantee tenant fairness or bound a whole request.
 - The supervisor bounds concurrency, not worst-case delivery latency.

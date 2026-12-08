@@ -6,59 +6,95 @@ failures, and pull server changes back to the device.
 > **Beta:** Core durability and database guarantees are tested. Public APIs may
 > change before version 1.0.
 
+The published release is [`offline-sync-sdk 0.2.0`](https://pypi.org/project/offline-sync-sdk/0.2.0/).
+The examples and measurements for new features below refer to the `0.3.0a1`
+development checkout. Run those examples from a source checkout containing
+the changes.
+
 Your application chooses the records, fields, database, authentication, and access
 rules. Sync SDK supplies the durable device outbox, synchronization loop, gateway,
 conflict checks, and database adapters.
+
+[Quick start](#try-it-locally) · [Installation](#install) · [Feature guides](docs/README.md) · [Deployment](docs/deployment.md) · [Benchmarks](#performance-evidence) · [Technical submission](docs/sync-sdk-release-qualification.md)
+
+## What’s new in the development checkout
+
+| Feature | How to use it |
+| --- | --- |
+| Event-driven sync and indexed SQLite enqueue | Run `SyncClient.run()` and enqueue through that client. A durable commit wakes the worker in this local checkout. The outbox index accelerates record-ID dependency lookups. [Example](#event-driven-sync-worker) · [Scheduling guide](docs/scheduling.md) |
+| Declarative configuration | Load strict versioned YAML and build a client or gateway using host-owned bindings. [Example](#declarative-yaml) · [Configuration guide](docs/configuration.md) |
+| Tenant-partitioned feeds | Provision tenants explicitly and mount the gateway with a host-authenticated `SyncContext`. [Example](#tenant-partitioned-sync) · [Partitioning guide](docs/partitioning.md) |
+| PostgreSQL snapshot recovery | Enable a stable snapshot projection, then recover a stopped device after a restore and epoch rotation. [Example](#postgresql-snapshot-recovery) · [Recovery guide](docs/hybrid-recovery.md) |
+| Optional Kafka relay | Publish committed changes to Kafka. Durable checkpoints and lease fencing are available with coordinated relay storage. [Relay setup](docs/events.md#set-it-up) |
+| Optional AI diagnostics service | Keep native playbooks in the SDK and opt in to read-only LangChain investigations for unknown or ambiguous failures. [Example](#optional-ai-diagnostics-service) · [Service guide](docs/sync-sdk-ai-diagnostics-orchestration.md) |
+| Security hardening | Supply a trusted context for partitioned routes. The transport refuses redirects, and new SQLite files use restrictive POSIX permissions. [Security policy](SECURITY.md) · [Verified controls](docs/sync-sdk-security-hardening.md) |
+
+See the [benchmark results](#performance-evidence) for SQLite enqueue, worker
+dispatch, PostgreSQL recovery, and diagnostics admission.
 
 ## Try it locally
 
 Run the complete pipeline against temporary SQLite databases:
 
 ```sh
-uv sync --extra sqlite
-uv run --extra sqlite python examples/pluggable_tasks.py
+uv sync --locked --extra sqlite
+uv run --locked --extra sqlite python examples/pluggable_tasks.py
 ```
 
 The example registers a task table, queues one offline change, synchronizes it
 through an in-process gateway, and prints the device and server records. It removes
 its temporary files when finished. See the
-[example source](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/examples/pluggable_tasks.py).
+[example source](examples/pluggable_tasks.py).
 
 ## Install
 
-Install the transport, server integration, and database adapter your application
-uses:
+### Published package
+
+Choose the extra for your database. These commands install the published
+`0.2.0` release. See its [release notes](https://github.com/VivekReddy10-08-2004/sync-sdk/releases/tag/v0.2.0)
+for that version's feature set.
 
 ```sh
 # Recommended production gateway
-pip install 'offline-sync-sdk[http,fastapi,postgres]'
+pip install 'offline-sync-sdk[http,fastapi,postgres]==0.2.0'
 
 # Other supported gateway databases
-pip install 'offline-sync-sdk[http,fastapi,mysql]'
-pip install 'offline-sync-sdk[http,fastapi,mongodb]'
+pip install 'offline-sync-sdk[http,fastapi,mysql]==0.2.0'
+pip install 'offline-sync-sdk[http,fastapi,mongodb]==0.2.0'
 
 # Local development or a small single-instance gateway
-pip install 'offline-sync-sdk[http,fastapi,sqlite]'
+pip install 'offline-sync-sdk[http,fastapi,sqlite]==0.2.0'
 
 # Optional OpenTelemetry support
-pip install 'offline-sync-sdk[http,fastapi,postgres,observability]'
+pip install 'offline-sync-sdk[http,fastapi,postgres,observability]==0.2.0'
 ```
 
 Python 3.12 or newer is required. The device outbox uses Python's built-in SQLite
 support. You provide the gateway database connection and credentials.
 
-Install `offline-sync-sdk[config]` to load versioned YAML and construct a
-client or gateway with host-provided bindings. See [declarative configuration](docs/configuration.md).
+### Development checkout
+
+Run these commands from the root of the source checkout containing the feature
+you want to try. The optional diagnostics service has a
+[separate environment](#optional-ai-diagnostics-service).
+
+```sh
+uv sync --locked --group dev --all-extras
+uv run --locked python examples/pluggable_tasks.py
+```
 
 ## Integration overview
 
 | Part | What you add |
 | --- | --- |
-| Server | Register records, build a gateway, and mount its routes. |
-| Device | Open the store, create the client, and enqueue changes. |
-| Worker | Run continuously or schedule one synchronization cycle. |
+| Server | [Register records, initialize storage, and mount sync routes](#add-sync-sdk-to-an-application). |
+| Device | [Open the store, create the client, and enqueue changes](#4-queue-and-synchronize-device-changes). |
+| Worker | [Start a continuous worker](#event-driven-sync-worker) or call `sync_once()` for one bounded cycle. |
 
 ## How it works
+
+The main path runs from the application to the gateway and authoritative
+database. Dashed edges show optional capabilities or the in-process transport.
 
 ```mermaid
 flowchart TB
@@ -66,14 +102,13 @@ flowchart TB
         direction LR
         app["Application"]
         client["SyncClient<br/>enqueue · sync_once · run"]
-        local[("SQLiteStore<br/>outbox · synced records<br/>cursor · retry state")]
-        local_note["enqueue: outbox only<br/>pull: records + cursor atomically"]
+        local[("SQLiteStore<br/>durable outbox · local replica<br/>cursor · epoch · retry state")]
 
         app -->|"enqueue mutation"| client
         client -->|"durable enqueue<br/>acknowledge · retry state"| local
-        local -->|"FIFO pending batch<br/>cursor"| client
+        local -->|"Eligible pending batch<br/>cursor"| client
         local -->|"read server-derived state"| app
-        local --- local_note
+        local -->|"Commit wakes active sync worker"| client
     end
 
     subgraph transport["Transport"]
@@ -86,7 +121,7 @@ flowchart TB
         direction LR
         access["Authentication<br/>authorization · tenant scope"]
         routes["FastAPI sync routes"]
-        gateway["SyncGateway<br/>validation · conflicts · idempotency"]
+        gateway["SyncGateway<br/>tenant scope · admission · replay"]
 
         access --> routes --> gateway
     end
@@ -96,9 +131,15 @@ flowchart TB
         transaction["One adapter transaction<br/>whole batch commits or rolls back"]
         records[("Business records<br/>+ sync versions")]
         results[("Processed mutation results<br/>for idempotent replay")]
-        feed[("Ordered change feed<br/>+ sequence clock")]
-        capture["Optional SQL change capture<br/>direct writes · triggers · cascades"]
+        feed[("Ordered change feed<br/>per-tenant clock when partitioned")]
+        snapshot["PostgreSQL snapshot<br/>rows · versions · epoch · cursor"]
     end
+
+    subgraph workers["Optional host-run workers"]
+        capture["SQL change capture<br/>direct writes · triggers · cascades"]
+        relay["EventRelay<br/>checkpoint · optional lease"]
+    end
+    kafka["Kafka broker"]
 
     client <-->|"push batches<br/>pull pages"| http
     http <--> network <--> access
@@ -111,13 +152,18 @@ flowchart TB
     feed -->|"changes after cursor"| gateway
     records -.->|"poll selected fields"| capture
     capture -.->|"append detected changes"| feed
+    gateway -.->|"Opt-in recovery"| snapshot
+    snapshot -.->|"Through gateway and client<br/>stage, verify, promote"| local
+    feed -.->|"Read committed changes"| relay
+    relay -.-> kafka
 
     retry["Retryable failures keep mutations pending<br/>stable IDs make replay safe"]
     http --- retry
 ```
 
 1. The application queues a mutation in the device outbox.
-2. The client sends pending mutations in bounded FIFO batches.
+2. The client sends eligible pending mutations in bounded batches. Dependency
+   and same-record ordering apply before priority.
 3. The gateway validates a batch and applies it in one database transaction.
 4. Each mutation result is saved for idempotent replay. Accepted changes also enter
    the ordered server feed.
@@ -126,10 +172,15 @@ flowchart TB
 7. After a failure or restart, synchronization resumes from the saved outbox,
    retry state, and cursor.
 
+The [architecture guide](docs/approach_architecture.md#component-boundaries)
+maps these paths to code and explains host ownership, YAML construction, and
+optional diagnostics. The [diagnostics diagram](#optional-ai-diagnostics-service)
+shows the advisory path separately from synchronization.
+
 ## Add Sync SDK to an application
 
 The following path uses PostgreSQL or another SQLAlchemy-supported backend. See
-the [MongoDB guide](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/mongodb.md)
+the [MongoDB guide](docs/mongodb.md)
 for document collection mapping.
 
 ### 1. Register records and fields
@@ -196,8 +247,10 @@ app = FastAPI()
 app.include_router(create_sync_router(lambda: gateway, prefix="/v1/sync"))
 ```
 
-The host application must authenticate these routes and enforce authorization and
-tenant isolation. A gateway exposes the full change feed of its configured store.
+The example mounts a single-scope router. The host must authenticate and authorize
+remote callers for the entire feed in that scope. Use the
+[partitioned gateway pattern](docs/deployment.md#host-integration) when a host
+serves multiple tenants.
 
 ### 4. Queue and synchronize device changes
 
@@ -227,16 +280,123 @@ Call `enqueue()` once for every application change. Do not enqueue the same logi
 change again after a send failure; the pending mutation keeps its stable ID and is
 retried safely.
 
-`sync_once()` performs a bounded amount of push and pull work. Use the continuous
-worker during the application lifetime:
+`sync_once()` performs a bounded amount of push and pull work. For interactive
+applications, keep the store and HTTP client open and run the continuous worker.
+
+## Event-driven sync worker
+
+Start one worker in the host's startup code and cancel it during shutdown,
+before closing its HTTP client and SQLite store. Here `sync` is the client from
+the integration example.
 
 ```python
-await sync.run(poll_interval=1)
+import asyncio
+from contextlib import suppress
+
+worker = asyncio.create_task(sync.run(poll_interval=1))
+try:
+    await sync.enqueue_async(
+        entity="tasks",
+        entity_id="2",
+        operation="create",
+        payload={"title": "Write to the outbox first"},
+    )
+    await wait_for_application_shutdown()  # Your application's lifetime hook.
+finally:
+    worker.cancel()
+    with suppress(asyncio.CancelledError):
+        await worker
 ```
+
+```mermaid
+sequenceDiagram
+    participant App as Application
+    participant Client as SyncClient
+    participant DB as SQLite worker
+    participant Sync as Sync loop
+    App->>Client: await enqueue_async(...)
+    Client->>DB: Enqueue mutation
+    DB->>DB: Commit durable outbox write
+    DB-->>Sync: Notify the worker
+    Client-->>App: Return locally committed mutation
+    Sync->>DB: Select eligible work and record dispatch
+    Sync->>Sync: Push and pull within batch limits
+```
+
+`enqueue_async()` waits for local persistence. Network I/O runs in the sync task.
+The worker coalesces notifications, polls for remote changes, and respects saved
+retry deadlines. See [outbox scheduling](docs/scheduling.md).
 
 Reopen the same SQLite file with the same client ID after a restart. Use one sync
 worker per local file, on the thread that opened it. `DirectTransport(gateway)` can
 replace HTTP when the client and gateway run in the same process.
+
+## Declarative YAML
+
+From the development checkout, run `uv sync --locked --extra config`.
+The [example YAML](examples/configuration/client.yaml) binds a device outbox
+and declares an inferred relationship between orders and customers:
+
+```yaml
+version: 1
+client:
+  sqlite_path: ./device.db
+  batch_size: 50
+entities:
+  - name: customer
+    client: {}
+  - name: order
+    client:
+      foreign_keys:
+        - fields: [customer_id]
+          entity: customer
+          target_fields: [id]
+```
+
+```python
+from sync_sdk.configuration import build_client, load_config
+
+config = load_config("examples/configuration/client.yaml")
+client = build_client(config, client_id="device-1", transport=transport)
+```
+
+The host supplies `transport` and owns the lifetime of the returned client's
+store. Use the [configuration guide](docs/configuration.md) for gateway bindings,
+validation rules, and the editor schema.
+
+## Tenant-partitioned sync
+
+```sh
+uv sync --locked --group dev --all-extras
+uv run --locked python examples/tenant_gateway.py
+```
+
+The example provisions two tenants, syncs a task for each, and reads each
+tenant's scoped record. In your application, derive `SyncContext` from a verified
+identity and bind each device database to its tenant. See the
+[tenant setup and admission limits](docs/partitioning.md).
+
+## PostgreSQL snapshot recovery
+
+Opt in on the server with `config.build(sessions, snapshot_projection="tasks-v1")`.
+After a database restore, rotate the gateway epoch before resuming traffic.
+When the device reaches `RecoveryRequired`, preserve its SQLite file and recover
+with the same projection:
+
+```python
+from sync_sdk import RecoveryRequired
+
+try:
+    await sync.sync_once()
+except RecoveryRequired:
+    await sync.recover(projection="tasks-v1")
+    await sync.reconcile_uncertain()
+```
+
+Recovery stages and verifies a snapshot before atomically promoting it. Pending
+mutations are preserved. Ambiguous transmissions stay held until an outcome can
+be verified. See the [PostgreSQL recovery guide](docs/hybrid-recovery.md) for
+requirements and the [restore runbook](docs/restores.md) for epoch rotation.
 
 ## Consistency and failure behavior
 
@@ -288,7 +448,7 @@ not captured by this SQL worker.
 | --- | --- | --- |
 | PostgreSQL | Production default | Row locking and transactions |
 | MySQL | Existing MySQL deployments | Transactional engine |
-| MongoDB | Document applications | Replica set or sharded cluster |
+| MongoDB | Document applications | Multi-document transactions on a replica set. Qualification uses a three-member replica set. |
 | SQLite | Development and small gateways | One local file |
 
 Every adapter implements the same gateway contract. SQL and MongoDB adapters
@@ -297,23 +457,49 @@ This favors correctness over maximum concurrent write throughput.
 
 ## Performance evidence
 
-![Backend benchmark: PostgreSQL, MySQL, and MongoDB applied all mutations without failures from concurrency 1 through 8; the chart compares concurrency 1 and 8 throughput and concurrency 8 p95 latency](https://raw.githubusercontent.com/VivekReddy10-08-2004/sync-sdk/258bad0235bb9a0056b9a36bbdb31fc63ea13b0a/docs/assets/backend-benchmark-comparison.svg)
+![Two local benchmark charts showing lower total SQLite enqueue time with indexed lookup and lower p95 commit-to-dispatch latency with event-driven worker notifications. Both vertical axes are logarithmic.](docs/assets/sqlite-worker-qualification.svg)
 
-PostgreSQL 16, MySQL 8.4, and MongoDB 8.0 applied all 12,000 measured mutations
-across concurrency levels 1, 2, 4, and 8 with zero failures. Rising latency shows
-batches queuing behind each adapter's shared sequence clock.
+### SQLite enqueue and worker latency · local
 
-Run a SQLite smoke benchmark:
+At **20,000 mutations**, the indexed record-ID lookup reduced durable enqueue
+time from **1,271.31 s to 28.33 s**. Throughput rose from **15.7 to 705.9
+mutations/s**. Both runs averaged seven SQL statements per mutation and kept
+the same WAL and full synchronous commit settings.
+
+Worker latency is measured from the SQLite commit to successful entry into the
+transport's push method. Each workload used three local trials, a scripted
+link, and a one-second fallback poll interval.
+
+| Workload | Polling p50 / p95 / p99 (ms) | Event-driven p50 / p95 / p99 (ms) |
+| --- | ---: | ---: |
+| Idle | 979.38 / 1,001.90 / 1,002.73 | 3.99 / 8.91 / 11.64 |
+| Concurrent producers | 969.29 / 981.19 / 984.24 | 21.50 / 44.86 / 50.48 |
+| Sustained producers | 2,756.56 / 5,036.07 / 5,335.34 | 8.33 / 18.86 / 24.28 |
+| Scripted interruption | 251.24 / 1,265.12 / 1,272.41 | 247.96 / 264.17 / 268.55 |
+
+Idle median latency fell below 5 ms. The idle p95 and p99 include durable
+dispatch preparation and remain above 5 ms. All worker trials acknowledged
+every accepted mutation. Interruption samples include retry backoff.
+[Workloads and raw evidence](docs/qualification-evidence.md#event-driven-sync-worker)
 
 ```sh
-uv run --extra sqlite python benchmarks/sync_throughput.py \
-  --mutations 1000 --warmup 100 --batch-size 100 --concurrency 1 \
-  --fail-on-errors --output benchmark-sqlite.json
+uv run --locked python benchmarks/enqueue_scaling.py 20000
+uv run --locked python benchmarks/worker_dispatch.py --label event-driven
 ```
 
-The [benchmark guide](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/benchmarks.md)
-defines the metrics, environment, correctness audit, and commands for every
-backend.
+### Recovery, partitioning, and diagnostics · hosted runners
+
+| Workload | Result |
+| --- | --- |
+| 30-minute PostgreSQL recovery soak | 180,800 committed writes, three snapshot recoveries, five passing correctness audits, and zero retries. [Workflow evidence](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47948522998/job/147080202491) |
+| Single- vs. four-partition adapter trials | Median throughput rose from 273 to 390 mutations/s on PostgreSQL, 252 to 358 on MySQL, and 354 to 465 on MongoDB. All 18 correctness audits passed. [Distributed scalability report](docs/releases/distributed-scalability.md) |
+| Six-request diagnostics burst with a scripted model | One replica completed the burst in 244 ms with one investigation and five fallbacks. Two replicas completed it in 212 ms with two investigations and four fallbacks. Local SDK enqueue succeeded in both cases. [CI evidence](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47958776805/artifacts/16122129238) |
+
+These are workload-specific shared-runner results. The diagnostics burst
+exercises admission and fallback with a fixture model. See the
+[benchmark guide](docs/benchmarks.md) for adapter commands and the
+[technical submission](docs/sync-sdk-release-qualification.md#verification)
+for the tested commits and environments.
 
 ## Observability
 
@@ -331,12 +517,41 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` for the collector and call
 `monitoring.shutdown()` during application shutdown. Monitoring failures do not
 stop synchronization, and payloads or record identifiers are not used as metric
 labels. See the
-[observability guide](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/observability.md)
+[observability guide](docs/observability.md)
 for metrics, traces, SigNoz setup, and alert suggestions.
 
-Native [diagnostic playbooks](docs/diagnostics.md) can explain failures locally.
-The [optional AI diagnostics add-on](docs/sync-sdk-ai-diagnostics-orchestration.md)
-runs a read-only LangChain investigator as a separate service.
+## Optional AI diagnostics service
+
+Native [diagnostic playbooks](docs/diagnostics.md) explain known failures locally.
+The optional service runs bounded LangChain investigations for unknown failures.
+The host can also enable investigation when several playbooks match. The model
+can request authorized read-only evidence. The SDK validates the report and uses
+the native fallback if the service cannot return a usable investigation.
+
+```mermaid
+flowchart LR
+    Incident[Sanitized incident] --> Playbook[Native playbook match]
+    Playbook -->|Known failure| Report[Advisory report]
+    Playbook -->|Unknown or ambiguous with opt-in| Service[Optional diagnostics service]
+    Service <--> Evidence[Scoped read-only evidence]
+    Service --> Validate[SDK report validation]
+    Validate --> Report
+    Service -.->|Unavailable| Fallback[Native fallback]
+    Validate -.->|Invalid report| Fallback
+```
+
+Set `SYNC_DIAGNOSTICS_TOKEN`, `SYNC_DIAGNOSTICS_MODEL`, and
+`SYNC_DIAGNOSTICS_MODEL_URL` in the service environment, then run:
+
+```sh
+uv sync --project services/ai-diagnostics --locked
+uv run --project services/ai-diagnostics --locked \
+  uvicorn sync_diagnostics_service.app:from_env --factory --host 127.0.0.1 --port 8001
+```
+
+Configure an SDK `RemoteDiagnosticClient` with the service URL and bearer
+credential. The [service guide](docs/sync-sdk-ai-diagnostics-orchestration.md#enable-the-sdk-integration)
+shows dispatcher setup, model credentials, host evidence bindings, and fallback.
 
 ## Test and develop
 
@@ -348,27 +563,29 @@ uv run pytest -q
 ```
 
 GitHub Actions runs the suite on Python 3.12, 3.13, and 3.14, builds and installs
-the package, and verifies live PostgreSQL, MySQL, and MongoDB adapters. The
-[testing report](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/TESTING.md)
-records exact versions, commands, expected skips, measured results, and release
-checks.
+the package, and verifies live PostgreSQL, MySQL, MongoDB, and Kafka. The
+[testing guide](TESTING.md) lists commands, live test prerequisites, and
+artifact locations.
 
-The `app/` directory contains a sample FastAPI gateway:
+The `app/` directory contains a [reference FastAPI gateway](docs/deployment.md#reference-application).
+Run it on loopback for development. Apply the [host security controls](SECURITY.md)
+before exposing sync routes remotely.
 
 ```sh
-uv run --extra gateway alembic upgrade head
-uv run --extra gateway uvicorn app.main:app --reload
+uv sync --locked --extra gateway
+uv run --locked --extra gateway python -m app.migrate
+uv run --locked --extra gateway uvicorn app.main:app --host 127.0.0.1
 ```
 
 ## Current scope
 
-- Hybrid snapshot recovery is opt-in for PostgreSQL gateways only. MySQL,
-  MongoDB, SQLite and custom gateway snapshot recovery fail closed while their
-  ordinary synchronization paths remain supported.
+- Among the built-in adapters, only PostgreSQL provides opt-in snapshot
+  recovery. MySQL, MongoDB, and SQLite support ordinary sync. See the
+  [recovery support matrix](docs/hybrid-recovery.md#release-support-policy).
 - Synchronization metadata is not automatically pruned and can grow without
   bound. Monitor local and server `storage_growth()` plus database free space;
   do not manually delete SDK metadata. See the
-  [retention contract](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/retention.md).
+  [retention contract](docs/retention.md).
 - The host application owns authentication, authorization, tenant isolation,
   database credentials, schema migrations, backups, and retention.
 - Existing server rows are not emitted automatically. The first SQL capture scan
@@ -383,16 +600,16 @@ uv run --extra gateway uvicorn app.main:app --reload
 
 For composite keys, linked tables, custom schemas, custom adapters, and metadata
 tables, see the
-[setup and adapter guide](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/approach_architecture.md).
+[setup and adapter guide](docs/approach_architecture.md).
 
 ## Contributing and security
 
-See [CONTRIBUTING.md](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/CONTRIBUTING.md)
+See [CONTRIBUTING.md](CONTRIBUTING.md)
 for development setup and DCO sign-off. Report vulnerabilities privately through
 the process in
-[SECURITY.md](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/SECURITY.md).
+[SECURITY.md](SECURITY.md).
 
 ## License
 
 Sync SDK is available under the
-[MIT License](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/LICENSE).
+[MIT License](LICENSE).

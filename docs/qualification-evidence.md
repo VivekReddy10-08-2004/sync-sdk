@@ -167,3 +167,28 @@ refreshes schema definitions. Payload-key relationships still use the
 entity-level lookup, and an explicitly configured queue limit still counts
 unresolved rows through the status index. The scaling run exercised
 record-ID relationships with the default queue configuration.
+
+## Event-driven sync worker
+
+Three local trials per implementation used a one-second poll interval, durable
+SQLite, the same CPU affinity, and a scripted link. Latency starts after the
+SQLite enqueue commit and ends on entry to the successful transport push.
+Interrupted trials include time queued during the outage and retry backoff.
+
+| Workload | Polling p50 / p95 / p99 (ms) | Event-driven p50 / p95 / p99 (ms) |
+| --- | --- | --- |
+| Idle | 979.38 / 1,001.90 / 1,002.73 | 3.99 / 8.91 / 11.64 |
+| Concurrent producers | 969.29 / 981.19 / 984.24 | 21.50 / 44.86 / 50.48 |
+| Sustained producers | 2,756.56 / 5,036.07 / 5,335.34 | 8.33 / 18.86 / 24.28 |
+| Scripted interruptions | 251.24 / 1,265.12 / 1,272.41 | 247.96 / 264.17 / 268.55 |
+
+The sustained test used eight producers with 250 mutations each. All workloads
+acknowledged every accepted mutation and left an empty outbox. Once the scripted
+link returned, the median wait was 163.25 ms for polling and 159.30 ms for the
+event-driven loop. The persisted retry deadline still determined the next
+attempt. A separate idle probe measured commit to sync-cycle start at 0.35 ms
+p50, 0.44 ms p95 and 3.40 ms p99. This probe excludes dispatch preparation
+and its durable SQLite write.
+
+Local samples and environment metadata are in
+`artifacts/qualification/worker-notification-evidence.tar.gz`.

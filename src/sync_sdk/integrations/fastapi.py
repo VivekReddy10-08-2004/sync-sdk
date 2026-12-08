@@ -32,6 +32,7 @@ from ..operations import (
     check_startup,
 )
 from ..ports import (
+    DEFAULT_MAX_REQUEST_BYTES,
     InvalidSnapshotPageToken,
     MutationIdentityConflict,
     PartitioningRequired,
@@ -174,7 +175,7 @@ def create_sync_router(
     *,
     get_context: Callable[..., SyncContext | None] | None = None,
     prefix: str = "/v1/sync",
-    max_request_bytes: int = 8 * 1024 * 1024,
+    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
 ) -> APIRouter:
     """Dependency providers may apply application authentication/tenant scoping.
 

@@ -200,6 +200,22 @@ async def test_snapshot_recovery_promotes_atomically_and_classifies_outbox(tmp_p
         store.close()
 
 
+async def test_snapshot_revalidates_unsent_oversized_hold(tmp_path):
+    store, transport = recovery_fixture(tmp_path)
+    with store:
+        client = SyncClient(store, transport=transport)
+        mutation = client.enqueue(
+            entity="items", entity_id="a", operation="create", payload={"v": "large"}
+        )
+        assert store._prepare_dispatch(1, lambda _: 0)[3]
+        await client.recover(projection="projection-v1")
+        (diagnostic,) = store.diagnostics()
+        assert diagnostic.dispatch_count == 0
+        assert diagnostic.last_error == "Recovery conflict: record already exists"
+        with pytest.raises(ValueError, match="recovery-held"):
+            store.release(mutation.mutation_id)
+
+
 async def test_corrupt_snapshot_never_changes_readable_replica(tmp_path):
     store, transport = recovery_fixture(tmp_path, corrupt=True)
     client = SyncClient(store, transport=transport)

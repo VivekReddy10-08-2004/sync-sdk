@@ -26,24 +26,14 @@ relay checkpoints, the oldest consistent snapshot, and the advertised replay
 horizon. A restored database starts a different generation; retention cannot
 substitute for epoch validation.
 
-## Future pruning protocol
+## Replay-floor enforcement
 
-Before any server history is removed:
-
-1. Produce and durably publish a snapshot representing one authoritative
-   committed position and epoch.
-2. Establish the minimum supported replay position no newer than that snapshot.
-3. Verify every durable relay checkpoint is at or beyond the proposed boundary,
-   or move that consumer through its documented recovery workflow.
-4. Preserve processed mutation identities whose retries are still accepted.
-5. Prune only in bounded transactions and expose the resulting boundary.
-
-A request below the boundary must return a typed history-expired recovery error.
-The client then follows the hybrid-recovery contract: stage a consistent
-snapshot, classify pending mutations, reconcile uncertain transmissions, and
-promote the recovered replica atomically. `SyncGateway` enforces a floor
-reported by an adapter on pull and when reported by its write transaction.
-The shipped stores provide no operator API for advancing a floor or pruning.
+`SyncGateway` enforces an adapter-reported floor on pull and when the write
+transaction reports one. A cursor below that floor receives the typed
+`history_expired` recovery error. PostgreSQL can stage and promote a consistent
+snapshot through the [hybrid recovery protocol](hybrid-recovery.md). The built-in
+stores provide no operator API for advancing a floor or deleting history. Safe
+compaction is tracked in [issue #6](https://github.com/VivekReddy10-08-2004/sync-sdk/issues/6).
 
 ## Current diagnostics
 

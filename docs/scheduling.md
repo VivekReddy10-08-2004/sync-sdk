@@ -1,12 +1,11 @@
 # Outbox scheduling
 
+[Return to the docs index](README.md#integrate-a-client-and-gateway) · [Worker example](../README.md#event-driven-sync-worker) · [Sync contracts](contracts.md)
+
 `SQLiteStore` decides which pending mutations to send, and in what order. With
-default options it behaves exactly like 0.2.0: mutations go out in the order
-they were enqueued. The options below let an application declare
+default options, eligible mutations go out in enqueue order. Applications can declare
 prerequisites, prioritize independent work, delay work, and hold or drop
 mutations that need attention.
-
-> Status: implemented on the `queueing-support` branch; not yet released.
 
 ## Eligibility
 
@@ -25,7 +24,7 @@ A pending mutation is sent only when all of these hold:
 | `deferred` | Waiting for its `not_before` time. |
 | `blocked` | A prerequisite is not applied yet. |
 | `queued_behind` | An earlier mutation for the same record is not eligible. |
-| `quarantined` | Held by the application; never sent until released. Holds later mutations for its record. |
+| `quarantined` | Held for resolution. Holds later mutations for its record. |
 | `stalled` | Pending, and cannot be sent until someone acts (also counted as `blocked` or `queued_behind`). |
 | `dependency_failed` | Pending and transitively held by a terminal prerequisite failure. |
 | `dispatched_unacknowledged` | Sent at least once with no result; it may have committed. |
@@ -174,10 +173,30 @@ Each `defer()` adds 1 to the mutation's `attempts` and records `error` as
 | `release(id)` | Quarantined | Returns to the schedule. |
 | `cancel(id)` | Pending or quarantined, and **never dispatched** | Becomes `cancelled`; never sent. |
 
-The client records each dispatch before sending (`mark_dispatched`). A
-mutation that was dispatched may have committed even if no response arrived,
-so it cannot be cancelled. Let it sync, or apply a compensating mutation. If
-a result arrives for a quarantined mutation, it is stored as usual.
+SQLite selects eligible mutations and records their dispatch claims in the
+same transaction. Cancellation succeeds only if it wins that transaction.
+A claimed mutation may already have committed, so cancellation is refused.
+A late result can still settle a quarantined mutation.
+
+## HTTP batch limits
+
+HTTP batches honor both `SyncClient(batch_size=...)` and the serialized JSON
+body size. The client and FastAPI router both default to 8 MiB. Set a smaller
+limit with `HTTPTransport(http, max_request_bytes=...)` when a gateway or
+proxy has a lower cap.
+
+SQLite durably quarantines an individual mutation above the configured limit
+with a `request_too_large` reason. Its record and dependents stay blocked
+while unrelated work can continue. If the server returns HTTP 413 on a batch,
+the client lowers its push batch count for the lifetime of that client and
+retries using the same mutation IDs. A 413 on a single mutation also
+quarantines it in SQLite. The client retains dispatch history because an
+earlier attempt may have committed.
+
+Inspect held items with `store.diagnostics()`. For an unsent item, cancel it
+and enqueue a replacement, or raise the limit and release the original item.
+For an item with a dispatch history, use `await client.reconcile_uncertain()`
+to check for an authoritative outcome.
 
 ## Admission limit
 
@@ -188,6 +207,23 @@ store = SQLiteStore("device.db", client_id="device-1", max_pending=10_000)
 When pending plus quarantined mutations reach `max_pending`, `enqueue()`
 raises `QueueFull` and stores nothing. Re-enqueuing a mutation that was
 already accepted succeeds, so retrying the same call is safe.
+
+## Continuous worker and asynchronous enqueue
+
+Run one `SyncClient.run(poll_interval=1)` task per local store. Enqueue through
+that client to wake the worker after the durable commit. Multiple commits can
+share one wakeup. The worker polls for remote changes and writes made directly
+through the store. A saved retry deadline still gates network attempts.
+
+Use `await client.enqueue_async(...)` to perform SQLite work on the serialized
+store worker. The call waits for local persistence. If the caller cancels after
+submission, the SQLite operation can still commit and wake the sync worker.
+The worker accepts up to 256 submitted operations and waits for capacity under
+load. Synchronous `enqueue()`, direct reads, and store close can block the
+calling thread. Cancel and await the sync task before closing its resources.
+
+The [worker dispatch results](qualification-evidence.md#event-driven-sync-worker)
+compare durable commit-to-dispatch latency with polling.
 
 ## Upgrading an existing database
 
@@ -209,7 +245,7 @@ outbox schema is newer than this version supports is refused, not modified.
   row to evaluate the rules. This suits device-sized queues: with 10,000 queued
   mutations, `pending(100)` took about 280 ms on a workstation. Very large
   backlogs need incremental indexes.
-- A poison batch (failure class F8 in [contracts](contracts.md)) is not
-  detected automatically. Use `quarantine()` or `defer()` once the cause is
-  known.
-- Periodic and adaptive policies are not implemented.
+- For other poison batches (failure class F8 in [contracts](contracts.md)),
+  use `quarantine()` or `defer()` once the cause is known.
+- Per-mutation delays follow `not_before`. Host-defined periodic jobs and
+  adaptive scheduling policies are outside the outbox scheduler.

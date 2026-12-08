@@ -1,5 +1,7 @@
 # Throughput benchmarks
 
+[Return to the docs index](README.md#verify-and-submit) · [Benchmark overview](../README.md#performance-evidence) · [Qualification evidence](qualification-evidence.md)
+
 The repository includes a repeatable benchmark for the gateway and SQL or MongoDB
 storage adapter. It measures independent create mutations in process, so it
 excludes HTTP handling, client networking, and synchronization over a real network.

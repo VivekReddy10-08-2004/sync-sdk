@@ -95,6 +95,13 @@ class PartitioningRequired(Exception):
         return {"code": self.WIRE_CODE, "message": str(self)}
 
 
+DEFAULT_MAX_REQUEST_BYTES = 8 * 1024 * 1024
+
+
+class PushTooLarge(ValueError):
+    """A mutation request exceeds the local or remote HTTP body limit."""
+
+
 class RetryableError(Exception):
     """A transport can be retried without changing mutation IDs."""
 
