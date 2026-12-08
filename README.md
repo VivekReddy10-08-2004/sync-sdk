@@ -6,10 +6,11 @@ failures, and pull server changes back to the device.
 > **Beta:** Core durability and database guarantees are tested. Public APIs may
 > change before version 1.0.
 
-The published release is [`offline-sync-sdk 0.2.0`](https://pypi.org/project/offline-sync-sdk/0.2.0/).
-The examples and measurements for new features below refer to the `0.3.0a1`
-development checkout. Run those examples from a source checkout containing
-the changes.
+This guide covers the `offline-sync-sdk 0.3.0a1` alpha, including its
+examples and performance measurements. The
+[`0.2.0` stable release](https://pypi.org/project/offline-sync-sdk/0.2.0/)
+has its own [release notes](https://github.com/VivekReddy10-08-2004/sync-sdk/releases/tag/v0.2.0).
+Run repository examples from a matching source checkout.
 
 Your application chooses the records, fields, database, authentication, and access
 rules. Sync SDK supplies the durable device outbox, synchronization loop, gateway,
@@ -17,11 +18,11 @@ conflict checks, and database adapters.
 
 [Quick start](#try-it-locally) · [Installation](#install) · [Feature guides](docs/README.md) · [Security](#security-and-host-responsibilities) · [Diagnostics](#native-diagnostics) · [AI setup](#optional-ai-diagnostics-service) · [Deployment](docs/deployment.md) · [Benchmarks](#performance-evidence) · [Technical submission](docs/sync-sdk-release-qualification.md)
 
-## What’s new in the development checkout
+## What’s new in 0.3.0a1
 
 | Feature | How to use it |
 | --- | --- |
-| Event-driven sync and indexed SQLite enqueue | Run `SyncClient.run()` and enqueue through that client. A durable commit wakes the worker in this local checkout. The outbox index accelerates record-ID dependency lookups. [Example](#event-driven-sync-worker) · [Scheduling guide](docs/scheduling.md) |
+| Event-driven sync and indexed SQLite enqueue | Run `SyncClient.run()` and enqueue through that client. A durable commit wakes the worker. The outbox index accelerates record-ID dependency lookups. [Example](#event-driven-sync-worker) · [Scheduling guide](docs/scheduling.md) |
 | Atomic dispatch and byte-aware HTTP batches | SQLite claims mutations before sending, so cancellation and dispatch cannot both succeed. HTTP batching limits serialized bytes as well as count. Oversized mutations enter durable quarantine while unrelated work continues. [Batch limits and resolution](docs/scheduling.md#http-batch-limits) |
 | Declarative configuration | Load strict versioned YAML and build a client or gateway using host-owned bindings. [Example](#declarative-yaml) · [Configuration guide](docs/configuration.md) |
 | Tenant-partitioned feeds | Provision tenants explicitly and mount the gateway with a host-authenticated `SyncContext`. [Example](#tenant-partitioned-sync) · [Partitioning guide](docs/partitioning.md) |
@@ -49,11 +50,16 @@ its temporary files when finished. See the
 
 ## Install
 
-### Published package
+### PyPI packages
 
-Choose the extra for your database. These commands install the published
-`0.2.0` release. See its [release notes](https://github.com/VivekReddy10-08-2004/sync-sdk/releases/tag/v0.2.0)
-for that version's feature set.
+Pin the alpha explicitly when installing it from PyPI. For example, a
+PostgreSQL gateway can use:
+
+```sh
+pip install 'offline-sync-sdk[http,fastapi,postgres]==0.3.0a1'
+```
+
+For the stable `0.2.0` release, choose the extras for your application:
 
 ```sh
 # Recommended production gateway
@@ -521,7 +527,7 @@ Send live performance metrics to Grafana with the
 [dashboard and setup guide](docs/observability.md#connect-to-grafana), or
 send telemetry to SigNoz.
 
-![Grafana dashboard showing sync latency, queue depth, mutation outcomes, retries, and admission rejections](docs/assets/grafana-performance-preview.png)
+![Grafana dashboard showing sync latency, queue depth, mutation outcomes, retries, and admission rejections](https://raw.githubusercontent.com/VivekReddy10-08-2004/sync-sdk/9d591baf9328a514160b6410fc55d9b9697a6415/docs/assets/grafana-performance-preview.png)
 
 *Local test run with simulated connection interruptions and gateway admission limits.*
 

@@ -45,6 +45,8 @@ versioning while allowing breaking API changes before version 1.0.
   coalesced wakeups, asynchronous enqueue, and periodic remote polling.
 - A [developer documentation index](docs/README.md) covering integration,
   deployment, recovery, diagnostics, and verification.
+- An [importable Grafana dashboard](docs/observability.md#connect-to-grafana)
+  for live latency, queue depth, throughput, retries, and admission rejections.
 
 ### Changed
 
