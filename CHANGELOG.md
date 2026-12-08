@@ -5,10 +5,12 @@ versioning while allowing breaking API changes before version 1.0.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 ### Added
 
 - Versioned SQL and MongoDB schema compatibility markers with explicit legacy
-  migration, operation-time enforcement, and a `0.3.0a1` prerelease version.
+  migration and operation-time enforcement.
 - Composable runtime draining and structured startup, readiness, and liveness
   checks with an optional FastAPI health router.
 - Configurable SQL lock waits, exclusive persistent SQLite store ownership, and
@@ -149,4 +151,5 @@ versioning while allowing breaking API changes before version 1.0.
   and 8 benchmark matrix with zero failed mutations.
 - The full local suite passed with 58 tests and 3 expected environment skips.
 
-[Unreleased]: https://github.com/VivekReddy10-08-2004/sync-sdk/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/VivekReddy10-08-2004/sync-sdk/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/VivekReddy10-08-2004/sync-sdk/compare/v0.2.0...v0.3.0

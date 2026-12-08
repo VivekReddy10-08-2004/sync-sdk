@@ -3,7 +3,7 @@ name = "sync-sdk-diagnostics-service"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "offline-sync-sdk[http]==0.3.0a1",
+    "offline-sync-sdk[http]==0.3.0",
     "fastapi>=0.116,<1",
     "langchain>=1.2,<2",
     "langsmith>=0.16,<1",

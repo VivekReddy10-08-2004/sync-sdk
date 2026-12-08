@@ -6,10 +6,9 @@ failures, and pull server changes back to the device.
 > **Beta:** Core durability and database guarantees are tested. Public APIs may
 > change before version 1.0.
 
-This guide covers the `offline-sync-sdk 0.3.0a1` alpha, including its
-examples and performance measurements. The
-[`0.2.0` stable release](https://pypi.org/project/offline-sync-sdk/0.2.0/)
-has its own [release notes](https://github.com/VivekReddy10-08-2004/sync-sdk/releases/tag/v0.2.0).
+This guide covers `offline-sync-sdk 0.3.0`, including its examples and
+performance measurements. See the [upgrade guide](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/v0.3.0/docs/release-engineering.md#upgrading-from-020)
+before moving a `0.2.0` deployment to this release.
 Run repository examples from a matching source checkout.
 
 Your application chooses the records, fields, database, authentication, and access
@@ -18,7 +17,7 @@ conflict checks, and database adapters.
 
 [Quick start](#try-it-locally) · [Installation](#install) · [Feature guides](docs/README.md) · [Security](#security-and-host-responsibilities) · [Diagnostics](#native-diagnostics) · [AI setup](#optional-ai-diagnostics-service) · [Deployment](docs/deployment.md) · [Benchmarks](#performance-evidence) · [Technical submission](docs/sync-sdk-release-qualification.md)
 
-## What’s new in 0.3.0a1
+## What’s new in 0.3.0
 
 | Feature | How to use it |
 | --- | --- |
@@ -52,28 +51,21 @@ its temporary files when finished. See the
 
 ### PyPI packages
 
-Pin the alpha explicitly when installing it from PyPI. For example, a
-PostgreSQL gateway can use:
-
-```sh
-pip install 'offline-sync-sdk[http,fastapi,postgres]==0.3.0a1'
-```
-
-For the stable `0.2.0` release, choose the extras for your application:
+Choose the extras for your application:
 
 ```sh
 # Recommended production gateway
-pip install 'offline-sync-sdk[http,fastapi,postgres]==0.2.0'
+pip install 'offline-sync-sdk[http,fastapi,postgres]'
 
 # Other supported gateway databases
-pip install 'offline-sync-sdk[http,fastapi,mysql]==0.2.0'
-pip install 'offline-sync-sdk[http,fastapi,mongodb]==0.2.0'
+pip install 'offline-sync-sdk[http,fastapi,mysql]'
+pip install 'offline-sync-sdk[http,fastapi,mongodb]'
 
 # Local development or a small single-instance gateway
-pip install 'offline-sync-sdk[http,fastapi,sqlite]==0.2.0'
+pip install 'offline-sync-sdk[http,fastapi,sqlite]'
 
 # Optional OpenTelemetry support
-pip install 'offline-sync-sdk[http,fastapi,postgres,observability]==0.2.0'
+pip install 'offline-sync-sdk[http,fastapi,postgres,observability]'
 ```
 
 Python 3.12 or newer is required. The device outbox uses Python's built-in SQLite

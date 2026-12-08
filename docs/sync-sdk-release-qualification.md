@@ -8,8 +8,7 @@ checkpoint atomically. Start with the [developer documentation](README.md).
 
 ## Release and implementation status
 
-The published package is [offline-sync-sdk 0.2.0](https://pypi.org/project/offline-sync-sdk/0.2.0/).
-The development checkout declares `0.3.0a1` and includes the cumulative
+The [0.3.0 release](https://pypi.org/project/offline-sync-sdk/0.3.0/) includes the cumulative
 recovery and qualification work. See the [changelog](../CHANGELOG.md) for
 changes, compatibility, and the latest local verification.
 
