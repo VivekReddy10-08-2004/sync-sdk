@@ -464,7 +464,7 @@ This favors correctness over maximum concurrent write throughput.
 
 ## Performance evidence
 
-![Two local benchmark charts showing lower total SQLite enqueue time with indexed lookup and lower p95 commit-to-dispatch latency with event-driven worker notifications. Both vertical axes are logarithmic.](docs/assets/sqlite-worker-qualification.svg)
+![Two local benchmark charts showing lower total SQLite enqueue time with indexed lookup and lower p95 commit-to-dispatch latency with event-driven worker notifications. Both vertical axes are logarithmic.](https://raw.githubusercontent.com/VivekReddy10-08-2004/sync-sdk/9d591baf9328a514160b6410fc55d9b9697a6415/docs/assets/sqlite-worker-qualification.svg)
 
 ### SQLite enqueue and worker latency · local
 
