@@ -1,0 +1,517 @@
+{
+  "$defs": {
+    "ClientConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "backoff_base": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "title": "Backoff Base",
+          "type": "number"
+        },
+        "backoff_cap": {
+          "default": 60,
+          "exclusiveMinimum": 0,
+          "title": "Backoff Cap",
+          "type": "number"
+        },
+        "batch_size": {
+          "default": 100,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Batch Size",
+          "type": "integer"
+        },
+        "max_batches": {
+          "default": 10,
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "title": "Max Batches",
+          "type": "integer"
+        },
+        "max_retry_after": {
+          "default": 3600,
+          "exclusiveMinimum": 0,
+          "title": "Max Retry After",
+          "type": "number"
+        },
+        "scheduling": {
+          "$ref": "#/$defs/SchedulingConfig"
+        },
+        "sqlite_path": {
+          "format": "path",
+          "title": "Sqlite Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sqlite_path"
+      ],
+      "title": "ClientConfig",
+      "type": "object"
+    },
+    "ClientEntityConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "foreign_keys": {
+          "items": {
+            "$ref": "#/$defs/ForeignKeyConfig"
+          },
+          "title": "Foreign Keys",
+          "type": "array"
+        },
+        "schema_version": {
+          "default": 1,
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        }
+      },
+      "title": "ClientEntityConfig",
+      "type": "object"
+    },
+    "DiagnosticConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "investigation": {
+          "$ref": "#/$defs/DiagnosticInvestigationConfig"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiagnosticModelConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "DiagnosticConfig",
+      "type": "object"
+    },
+    "DiagnosticInvestigationConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "max_elapsed_seconds": {
+          "default": 90,
+          "exclusiveMinimum": 0,
+          "maximum": 900,
+          "title": "Max Elapsed Seconds",
+          "type": "number"
+        },
+        "max_model_calls": {
+          "default": 2,
+          "maximum": 5,
+          "minimum": 1,
+          "title": "Max Model Calls",
+          "type": "integer"
+        }
+      },
+      "title": "DiagnosticInvestigationConfig",
+      "type": "object"
+    },
+    "DiagnosticModelConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_http_loopback": {
+          "default": false,
+          "title": "Allow Http Loopback",
+          "type": "boolean"
+        },
+        "api_key_env": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key Env"
+        },
+        "base_url": {
+          "title": "Base Url",
+          "type": "string"
+        },
+        "json_mode": {
+          "default": false,
+          "title": "Json Mode",
+          "type": "boolean"
+        },
+        "max_output_tokens": {
+          "default": 1024,
+          "maximum": 32768,
+          "minimum": 16,
+          "title": "Max Output Tokens",
+          "type": "integer"
+        },
+        "max_retries": {
+          "default": 1,
+          "maximum": 5,
+          "minimum": 0,
+          "title": "Max Retries",
+          "type": "integer"
+        },
+        "model": {
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "temperature": {
+          "default": 0,
+          "maximum": 2,
+          "minimum": 0,
+          "title": "Temperature",
+          "type": "number"
+        },
+        "timeout_seconds": {
+          "default": 30,
+          "exclusiveMinimum": 0,
+          "maximum": 600,
+          "title": "Timeout Seconds",
+          "type": "number"
+        }
+      },
+      "required": [
+        "base_url",
+        "model"
+      ],
+      "title": "DiagnosticModelConfig",
+      "type": "object"
+    },
+    "EntityConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientEntityConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "gateway": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayEntityConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "maxLength": 191,
+          "minLength": 1,
+          "pattern": "^[^\\x00]+$",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "EntityConfig",
+      "type": "object"
+    },
+    "ForeignKeyConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "entity": {
+          "maxLength": 191,
+          "minLength": 1,
+          "pattern": "^[^\\x00]+$",
+          "title": "Entity",
+          "type": "string"
+        },
+        "fields": {
+          "items": {
+            "maxLength": 191,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Fields",
+          "type": "array"
+        },
+        "on_delete": {
+          "default": "restrict",
+          "enum": [
+            "restrict",
+            "cascade",
+            "set_null"
+          ],
+          "title": "On Delete",
+          "type": "string"
+        },
+        "target_fields": {
+          "items": {
+            "maxLength": 191,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Target Fields",
+          "type": "array"
+        }
+      },
+      "required": [
+        "fields",
+        "entity"
+      ],
+      "title": "ForeignKeyConfig",
+      "type": "object"
+    },
+    "GatewayEntityConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "maxLength": 191,
+          "minLength": 1,
+          "pattern": "^[^\\x00]+$",
+          "title": "Binding",
+          "type": "string"
+        },
+        "fields": {
+          "items": {
+            "maxLength": 191,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Fields",
+          "type": "array"
+        }
+      },
+      "required": [
+        "binding",
+        "fields"
+      ],
+      "title": "GatewayEntityConfig",
+      "type": "object"
+    },
+    "MongoGatewayConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "const": "mongodb",
+          "title": "Adapter",
+          "type": "string"
+        },
+        "admission_timeout": {
+          "default": 1,
+          "minimum": 0,
+          "title": "Admission Timeout",
+          "type": "number"
+        },
+        "max_concurrency": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Concurrency"
+        },
+        "max_tenant_concurrency": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Tenant Concurrency"
+        }
+      },
+      "required": [
+        "adapter"
+      ],
+      "title": "MongoGatewayConfig",
+      "type": "object"
+    },
+    "SQLGatewayConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "const": "sqlalchemy",
+          "title": "Adapter",
+          "type": "string"
+        },
+        "admission_timeout": {
+          "default": 1,
+          "minimum": 0,
+          "title": "Admission Timeout",
+          "type": "number"
+        },
+        "max_concurrency": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Concurrency"
+        },
+        "max_tenant_concurrency": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Tenant Concurrency"
+        }
+      },
+      "required": [
+        "adapter"
+      ],
+      "title": "SQLGatewayConfig",
+      "type": "object"
+    },
+    "SchedulingConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "aging_interval": {
+          "anyOf": [
+            {
+              "minimum": 1e-09,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Aging Interval"
+        },
+        "max_pending": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Pending"
+        },
+        "max_per_scope": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Per Scope"
+        }
+      },
+      "title": "SchedulingConfig",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "client": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClientConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "diagnostics": {
+      "$ref": "#/$defs/DiagnosticConfig"
+    },
+    "entities": {
+      "items": {
+        "$ref": "#/$defs/EntityConfig"
+      },
+      "title": "Entities",
+      "type": "array"
+    },
+    "gateway": {
+      "anyOf": [
+        {
+          "discriminator": {
+            "mapping": {
+              "mongodb": "#/$defs/MongoGatewayConfig",
+              "sqlalchemy": "#/$defs/SQLGatewayConfig"
+            },
+            "propertyName": "adapter"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SQLGatewayConfig"
+            },
+            {
+              "$ref": "#/$defs/MongoGatewayConfig"
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Gateway"
+    },
+    "version": {
+      "const": 1,
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "title": "SyncConfig",
+  "type": "object"
+}

@@ -1,21 +1,34 @@
-# Python-generated files
+# Python bytecode and packaging (uv build / hatch output)
 __pycache__/
 *.py[oc]
 build/
 dist/
+/artifacts/qualification/
 wheels/
 *.egg-info
 
-# Virtual environments
+# uv-managed virtual environment
 .venv/
 
+# Tool caches: pytest, pytest-cov, mypy, ruff
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
 # Environment and local database files
+# (SQLite gateway/outbox DBs, including -wal / -shm / -journal sidecars)
 .env
 .env.*
 !.env.example
 *.db
 *.db-*
+*.sqlite
+*.sqlite3
 
-# Local planning files
+# Local planning and design notes (not part of the published SDK)
 Next_Steps.md
-
+Updates/

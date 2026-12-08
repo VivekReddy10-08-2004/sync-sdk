@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master]
+    branches: [master, "release/**", "qualification/**"]
 
 permissions:
   contents: read
@@ -28,17 +28,174 @@ jobs:
         run: uv sync --locked --group dev --all-extras
 
       - name: Run tests
-        run: uv run pytest -q
+        run: |
+          mkdir -p artifacts/qualification/core
+          uv run python benchmarks/environment.py --output artifacts/qualification/core/environment.json
+          uv run pytest -q -rs --junitxml=artifacts/qualification/core/pytest.xml
 
       - name: Run Ruff
         if: matrix.python-version == '3.12'
-        run: uv run ruff check src tests benchmarks
+        run: >-
+          uv run ruff check src tests benchmarks app .github/scripts
+          services/ai-diagnostics/src services/ai-diagnostics/tests services/ai-diagnostics/benchmarks
 
       - name: Run mypy
         if: matrix.python-version == '3.12'
         env:
-          MYPYPATH: src
-        run: uv run mypy src benchmarks/sync_throughput.py
+          MYPYPATH: src:benchmarks
+        run: >-
+          uv run mypy src benchmarks/sync_throughput.py benchmarks/reconnection_storm.py
+          benchmarks/queue_scheduling.py benchmarks/environment.py benchmarks/postgres_recovery.py app
+
+      - name: Run SQLite, scheduling, reconnect and diagnostics benchmarks
+        if: matrix.python-version == '3.12'
+        run: |
+          uv run python benchmarks/sync_throughput.py --mutations 1000 --warmup 100 --batch-size 100 --concurrency 1 --fail-on-errors \
+            --output artifacts/qualification/core/sqlite-throughput.json
+          uv run python benchmarks/queue_scheduling.py --relationships 2000 --producers 4 --batch-size 100 \
+            > artifacts/qualification/core/queue-scheduling.json
+          uv run python benchmarks/reconnection_storm.py --clients 100 --requests 5 --seeds 5 \
+            > artifacts/qualification/core/reconnection-storm.json
+          uv run python benchmarks/diagnostics_evaluation.py > artifacts/qualification/core/diagnostics-replay.json
+
+      - name: Measure durable enqueue and worker dispatch
+        if: matrix.python-version == '3.12'
+        run: |
+          for mutations in 1000 2000 4000 8000 16000 20000; do
+            uv run python benchmarks/enqueue_scaling.py "$mutations" \
+              > "artifacts/qualification/core/enqueue-$mutations.json"
+          done
+          uv run python benchmarks/worker_dispatch.py --label event-driven \
+            > artifacts/qualification/core/worker-dispatch.jsonl
+
+      - name: Save test and benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: core-python-${{ matrix.python-version }}-shared-runner-evidence
+          path: artifacts/qualification/core/
+
+  diagnostics-service:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          version: "0.12.13"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Test optional LangChain service
+        run: |
+          mkdir -p artifacts/qualification/diagnostics
+          uv run --project services/ai-diagnostics --python 3.12 --locked python benchmarks/environment.py \
+            --output artifacts/qualification/diagnostics/environment.json
+          uv run --project services/ai-diagnostics --python 3.12 --locked pytest -q services/ai-diagnostics/tests \
+            --junitxml=artifacts/qualification/diagnostics/pytest.xml
+          uv run --project services/ai-diagnostics --locked python services/ai-diagnostics/benchmarks/replica_smoke.py \
+            > artifacts/qualification/diagnostics/replicas.jsonl
+
+      - name: Save diagnostics evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostics-shared-runner-evidence
+          path: artifacts/qualification/diagnostics/
+
+  container-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SYNC_POSTGRES_PASSWORD: sync-qualification-only
+      COMPOSE_PROJECT_NAME: sync-sdk-image-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          version: "0.12.13"
+          python-version: "3.12"
+
+      - name: Record container runner environment
+        run: |
+          uv run --project services/ai-diagnostics --locked python benchmarks/environment.py \
+            --output artifacts/qualification/images/environment.json \
+            --service "docker=$(docker version --format '{{.Server.Version}}')" \
+            --service "compose=$(docker compose version --short)"
+
+      - name: Build and exercise gateway, migration and client images
+        shell: bash
+        run: |
+          docker compose --profile replicas --profile client build
+          docker compose --profile replicas up --detach --wait --wait-timeout 120 gateway gateway-2
+          docker compose exec -T gateway python -c 'import os; assert os.getuid() != 0'
+          docker compose exec -T -e GITHUB_ACTIONS=true gateway python - \
+            --service "postgresql=$(docker compose exec -T postgres postgres --version)" \
+            < benchmarks/environment.py > artifacts/qualification/images/gateway-runtime.json
+          python3 .github/scripts/gateway-image-smoke.py > artifacts/qualification/images/gateway-smoke.json
+          docker compose --profile client run --rm client | tee artifacts/qualification/images/client-first.log
+          docker compose --profile client run --rm client | tee artifacts/qualification/images/client-restart.log
+          grep -F "'pulled': 1" artifacts/qualification/images/client-first.log
+          grep -F "'pulled': 0" artifacts/qualification/images/client-restart.log
+          docker compose --profile replicas --profile client images --format json > artifacts/qualification/images/gateway-images.json
+
+      - name: Build and exercise the optional diagnostics image
+        run: |
+          docker build -f services/ai-diagnostics/Dockerfile -t sync-diagnostics-ci .
+          docker image inspect --format '{{json .Id}}' sync-diagnostics-ci > artifacts/qualification/images/diagnostics-image.json
+          docker run --rm --entrypoint /opt/diagnostics/bin/python sync-diagnostics-ci -c 'import os; assert os.getuid() != 0'
+          docker run --rm -i -e GITHUB_ACTIONS=true --entrypoint /opt/diagnostics/bin/python sync-diagnostics-ci - \
+            < benchmarks/environment.py > artifacts/qualification/images/diagnostics-runtime.json
+          uv run --project services/ai-diagnostics --locked python services/ai-diagnostics/benchmarks/replica_smoke.py \
+            --docker-image sync-diagnostics-ci > artifacts/qualification/images/diagnostics-replicas.jsonl
+
+      - name: Capture Compose logs and clean up
+        if: always()
+        run: |
+          mkdir -p artifacts/qualification/images
+          docker compose --profile replicas --profile client logs --no-color > artifacts/qualification/images/compose.log 2>&1 || true
+          docker compose --profile replicas --profile client down --volumes --remove-orphans
+
+      - name: Save image validation evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: container-images-shared-runner-evidence
+          path: artifacts/qualification/images/
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          version: "0.12.13"
+          python-version: "3.12"
+      - name: Audit locked SDK and diagnostics dependencies
+        run: |
+          mkdir -p artifacts/qualification/dependency-audit
+          uv export --locked --all-extras --no-hashes --no-emit-project \
+            --output-file artifacts/qualification/dependency-audit/core.txt > /dev/null
+          uv export --project services/ai-diagnostics --locked --no-hashes \
+            --no-emit-project --no-emit-package offline-sync-sdk \
+            --output-file artifacts/qualification/dependency-audit/addon.txt > /dev/null
+          status=0
+          for group in core addon; do
+            if ! uvx --from pip-audit==2.9.0 pip-audit --no-deps --disable-pip \
+              --requirement "artifacts/qualification/dependency-audit/$group.txt" \
+              --format json --output "artifacts/qualification/dependency-audit/$group.json"; then
+              if test -s "artifacts/qualification/dependency-audit/$group.json"; then
+                echo "::warning::Dependency advisories require review for $group"
+              else
+                status=1
+              fi
+            fi
+          done
+          exit "$status"
+      - name: Save dependency advisory reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dependency-advisory-reports
+          path: artifacts/qualification/dependency-audit/*.json
 
   package:
     runs-on: ubuntu-latest
@@ -62,6 +219,14 @@ jobs:
           uv pip install --python /tmp/sync-sdk-wheel-check/bin/python dist/*.whl
           /tmp/sync-sdk-wheel-check/bin/python -c \
             'import importlib.metadata as m; import sync_sdk; print(m.version("offline-sync-sdk"))'
+
+      - name: Smoke-test synchronization from the installed wheel
+        run: |
+          uv venv /tmp/sync-sdk-smoke
+          uv pip install --python /tmp/sync-sdk-smoke/bin/python "$(ls dist/*.whl)[sqlite]"
+          # -I keeps the checkout off sys.path, so the installed package is used.
+          /tmp/sync-sdk-smoke/bin/python -I examples/pluggable_tasks.py
+          sha256sum dist/*
 
       - name: Save distributions
         uses: actions/upload-artifact@v7

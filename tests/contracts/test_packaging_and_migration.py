@@ -6,6 +6,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
+import pytest
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.schema import CreateTable
 
@@ -100,6 +101,9 @@ async def test_legacy_migration_preserves_cursor_results_and_latest_version(tmp_
             )
             == result
         )
+        assert db.execute(
+            "SELECT fingerprint_version, fingerprint FROM sync_processed_mutations"
+        ).fetchone() == (None, None)
 
     # The migrated host can replay an old acknowledgement and continue its feed.
     from datetime import UTC, datetime
@@ -107,7 +111,7 @@ async def test_legacy_migration_preserves_cursor_results_and_latest_version(tmp_
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from app.adapters.postgres import PostgresRemoteStore
-    from sync_sdk import Mutation
+    from sync_sdk import Mutation, MutationIdentityConflict
 
     engine = create_async_engine(env["SYNC_DATABASE_URL"])
     try:
@@ -127,6 +131,12 @@ async def test_legacy_migration_preserves_cursor_results_and_latest_version(tmp_
         assert (await gateway.apply_mutations([replay]))[0].model_dump(
             mode="json"
         ) == result
+        # The old row has no body fingerprint. Its stored client remains
+        # authoritative, but the unavailable historical payload is not invented.
+        with pytest.raises(MutationIdentityConflict):
+            await gateway.apply_mutations(
+                [replay.model_copy(update={"client_id": "another-client"})]
+            )
         update = replay.model_copy(
             update={"mutation_id": uuid4(), "operation": "update", "base_version": 1}
         )

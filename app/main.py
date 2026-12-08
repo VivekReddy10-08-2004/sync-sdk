@@ -1,29 +1,40 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
-from app.api.dependencies import get_remote_store
-from sync_sdk.integrations.fastapi import create_sync_router
+from app.api.dependencies import get_remote_store, runtime
+from app.db.session import engine
+from sync_sdk.compatibility import GATEWAY_VERSION
+from sync_sdk.integrations.fastapi import create_health_router, create_sync_router
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        await runtime.start()
+        yield
+    finally:
+        try:
+            await runtime.close()
+        finally:
+            await engine.dispose()
+
 
 app = FastAPI(
     title="Offline Sync Gateway",
-    version="0.1.0",
-    description="Offline-first synchronization gateway for local clients and central databases.",
+    version=GATEWAY_VERSION,
+    description="Reference host application for the embeddable Sync-SDK.",
+    lifespan=lifespan,
 )
-
-
 app.include_router(create_sync_router(get_remote_store))
+app.include_router(create_health_router(runtime))
 
 
 @app.get("/")
 async def root():
     return {
         "service": "offline-sync-gateway",
-        "version": "0.1.0",
-        "status": "running",
-    }
-
-
-@app.get("/health")
-async def health():
-    return {
-        "status": "ok",
+        "version": GATEWAY_VERSION,
+        "status": runtime.state,
     }

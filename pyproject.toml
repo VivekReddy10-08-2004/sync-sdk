@@ -1,6 +1,6 @@
 [project]
 name = "offline-sync-sdk"
-version = "0.2.0"
+version = "0.3.0a1"
 description = "Embeddable synchronization pipelines with pluggable storage and transports"
 readme = "README.md"
 license = "MIT"
@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
-dependencies = ["pydantic>=2.11.0"]
+dependencies = ["packaging>=24.0", "pydantic>=2.11.0"]
 
 [project.urls]
 Homepage = "https://github.com/VivekReddy10-08-2004/sync-sdk"
@@ -31,6 +31,7 @@ Changelog = "https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/CHANGE
 Security = "https://github.com/VivekReddy10-08-2004/sync-sdk/security/policy"
 
 [project.optional-dependencies]
+config = ["PyYAML>=6.0.3"]
 http = ["httpx>=0.28.0"]
 sqlalchemy = ["sqlalchemy[asyncio]>=2.0.40"]
 fastapi = ["fastapi>=0.116.0"]
@@ -51,7 +52,7 @@ gateway = [
     "aiosqlite>=0.22.1",
 ]
 observability = [
-    "opentelemetry-api>=1.38.0",
+    "opentelemetry-api>=1.45.2",
     "opentelemetry-sdk>=1.38.0",
     "opentelemetry-exporter-otlp-proto-http>=1.38.0",
     "opentelemetry-instrumentation-fastapi>=0.59b0",
@@ -63,6 +64,8 @@ mongodb = [
 
 [dependency-groups]
 dev = [
+    "PyYAML>=6.0.3",
+    "types-PyYAML>=6.0.12",
     "fastapi>=0.116.0",
     "pydantic-settings>=2.10.0",
     "sqlalchemy[asyncio]>=2.0.40",
@@ -71,7 +74,7 @@ dev = [
     "aiosqlite>=0.22.1",
     "asyncpg>=0.30.0",
     "psycopg[binary]>=3.3.5",
-    "opentelemetry-api>=1.38.0",
+    "opentelemetry-api>=1.45.2",
     "opentelemetry-sdk>=1.38.0",
     "opentelemetry-exporter-otlp-proto-http>=1.38.0",
     "opentelemetry-instrumentation-fastapi>=0.59b0",

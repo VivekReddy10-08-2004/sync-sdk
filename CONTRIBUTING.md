@@ -34,7 +34,9 @@ uv run pytest -q
 ```
 
 Database-specific changes should also pass the relevant live adapter contract.
-The pull request workflow runs PostgreSQL, MySQL, and MongoDB services.
+The pull request workflows run PostgreSQL, MySQL, MongoDB, and Kafka services.
+Use the [test guide](TESTING.md) to reproduce the relevant checks and the
+[documentation index](docs/README.md) to find the feature guide to update.
 
 ## Commit certification and license
 

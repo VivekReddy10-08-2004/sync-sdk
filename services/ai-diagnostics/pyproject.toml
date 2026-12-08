@@ -1,0 +1,29 @@
+[project]
+name = "sync-sdk-diagnostics-service"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "offline-sync-sdk[http]==0.3.0a1",
+    "fastapi>=0.116,<1",
+    "langchain>=1.2,<2",
+    "langsmith>=0.16,<1",
+    "uvicorn>=0.35,<1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.4", "pytest-asyncio>=1.1"]
+
+[tool.uv.sources]
+offline-sync-sdk = { path = "../..", editable = true }
+
+[tool.uv.build-backend]
+module-name = "sync_diagnostics_service"
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

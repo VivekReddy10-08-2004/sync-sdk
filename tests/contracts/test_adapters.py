@@ -10,7 +10,16 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Column, Integer, MetaData, String, Table, inspect, select
+from sqlalchemy import (
+    Column,
+    ForeignKey,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    inspect,
+    select,
+)
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from sync_sdk import (
@@ -19,17 +28,23 @@ from sync_sdk import (
     Entity,
     EntityRegistry,
     Mutation,
+    MutationIdentity,
+    MutationIdentityConflict,
+    RetryableError,
+    SchemaCompatibilityError,
     SQLiteStore,
     SyncClient,
     SyncGateway,
 )
 from sync_sdk.adapters.direct import DirectTransport
+from sync_sdk.adapters.http import HTTPTransport
 from sync_sdk.adapters.sqlalchemy import (
     SQLAlchemyStore,
     TableBinding,
     initialize_sync_metadata,
 )
 from sync_sdk.integrations.fastapi import create_sync_router
+from sync_sdk.models import MUTATION_FINGERPRINT_VERSION, mutation_fingerprint
 
 
 class TaskPayload(BaseModel):
@@ -41,7 +56,13 @@ class DocumentStore:
     """Test-only transactional document adapter, NOT a durable NoSQL driver."""
 
     def __init__(self):
-        self.state = {"documents": {}, "versions": {}, "results": {}, "changes": []}
+        self.state = {
+            "documents": {},
+            "versions": {},
+            "results": {},
+            "identities": {},
+            "changes": [],
+        }
         self.lock = asyncio.Lock()
         self.fail = False
 
@@ -72,6 +93,9 @@ class DocumentTransaction:
     async def get_result(self, mutation_id):
         return self.state["results"].get(mutation_id)
 
+    async def get_mutation_identity(self, mutation_id):
+        return self.state["identities"].get(mutation_id)
+
     async def get_version(self, entity, entity_id):
         return self.state["versions"].get((entity, entity_id), 0)
 
@@ -100,6 +124,11 @@ class DocumentTransaction:
 
     async def save_result(self, mutation, result):
         self.state["results"][mutation.mutation_id] = result
+        self.state["identities"][mutation.mutation_id] = MutationIdentity(
+            mutation.client_id,
+            MUTATION_FINGERPRINT_VERSION,
+            mutation_fingerprint(mutation),
+        )
 
 
 @pytest.fixture(params=["sql", "document"])
@@ -155,6 +184,20 @@ def mutation(
     )
 
 
+def test_mutation_fingerprint_is_canonical_and_semantic():
+    original = mutation(payload={"title": "hello", "nested": {"b": 2, "a": 1}})
+    reordered = original.model_copy(
+        update={"payload": {"nested": {"a": 1, "b": 2}, "title": "hello"}}
+    )
+    later = original.model_copy(update={"created_at": datetime(2030, 1, 1, tzinfo=UTC)})
+
+    assert mutation_fingerprint(original) == mutation_fingerprint(reordered)
+    assert mutation_fingerprint(original) == mutation_fingerprint(later)
+    assert mutation_fingerprint(original) != mutation_fingerprint(
+        original.model_copy(update={"base_version": 99})
+    )
+
+
 async def test_adapter_contract(backend):
     gateway, store, table = backend
     create = mutation()
@@ -184,6 +227,41 @@ async def test_adapter_contract(backend):
     recreate = mutation(base_version=3)
     assert (await gateway.apply_mutations([recreate]))[0].server_version == 4
     assert await gateway.health_check()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"payload": {"title": "different"}},
+        {"operation": "delete", "payload": {}},
+        {"entity_id": "different"},
+        {"client_id": "different-client"},
+    ],
+)
+async def test_reused_mutation_id_must_match_original_identity(backend, change):
+    gateway, _, _ = backend
+    original = mutation()
+    await gateway.apply_mutations([original])
+
+    with pytest.raises(MutationIdentityConflict) as error:
+        await gateway.apply_mutations([original.model_copy(update=change)])
+
+    assert error.value.mutation_id == original.mutation_id
+    assert len((await gateway.get_changes(0)).changes) == 1
+
+
+async def test_concurrent_reused_id_applies_only_one_identity(backend):
+    gateway, _, _ = backend
+    original = mutation(payload={"title": "first"})
+    changed = original.model_copy(update={"payload": {"title": "second"}})
+    outcomes = await asyncio.gather(
+        gateway.apply_mutations([original]),
+        gateway.apply_mutations([changed]),
+        return_exceptions=True,
+    )
+
+    assert sum(isinstance(item, MutationIdentityConflict) for item in outcomes) == 1
+    assert len((await gateway.get_changes(0)).changes) == 1
 
 
 async def test_registry_rejections_are_durable_and_do_not_write(backend):
@@ -281,6 +359,135 @@ async def test_embedded_and_http_integrations_share_pipeline(backend, tmp_path):
         assert (await sdk.sync_once()).pulled == 1
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("post", "/v1/sync/mutations"), ("get", "/v1/sync/changes")],
+)
+async def test_http_preserves_retryable_gateway_hint(method, path):
+    class ContendedGateway:
+        async def apply_mutations(self, mutations):
+            raise RetryableError("internal database detail", retry_after=0.1)
+
+        async def get_changes(self, cursor, limit):
+            raise RetryableError("internal database detail", retry_after=0.1)
+
+    application = FastAPI()
+    application.include_router(create_sync_router(lambda: ContendedGateway()))
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as http:
+        kwargs = (
+            {"json": [mutation().model_dump(mode="json")]} if method == "post" else {}
+        )
+        response = await getattr(http, method)(path, **kwargs)
+        transport = HTTPTransport(http)
+        with pytest.raises(RetryableError) as caught:
+            if method == "post":
+                await transport.push([mutation()])
+            else:
+                await transport.pull(0, 100)
+
+    assert caught.value.retry_after == 1
+
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "1"
+    assert response.json() == {"detail": {"code": "retryable_error"}}
+    assert "database" not in response.text
+
+
+@pytest.mark.parametrize("method", ["push", "pull"])
+async def test_http_schema_incompatibility_is_not_retryable(method):
+    class IncompatibleGateway:
+        async def apply_mutations(self, mutations):
+            raise SchemaCompatibilityError("internal schema detail")
+
+        async def get_changes(self, cursor, limit):
+            raise SchemaCompatibilityError("internal schema detail")
+
+    application = FastAPI()
+    application.include_router(create_sync_router(lambda: IncompatibleGateway()))
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as http:
+        transport = HTTPTransport(http)
+        with pytest.raises(SchemaCompatibilityError, match="incompatible"):
+            if method == "push":
+                await transport.push([mutation()])
+            else:
+                await transport.pull(0, 100)
+
+
+@pytest.mark.parametrize("hint", [-1, float("inf"), float("nan"), "later", True])
+async def test_http_omits_invalid_retry_hint(hint):
+    class ContendedGateway:
+        async def apply_mutations(self, mutations):
+            raise RetryableError("busy", retry_after=hint)
+
+    application = FastAPI()
+    application.include_router(create_sync_router(lambda: ContendedGateway()))
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as http:
+        response = await http.post(
+            "/v1/sync/mutations", json=[mutation().model_dump(mode="json")]
+        )
+
+    assert response.status_code == 503
+    assert "Retry-After" not in response.headers
+
+
+async def test_gateway_rejects_oversized_batch_before_opening_transaction(backend):
+    gateway, store, _ = backend
+    original_transaction = store.transaction
+
+    def forbidden_transaction():
+        raise AssertionError("oversized batches must not open a transaction")
+
+    store.transaction = forbidden_transaction
+    try:
+        with pytest.raises(ValueError, match="1000"):
+            await gateway.apply_mutations([mutation() for _ in range(1001)])
+    finally:
+        store.transaction = original_transaction
+
+
+async def test_http_rejects_oversized_count_and_body(backend):
+    gateway, _, _ = backend
+    count_application = FastAPI()
+    count_application.include_router(
+        create_sync_router(lambda: gateway, max_request_bytes=1024 * 1024)
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=count_application), base_url="http://test"
+    ) as http:
+        response = await http.post(
+            "/v1/sync/mutations",
+            json=[mutation().model_dump(mode="json") for _ in range(1001)],
+        )
+        assert response.status_code == 422
+
+    body_application = FastAPI()
+    body_application.include_router(
+        create_sync_router(lambda: gateway, max_request_bytes=1024)
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=body_application), base_url="http://test"
+    ) as http:
+
+        async def chunks():
+            yield b"["
+            yield b" " * 1024
+            yield b"]"
+
+        response = await http.post(
+            "/v1/sync/mutations",
+            content=chunks(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 413
+    assert not (await gateway.get_changes(0)).changes
+
+
 async def test_table_binding_rejects_alias_ids_before_writing(backend):
     gateway, _, table = backend
     if table is None:
@@ -290,6 +497,61 @@ async def test_table_binding_rejects_alias_ids_before_writing(backend):
     )
     assert [r.status for r in results] == ["rejected", "rejected", "applied"]
     assert len((await gateway.get_changes(0)).changes) == 1
+
+
+async def test_sql_storage_growth_diagnostics(backend):
+    gateway, store, table = backend
+    if table is None:
+        pytest.skip("Storage-growth counters are adapter-specific")
+    await gateway.apply_mutations([mutation()])
+    growth = await store.storage_growth()
+    assert growth == {
+        "change_feed_entries": 1,
+        "processed_mutations": 1,
+        "relay_checkpoints": 0,
+    }
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_sql_foreign_key_accepts_references_satisfied_by_the_write(
+    tmp_path, deferred
+):
+    metadata = MetaData()
+    nodes = Table(
+        "nodes",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column(
+            "parent_id",
+            Integer,
+            ForeignKey(
+                "nodes.id",
+                deferrable=deferred,
+                initially="DEFERRED" if deferred else None,
+            ),
+            nullable=False,
+        ),
+    )
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'nodes.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            await connection.run_sync(metadata.create_all)
+        sessions = async_sessionmaker(engine)
+        binding = TableBinding(nodes, fields={"parent_id": "parent_id"}, parse_key=int)
+        first = mutation(entity_id="1", payload={"parent_id": 2 if deferred else 1})
+        async with sessions.begin() as session:
+            await binding.write(session, first, 1)
+            if deferred:
+                await binding.write(
+                    session, mutation(entity_id="2", payload={"parent_id": 2}), 1
+                )
+        async with sessions() as session:
+            assert (
+                await session.execute(select(nodes).order_by(nodes.c.id))
+            ).all() == ([(1, 2), (2, 2)] if deferred else [(1, 1)])
+    finally:
+        await engine.dispose()
 
 
 async def test_sql_cancellation_rolls_back_inflight_business_write(backend):

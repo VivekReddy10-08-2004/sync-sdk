@@ -1,0 +1,72 @@
+x-gateway: &gateway
+  build: .
+  environment: &gateway-environment
+    SYNC_DATABASE_URL: postgresql+asyncpg://sync:${SYNC_POSTGRES_PASSWORD}@postgres:5432/sync
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  restart: unless-stopped
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - >-
+        import urllib.request;
+        urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)
+    interval: 10s
+    timeout: 3s
+    retries: 5
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: sync
+      POSTGRES_USER: sync
+      POSTGRES_PASSWORD: ${SYNC_POSTGRES_PASSWORD:?set SYNC_POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U sync -d sync]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  migrate:
+    build: .
+    command: [python, -m, app.migrate]
+    environment: *gateway-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: no
+
+  gateway:
+    <<: *gateway
+    ports:
+      - 127.0.0.1:8000:8000
+
+  gateway-2:
+    <<: *gateway
+    profiles: [replicas]
+    ports:
+      - 127.0.0.1:8001:8000
+
+  client:
+    build: .
+    command: [python, -m, app.client]
+    profiles: [client]
+    environment:
+      SYNC_SYNC_BASE_URL: http://gateway:8000
+      SYNC_CLIENT_DATABASE: /var/lib/sync-client/client.db
+      SYNC_CLIENT_ID: reference-client
+    volumes:
+      - client-data:/var/lib/sync-client
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  client-data:

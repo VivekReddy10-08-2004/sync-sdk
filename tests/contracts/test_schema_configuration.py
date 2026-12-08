@@ -201,9 +201,13 @@ def test_duplicate_registration_is_rejected():
         config.register_table("alias", table)
 
 
-async def test_foreign_key_failure_rolls_back_batch(configured, tmp_path):
-    from sqlalchemy.exc import IntegrityError
+def test_lock_wait_timeout_must_be_positive_and_finite():
+    config = SQLAlchemyConfig()
+    with pytest.raises(ValueError, match="positive and finite"):
+        config.build(lambda: None, lock_wait_timeout=0)  # type: ignore[arg-type]
 
+
+async def test_missing_foreign_key_rejects_only_invalid_mutation(configured, tmp_path):
     config, sessions, parents, _, parent, _ = configured
     gateway = config.build(sessions)
     with SQLiteStore(tmp_path / "local.db", client_id="device") as local:
@@ -225,12 +229,13 @@ async def test_foreign_key_failure_rolls_back_batch(configured, tmp_path):
                 "details": {},
             },
         )
-        with pytest.raises(IntegrityError):
-            await sdk.sync_once()
-        assert len(local.pending(10)) == 2
-        assert not (await gateway.get_changes(0)).changes
+        await sdk.sync_once()
+        assert [result.status for result in local.results()] == ["applied", "rejected"]
+        assert local.results()[1].message == "Referenced record does not exist"
+        assert not local.pending(10)
+        assert len((await gateway.get_changes(0)).changes) == 1
         async with sessions() as session:
-            assert not (await session.execute(select(parents))).all()
+            assert len((await session.execute(select(parents))).all()) == 1
 
 
 def test_deferred_foreign_key_is_included_in_schema_setup():

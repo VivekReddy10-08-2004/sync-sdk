@@ -1,0 +1,16 @@
+version: 1
+client:
+  sqlite_path: ./device.db
+  batch_size: 50
+  scheduling:
+    max_pending: 1000
+entities:
+  - name: customer
+    client: {}
+  - name: order
+    client:
+      schema_version: 1
+      foreign_keys:
+        - fields: [customer_id]
+          entity: customer
+          target_fields: [id]

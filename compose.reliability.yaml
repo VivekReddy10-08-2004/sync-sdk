@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16.15-alpine
+    environment:
+      POSTGRES_DB: sync_test
+      POSTGRES_USER: sync
+      POSTGRES_PASSWORD: sync
+    ports:
+      - "127.0.0.1:${SYNC_TEST_POSTGRES_PORT:-55432}:5432"
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U sync -d sync_test]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    stop_grace_period: 10s
+    volumes:
+      - postgres-reliability-data:/var/lib/postgresql/data
+
+volumes:
+  postgres-reliability-data:
