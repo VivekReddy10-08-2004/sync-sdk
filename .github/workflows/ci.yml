@@ -58,6 +58,16 @@ jobs:
             > artifacts/qualification/core/reconnection-storm.json
           uv run python benchmarks/diagnostics_evaluation.py > artifacts/qualification/core/diagnostics-replay.json
 
+      - name: Measure durable enqueue and worker dispatch
+        if: matrix.python-version == '3.12'
+        run: |
+          for mutations in 1000 2000 4000 8000 16000 20000; do
+            uv run python benchmarks/enqueue_scaling.py "$mutations" \
+              > "artifacts/qualification/core/enqueue-$mutations.json"
+          done
+          uv run python benchmarks/worker_dispatch.py --label event-driven \
+            > artifacts/qualification/core/worker-dispatch.jsonl
+
       - name: Save test and benchmark evidence
         if: always()
         uses: actions/upload-artifact@v7
