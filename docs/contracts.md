@@ -12,7 +12,7 @@ and release scope.
 | Immutable mutation IDs | Re-enqueuing an ID with the same body is a no-op; a different body raises `ValueError`. | `SQLiteStore.enqueue` |
 | Database identity | A local file is bound to one `client_id`; opening it with another raises `ValueError`. | `SQLiteStore.__init__` |
 | Scheduled dispatch | `pending()` returns eligible mutations. With default enqueue options that is enqueue order; order within a record never changes. See [scheduling](scheduling.md). | `SQLiteStore.pending`, `scheduling/policy.py` |
-| Dispatch record | The client records each dispatch before network I/O; a dispatched mutation cannot be cancelled. | `SyncClient.sync_once`, `SQLiteStore.mark_dispatched` |
+| Atomic SQLite dispatch claim | SQLite selects and marks the eligible batch in one write transaction before network I/O. Cancellation succeeds only if it wins the write-lock ordering. | `SyncClient.sync_once`, `SQLiteStore._prepare_dispatch`, `SQLiteStore.cancel` |
 | Admission | With `max_pending`, a new mutation beyond the limit raises `QueueFull`; an accepted one can always be re-enqueued. | `SQLiteStore.enqueue` |
 | Atomic acknowledgement | All results of a batch are persisted in one transaction; only `pending` and `quarantined` rows change. | `SQLiteStore.acknowledge` |
 | Acknowledgement check | The result IDs must equal the submitted IDs, or the batch is not acknowledged. | `SyncClient.sync_once` |
@@ -77,6 +77,7 @@ The HTTP transport maps failures as follows:
 | `httpx.TransportError` | `timeout` for timeout exceptions, otherwise `connection` | Yes |
 | HTTP 408 | `timeout` | Yes, honoring `Retry-After` |
 | HTTP 429 | `rate_limit` | Yes, honoring `Retry-After` |
+| HTTP 413 on push | `PushTooLarge` | Retry with a smaller batch. SQLite quarantines an oversized singleton and preserves dispatch history. |
 | HTTP 5xx | `server` | Yes, honoring `Retry-After` |
 | HTTP 409 with `detail.code` `sync.recovery_required` | — (`RecoveryRequired` propagates and is persisted) | No |
 | Other HTTP 4xx | — (`httpx.HTTPStatusError` propagates) | No |

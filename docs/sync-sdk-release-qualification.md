@@ -41,12 +41,13 @@ the optional add-on, live services, Docker workflow, and distribution checks.
 
 | Evidence | Result and source |
 | --- | --- |
+| Hosted qualification at the `0.3.0` merge | The Python matrix, package and container tests, add-on tests, and live database and Kafka workflow passed. [CI](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48110942968) · [Database adapters](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48110942723) |
 | Hosted CI at `4b859ed` | Python 3.12–3.14, both image smoke tests, package build, add-on tests, and locked Python dependency audit passed. [CI run](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47958776805) |
 | Hosted adapter workflow at `4b859ed` | Live SQL, MongoDB, and Kafka jobs passed. [Adapter run](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47958776927) |
 | Hosted 30-minute PostgreSQL soak at `666f027` | 180,800 committed writes, three snapshot recoveries, and five successful state audits. [Soak job](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/47948522998/job/147080202491) |
 | Local indexed SQLite enqueue | At 20,000 record-ID mutations, enqueue time went from 1,271.31 s to 28.33 s with the same seven SQL statements per mutation. [Workload and results](qualification-evidence.md#enqueue-scaling) |
 | Local worker notification | Idle median durable commit to successful dispatch went from 979.38 ms with one-second polling to 3.99 ms with commit-triggered wakeups. [Latency comparison](qualification-evidence.md#event-driven-sync-worker) |
-| Local atomic dispatch and HTTP batching follow-up | 440 core tests passed with six adapter-specific skips, plus seven AI service tests. At 20,000 mutations, enqueue took 28.54 seconds with seven SQL statements per mutation. Idle dispatch on the scripted transport measured 3.39 ms p50, 7.29 ms p95, and 10.76 ms p99. |
+| Local atomic dispatch and HTTP batching follow-up | 440 core tests passed with six adapter-specific skips, plus seven AI service tests. At 20,000 mutations, enqueue took 28.54 seconds at 700.83 mutations/s and seven SQL statements per mutation. Idle dispatch on the scripted transport measured 3.39 ms p50, 7.29 ms p95, and 10.76 ms p99. [Follow-up evidence](qualification-evidence.md#dispatch-claim-and-byte-batching-follow-up) |
 
 ## Support limits
 

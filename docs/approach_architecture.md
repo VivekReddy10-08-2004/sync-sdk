@@ -24,19 +24,23 @@ a new database. Start with the [README](../README.md) for the basic setup.
 
 ## Component boundaries
 
-The [architecture diagram](../README.md#how-it-works) shows the main sync path
-and the recovery and Kafka paths. The host chooses the data model, mounts the
-gateway, and manages routes, connections, and service lifetimes. FastAPI and
-SQLAlchemy are optional integrations.
+The [main sync diagram](../README.md#how-it-works),
+[recovery diagram](../README.md#postgresql-snapshot-recovery), and
+[observability and diagnostics diagram](../README.md#optional-ai-diagnostics-service)
+show the paths separately. The host chooses the data model, mounts the gateway,
+and manages routes, connections, and service lifetimes. FastAPI and SQLAlchemy
+are optional integrations.
 
 | Component | Current behavior | Source and guide |
 | --- | --- | --- |
-| Device client and outbox | `SyncClient` coordinates enqueue, dispatch, retry, and pull. `SQLiteStore` commits outbox changes and checkpoints locally. The local development worker wakes after a successful enqueue and polls for remote changes. | [Client](../src/sync_sdk/client.py), [store](../src/sync_sdk/store.py), [scheduling](scheduling.md) |
-| Transport and gateway | The host provides an HTTP client or uses in-process transport. FastAPI can validate the boundary and pass trusted tenant context. The gateway applies scoped admission, validates mutations, and coordinates replay and ordered feeds through the adapter. | [Gateway](../src/sync_sdk/gateway.py), [HTTP routes](../src/sync_sdk/integrations/fastapi.py), [partitioning](partitioning.md) |
+| Device client and outbox | `SyncClient` wakes after durable enqueue, polls for remote changes, and owns durable retry scheduling. The scheduler handles dependencies, priority, fairness, and delayed eligibility. SQLite selects and claims eligible mutations in one write transaction, with cancellation ordered by the same lock. Oversized singleton requests and unresolved recovery work can be held in the outbox. | [Client](../src/sync_sdk/client.py), [store](../src/sync_sdk/store.py), [scheduling](scheduling.md) |
+| Device replica | SQLite commits pulled records, deletes, and cursor advancement together. Reads return server-derived state. The host can layer its own optimistic view over pending changes. | [Device contracts](contracts.md#device-side-contracts) |
+| Transport and gateway | HTTP transport communicates and classifies errors. HTTP dispatch honors mutation-count and serialized-byte bounds. The host authenticates, authorizes, and supplies trusted tenant context. The SDK enforces scope and admission and coordinates validation, replay, and the ordered feed. In-process transport is also available. | [HTTP transport](../src/sync_sdk/adapters/http.py), [gateway](../src/sync_sdk/gateway.py), [partitioning](partitioning.md) |
 | Configuration | Python registration or versioned YAML builds the same client and gateway. The host supplies the bindings, connection objects, and credentials. | [Configuration builders](../src/sync_sdk/configuration/builders.py), [YAML guide](configuration.md) |
-| Recovery | A PostgreSQL gateway can serve a consistent snapshot. The client stages and verifies the replacement, then promotes it in SQLite and preserves uncertain writes for reconciliation. | [Recovery guide](hybrid-recovery.md) |
+| Recovery | History divergence pauses normal sync. An opt-in PostgreSQL snapshot is staged and verified before atomic SQLite promotion. Mutation-history reconciliation can settle held writes when it can prove the outcome. | [Recovery guide](hybrid-recovery.md) |
+| External SQL writes | Optional polling observes changes to registered projections and appends detected differences. Multiple writes between scans can collapse into one observed change. | [Capture limits](#capture-writes-made-outside-the-gateway) |
 | Event delivery | A host-run relay reads a committed feed and publishes to Kafka. Coordinated deployments use checkpoints and leases. Delivery does not sit in the mutation transaction. | [Relay code](../src/sync_sdk/events/relay.py), [event guide](events.md) |
-| Diagnostics and telemetry | Telemetry and native playbooks are optional. The separate AI service can read configured evidence and return a validated advisory report. The operator owns corrective actions. | [Observability](observability.md), [diagnostics service](sync-sdk-ai-diagnostics-orchestration.md) |
+| Diagnostics and telemetry | Metrics, traces, and health checks report runtime state. Deterministic playbooks explain known failures. A separate optional AI service reads scoped evidence and returns advice that the SDK validates. Operators decide whether to act. | [Observability](observability.md), [health checks](operations.md), [diagnostics service](sync-sdk-ai-diagnostics-orchestration.md) |
 
 The [technical submission](sync-sdk-release-qualification.md#release-and-implementation-status)
 distinguishes local development from pushed and published versions.

@@ -92,89 +92,85 @@ uv run --locked python examples/pluggable_tasks.py
 
 ## How it works
 
-The main path runs from the application to the gateway and authoritative
-database. Dashed edges show optional capabilities or the in-process transport.
+The sync path connects a durable device outbox to a commit-ordered server
+feed. [Recovery](#postgresql-snapshot-recovery) and
+[diagnostics](#optional-ai-diagnostics-service) have separate paths below.
 
 ```mermaid
 flowchart TB
-    subgraph device["Device"]
-        direction LR
-        app["Application"]
-        client["SyncClient<br/>enqueue · sync_once · run"]
-        local[("SQLiteStore<br/>durable outbox · local replica<br/>cursor · epoch · retry state")]
+    subgraph device["Device · SQLite-backed SyncClient"]
+        app["Host application"]
+        outbox[("SQLite outbox<br/>durable intent · stable mutation IDs")]
+        worker["SyncClient worker<br/>commit wakeups · polling · persisted retry deadlines"]
+        claim["Atomic SQLite dispatch claim<br/>dependencies · priority · fairness · not-before<br/>count and serialized HTTP bytes"]
+        hold[("Outbox quarantine<br/>oversized · operator-held · recovery-uncertain")]
+        apply["Validate pull page<br/>one SQLite transaction for changes and cursor"]
+        replica[("SQLite local replica<br/>server-derived records · cursor · epoch")]
 
-        app -->|"enqueue mutation"| client
-        client -->|"durable enqueue<br/>acknowledge · retry state"| local
-        local -->|"Eligible pending batch<br/>cursor"| client
-        local -->|"read server-derived state"| app
-        local -->|"Commit wakes active sync worker"| client
+        app -->|"enqueue and commit"| outbox
+        outbox -->|"wake after commit"| worker
+        worker --> claim
+        outbox -->|"select and mark in one write transaction"| claim
+        claim -->|"hold oversized item"| hold
+        worker -->|"pull page"| apply
+        apply --> replica
+        replica -->|"read server-derived state"| app
     end
 
-    subgraph transport["Transport"]
-        direction LR
-        http["HTTPTransport<br/>push · pull<br/>retry transient failures"]
-        network["Network<br/>offline · timeout · lost response"]
+    http["HTTPTransport<br/>requests · responses · error classification"]
+
+    subgraph host["Gateway · host application"]
+        auth["Host authentication and authorization<br/>derive trusted tenant context"]
+        gateway["SyncGateway<br/>scope enforcement · admission · replay"]
+        auth --> gateway
     end
 
-    subgraph host["Host application"]
-        direction LR
-        access["Authentication<br/>authorization · tenant scope"]
-        routes["FastAPI sync routes"]
-        gateway["SyncGateway<br/>tenant scope · admission · replay"]
-
-        access --> routes --> gateway
+    subgraph database["Authoritative storage · PostgreSQL, MySQL, SQLite, MongoDB"]
+        tx["One gateway write transaction"]
+        records[("Business records and versions")]
+        ledger[("Mutation identity and saved results")]
+        feed[("Commit-ordered change feed<br/>per-partition clock when enabled")]
+        tx --> records
+        tx --> ledger
+        tx --> feed
     end
 
-    subgraph server["Server database adapter: PostgreSQL · MySQL · SQLite · MongoDB"]
-        direction LR
-        transaction["One adapter transaction<br/>whole batch commits or rolls back"]
-        records[("Business records<br/>+ sync versions")]
-        results[("Processed mutation results<br/>for idempotent replay")]
-        feed[("Ordered change feed<br/>per-tenant clock when partitioned")]
-        snapshot["PostgreSQL snapshot<br/>rows · versions · epoch · cursor"]
-    end
+    claim -->|"commit claim before sending"| worker
+    worker <-->|"push claimed batches · pull after cursor"| http
+    http <-->|"bounded HTTP requests"| auth
+    worker -.->|"in-process DirectTransport"| gateway
+    gateway --> tx
+    feed -->|"committed pages"| gateway
 
-    subgraph workers["Optional host-run workers"]
-        capture["SQL change capture<br/>direct writes · triggers · cascades"]
-        relay["EventRelay<br/>checkpoint · optional lease"]
-    end
-    kafka["Kafka broker"]
-
-    client <-->|"push batches<br/>pull pages"| http
-    http <--> network <--> access
-    client -.->|"DirectTransport<br/>(same process)"| gateway
-
-    gateway --> transaction
-    transaction -->|"accepted writes"| records
-    transaction -->|"applied · conflict · rejected results"| results
-    transaction -->|"accepted changes"| feed
-    feed -->|"changes after cursor"| gateway
-    records -.->|"poll selected fields"| capture
-    capture -.->|"append detected changes"| feed
-    gateway -.->|"Opt-in recovery"| snapshot
-    snapshot -.->|"Through gateway and client<br/>stage, verify, promote"| local
-    feed -.->|"Read committed changes"| relay
-    relay -.-> kafka
-
-    retry["Retryable failures keep mutations pending<br/>stable IDs make replay safe"]
-    http --- retry
+    records -.->|"poll registered SQL fields"| capture["Optional external-write capture"]
+    capture -.->|"publish detected differences"| feed
+    feed -.->|"read committed pages"| relay["Optional relay<br/>checkpoint · lease fencing"]
+    relay -.-> kafka["Kafka broker"]
 ```
 
-1. The application queues a mutation in the device outbox.
-2. The client sends eligible pending mutations in bounded batches. Dependency
-   and same-record ordering apply before priority.
-3. The gateway validates a batch and applies it in one database transaction.
-4. Each mutation result is saved for idempotent replay. Accepted changes also enter
-   the ordered server feed.
-5. The device acknowledges outbox results and pulls feed pages after its cursor.
-6. Each page updates local records and its cursor in one SQLite transaction.
-7. After a failure or restart, synchronization resumes from the saved outbox,
-   retry state, and cursor.
+- **Schedule and claim.** Dependencies and same-record ordering determine
+  eligibility, while the scheduling policy governs priority, fairness, and
+  deferral. SQLite takes a write lock before selection and records the
+  claim before network I/O. Cancellation participates in the same write-lock
+  ordering. [Scheduling and atomic claims](docs/scheduling.md#hold-release-and-cancel)
+- **Send and resolve.** HTTP batches honor both mutation count and exact
+  serialized body size. HTTP 413 can trigger smaller retries with the same
+  IDs. SQLite can quarantine an oversized item, an operator-identified
+  failure, or an uncertain recovery item. Gateway conflicts and rejections
+  are saved results. Unrelated eligible work can continue past a hold.
+  [HTTP limits and quarantine](docs/scheduling.md#http-batch-limits)
+- **Apply and read.** The client validates pull order, scope, and history,
+  then commits records, deletes, and cursor advancement together. The local
+  view comes from the server feed. Applications can maintain their own
+  optimistic view for pending edits. [Device contracts](docs/contracts.md#device-side-contracts)
+- **Capture external writes.** The SQL worker polls registered projections
+  and appends differences when it observes them. Multiple writes between
+  scans can collapse into one change. Gateway writes create their feed
+  entries in the same transaction as the business change.
+  [Outside-write capture](docs/approach_architecture.md#capture-writes-made-outside-the-gateway)
 
 The [architecture guide](docs/approach_architecture.md#component-boundaries)
-maps these paths to code and explains host ownership, YAML construction, and
-optional diagnostics. The [diagnostics diagram](#optional-ai-diagnostics-service)
-shows the advisory path separately from synchronization.
+maps these paths to code and documents ownership and configuration.
 
 ## Add Sync SDK to an application
 
@@ -392,10 +388,21 @@ except RecoveryRequired:
     await sync.reconcile_uncertain()
 ```
 
-Recovery stages and verifies a snapshot before atomically promoting it. Pending
-mutations are preserved. Ambiguous transmissions stay held until an outcome can
-be verified. See the [PostgreSQL recovery guide](docs/hybrid-recovery.md) for
-requirements and the [restore runbook](docs/restores.md) for epoch rotation.
+```mermaid
+flowchart LR
+    check["Validate epoch and checkpoint"] -->|"Divergence detected"| stop["Persist RecoveryRequired<br/>pause normal sync"]
+    stop --> stage["Stage and verify scoped<br/>PostgreSQL snapshot"]
+    stage --> promote["Atomically promote replica,<br/>epoch and cursor in SQLite"]
+    promote -->|"Check held writes"| history["Check authoritative mutation history<br/>and the recovered local effect"]
+    history -->|"Outcome proven"| settle["Settle the held mutation"]
+    history -->|"Outcome remains uncertain"| hold["Preserve hold for operator review"]
+```
+
+Recovery preserves queued intent. An applied result is reconciled only when its
+identity matches and the recovered replica verifies its effect. If history is
+missing after a restore, the outcome can remain uncertain. See the
+[PostgreSQL recovery guide](docs/hybrid-recovery.md) and
+[restore runbook](docs/restores.md).
 
 ## Consistency and failure behavior
 
@@ -414,9 +421,10 @@ version check. Results are `applied`, `conflict`, or `rejected`. The latter two 
 acknowledged and require the application to create a new mutation after resolving
 the problem.
 
-Connection failures, HTTP 408/429, and 5xx responses schedule a retry with
-exponential backoff and jitter. `Retry-After` can extend the wait. Other errors are
-raised to the application.
+The HTTP transport classifies connection failures and HTTP 408/429 and 5xx
+responses. `SyncClient` persists retry deadlines using exponential backoff and
+jitter. `Retry-After` can extend the wait within configured bounds. Other
+responses may require application action or recovery.
 
 The local record view contains changes pulled from the server. `enqueue()` does
 not apply an optimistic update to that view; applications that need immediate
@@ -460,26 +468,28 @@ This favors correctness over maximum concurrent write throughput.
 
 ### SQLite enqueue and worker latency · local
 
-At **20,000 mutations**, the indexed record-ID lookup reduced durable enqueue
-time from **1,271.31 s to 28.33 s**. Throughput rose from **15.7 to 705.9
-mutations/s**. Both runs averaged seven SQL statements per mutation and kept
-the same WAL and full synchronous commit settings.
+At **20,000 mutations**, durable enqueue took **1,271.31 s** before indexing,
+**28.33 s** with indexed record-ID lookups, and **28.54 s** in the follow-up
+after atomic dispatch and byte-aware batching. The follow-up sustained **701
+mutations/s**. All three runs averaged seven SQL statements per mutation and
+kept WAL and full synchronous commits.
 
 Worker latency is measured from the SQLite commit to successful entry into the
 transport's push method. Each workload used three local trials, a scripted
 link, and a one-second fallback poll interval.
 
-| Workload | Polling p50 / p95 / p99 (ms) | Event-driven p50 / p95 / p99 (ms) |
+| Workload | Polling p50 / p95 / p99 (ms) | Event-driven follow-up p50 / p95 / p99 (ms) |
 | --- | ---: | ---: |
-| Idle | 979.38 / 1,001.90 / 1,002.73 | 3.99 / 8.91 / 11.64 |
-| Concurrent producers | 969.29 / 981.19 / 984.24 | 21.50 / 44.86 / 50.48 |
-| Sustained producers | 2,756.56 / 5,036.07 / 5,335.34 | 8.33 / 18.86 / 24.28 |
-| Scripted interruption | 251.24 / 1,265.12 / 1,272.41 | 247.96 / 264.17 / 268.55 |
+| Idle | 979.38 / 1,001.90 / 1,002.73 | 3.39 / 7.29 / 10.76 |
+| Concurrent producers | 969.29 / 981.19 / 984.24 | 17.49 / 29.82 / 32.84 |
+| Sustained producers | 2,756.56 / 5,036.07 / 5,335.34 | 7.60 / 14.31 / 20.53 |
+| Scripted interruption | 251.24 / 1,265.12 / 1,272.41 | 248.19 / 260.06 / 262.60 |
 
-Idle median latency fell below 5 ms. The idle p95 and p99 include durable
+The chart above shows the earlier indexing and worker runs. In the follow-up,
+idle median latency fell below 5 ms. The idle p95 and p99 include durable
 dispatch preparation and remain above 5 ms. All worker trials acknowledged
 every accepted mutation. Interruption samples include retry backoff.
-[Workloads and raw evidence](docs/qualification-evidence.md#event-driven-sync-worker)
+[Workloads and evidence](docs/qualification-evidence.md#dispatch-claim-and-byte-batching-follow-up)
 
 ```sh
 uv run --locked python benchmarks/enqueue_scaling.py 20000
@@ -577,16 +587,25 @@ can request authorized read-only evidence. The SDK validates the report and uses
 the native fallback if the service cannot return a usable investigation.
 
 ```mermaid
-flowchart LR
-    Incident[Sanitized incident] --> Playbook[Native playbook match]
-    Playbook -->|Known failure| Report[Advisory report]
-    Playbook -->|Unknown or ambiguous with opt-in| Service[Optional diagnostics service]
-    Service <--> Evidence[Scoped read-only evidence]
-    Service --> Validate[SDK report validation]
-    Validate --> Report
-    Service -.->|Unavailable| Fallback[Native fallback]
-    Validate -.->|Invalid report| Fallback
+flowchart TB
+    runtime["Sync client, gateway and runtime"]
+    runtime -.-> otel["OpenTelemetry metrics and traces"]
+    runtime -.-> health["Optional health routes<br/>startup · readiness · liveness"]
+    runtime -.-> incident["Sanitized incident"]
+    incident --> playbook["Local deterministic playbooks"]
+    playbook -->|"Known failure"| report["Advisory report for developer"]
+    playbook -.->|"Opt-in unknown or ambiguous incident"| service["Separate LangChain investigation service"]
+    playbook -.->|"Unmatched without AI"| fallback["Native fallback"]
+    service <--> evidence["Scoped read-only evidence"]
+    service --> validate["SDK report and citation validation"]
+    validate --> report
+    service -.->|"Unavailable or invalid result"| fallback
+    validate -.->|"Validation fails"| fallback
+    fallback --> report
 ```
+
+Health probes and telemetry describe the system. The investigation path runs
+outside the write path and returns guidance to the developer.
 
 1. Set a high-entropy `SYNC_DIAGNOSTICS_TOKEN`, a tool-capable
    `SYNC_DIAGNOSTICS_MODEL`, and its Chat Completions base URL in
