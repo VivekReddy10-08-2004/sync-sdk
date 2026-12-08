@@ -1,6 +1,6 @@
-# Offline Sync SDK 0.3.0a1
+# Offline Sync SDK 0.3.0
 
-This alpha adds faster SQLite enqueue, commit-triggered synchronization,
+This release adds faster SQLite enqueue, commit-triggered synchronization,
 safer dispatch, and PostgreSQL snapshot recovery. It requires Python 3.12
 or newer.
 
@@ -31,7 +31,7 @@ or newer.
 
 - Stop older gateway, relay, and capture writers before upgrading shared
   server metadata. Run the documented migration once before starting the
-  alpha services. Mixed `0.2.0` and `0.3.0a1` gateway operation is unsupported.
+  upgraded services. Mixed `0.2.0` and `0.3.0` gateway operation is unsupported.
 - Back up device databases before the SQLite outbox upgrade. Single-partition
   mode remains the default. Opt-in partitioning requires a fresh
   partition-aware database and a trusted tenant context.
@@ -50,5 +50,5 @@ latency on a scripted transport was 3.39 ms at p50, 7.29 ms at p95, and
 The implementation and dashboard passed the
 [hosted CI workflow](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48105239393)
 and [live database workflow](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48105239487).
-See the [changelog](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/CHANGELOG.md#unreleased)
+See the [changelog](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/v0.3.0/CHANGELOG.md#030---2026-12-08)
 and [developer guides](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/README.md).

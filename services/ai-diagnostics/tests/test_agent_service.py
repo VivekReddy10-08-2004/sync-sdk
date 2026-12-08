@@ -19,6 +19,7 @@ from sync_sdk.diagnostics import (
     RemoteDiagnosticClient,
     capture_incident,
 )
+from sync_sdk.diagnostics.incident import sdk_version
 from sync_sdk.diagnostics.provider import ModelConfig, OpenAICompatibleProvider
 from sync_sdk.diagnostics.remote import InvestigationRequest, InvestigationResult
 
@@ -102,7 +103,7 @@ def incident_request(**updates) -> dict:
     return InvestigationRequest(
         version=1,
         request_id=uuid4(),
-        sdk_version="0.3.0a1",
+        sdk_version=sdk_version(),
         evidence={"stage": "gateway.apply", "transaction_outcome": "unknown"},
         measurements={"retry_attempts": 4},
         **updates,

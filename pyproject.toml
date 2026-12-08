@@ -1,6 +1,6 @@
 [project]
 name = "offline-sync-sdk"
-version = "0.3.0a1"
+version = "0.3.0"
 description = "Embeddable synchronization pipelines with pluggable storage and transports"
 readme = "README.md"
 license = "MIT"

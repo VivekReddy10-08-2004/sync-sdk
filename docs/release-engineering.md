@@ -59,16 +59,15 @@ transaction behavior, and not only table columns.
 
 `0.2.0` is the preceding release and is marker-unaware. It also predates
 database epochs, mutation fingerprints, and tenant partitions, so it cannot
-write the same metadata as `0.3.0a1`. Mixed `0.2.0`/`0.3.0a1` operation is
+write the same metadata as `0.3.0`. Mixed `0.2.0`/`0.3.0` operation is
 **not supported**:
 
 1. Stop every `0.2.0` gateway, relay, and capture worker.
 2. Run `alembic upgrade head` (or `initialize_sync_metadata()`) once.
-3. Start `0.3.0a1` gateways; they refuse to serve until the marker is ready.
+3. Start `0.3.0` gateways. They refuse to serve until the marker is ready.
 
-Rolling, mixed-version upgrades become possible from `0.3.0a1` onward, between
-marker-aware releases, and must be verified per release. No mixed-version test
-exists yet because no second marker-aware release exists to test against.
+The marker supports compatibility checks between marker-aware versions.
+Verify rolling, mixed-version upgrades for each deployment.
 
 ## Release candidate procedure
 
