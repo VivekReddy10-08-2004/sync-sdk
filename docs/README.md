@@ -12,8 +12,10 @@ to choose between the published package and source checkout.
 | See device-to-server sync run locally | [Run the SQLite example](../README.md#try-it-locally) |
 | Keep an application responsive while it syncs | [Run the worker](../README.md#event-driven-sync-worker) and [review cancellation and backpressure](scheduling.md#continuous-worker-and-asynchronous-enqueue) |
 | Mount a gateway for several tenants | [Provision and authenticate tenant scopes](partitioning.md#provision-a-tenant-and-mount-the-gateway) |
+| Secure a remote deployment | [SDK safeguards and host responsibilities](../README.md#security-and-host-responsibilities) |
 | Recover after a PostgreSQL restore | [Rotate the server epoch](restores.md#restore-procedure), then [recover the device](hybrid-recovery.md#recover-a-device) |
 | Diagnose a sync failure | Read the [failure taxonomy](contracts.md#failure-taxonomy) or use the [diagnostics quick start](diagnostics.md#quick-start) |
+| Enable AI-assisted investigation | [Configure and start the service](../README.md#optional-ai-diagnostics-service), then [bind scoped evidence readers](sync-sdk-ai-diagnostics-orchestration.md#read-only-tools) |
 | Check which features and performance results were verified | [Release status, support matrix, and evidence](sync-sdk-release-qualification.md) |
 
 ## Integrate a client and gateway
@@ -36,7 +38,7 @@ to choose between the published package and source checkout.
 | [Database restores](restores.md) and [PostgreSQL snapshot recovery](hybrid-recovery.md) | Epoch rotation, recovery entry, snapshot promotion, and uncertain mutations |
 | [Retention](retention.md) | Storage growth, replay floors, and operator constraints |
 | [Event relay](events.md) | Kafka publishing, checkpoints, leases, and delivery guarantees |
-| [Observability](observability.md) | OpenTelemetry, SigNoz, and metrics |
+| [Observability](observability.md) | OpenTelemetry metrics and traces, [Grafana dashboard setup](observability.md#connect-to-grafana), and SigNoz |
 | [Diagnostics](diagnostics.md) and [AI diagnostics service](sync-sdk-ai-diagnostics-orchestration.md) | Native playbooks, optional model investigation, evidence bindings, and deployment |
 | [Security policy](../SECURITY.md) and [hardening controls](sync-sdk-security-hardening.md) | Host responsibilities, trust boundaries, and verified SDK safeguards |
 

@@ -15,19 +15,20 @@ Your application chooses the records, fields, database, authentication, and acce
 rules. Sync SDK supplies the durable device outbox, synchronization loop, gateway,
 conflict checks, and database adapters.
 
-[Quick start](#try-it-locally) · [Installation](#install) · [Feature guides](docs/README.md) · [Deployment](docs/deployment.md) · [Benchmarks](#performance-evidence) · [Technical submission](docs/sync-sdk-release-qualification.md)
+[Quick start](#try-it-locally) · [Installation](#install) · [Feature guides](docs/README.md) · [Security](#security-and-host-responsibilities) · [Diagnostics](#native-diagnostics) · [AI setup](#optional-ai-diagnostics-service) · [Deployment](docs/deployment.md) · [Benchmarks](#performance-evidence) · [Technical submission](docs/sync-sdk-release-qualification.md)
 
 ## What’s new in the development checkout
 
 | Feature | How to use it |
 | --- | --- |
 | Event-driven sync and indexed SQLite enqueue | Run `SyncClient.run()` and enqueue through that client. A durable commit wakes the worker in this local checkout. The outbox index accelerates record-ID dependency lookups. [Example](#event-driven-sync-worker) · [Scheduling guide](docs/scheduling.md) |
+| Atomic dispatch and byte-aware HTTP batches | SQLite claims mutations before sending, so cancellation and dispatch cannot both succeed. HTTP batching limits serialized bytes as well as count. Oversized mutations enter durable quarantine while unrelated work continues. [Batch limits and resolution](docs/scheduling.md#http-batch-limits) |
 | Declarative configuration | Load strict versioned YAML and build a client or gateway using host-owned bindings. [Example](#declarative-yaml) · [Configuration guide](docs/configuration.md) |
 | Tenant-partitioned feeds | Provision tenants explicitly and mount the gateway with a host-authenticated `SyncContext`. [Example](#tenant-partitioned-sync) · [Partitioning guide](docs/partitioning.md) |
 | PostgreSQL snapshot recovery | Enable a stable snapshot projection, then recover a stopped device after a restore and epoch rotation. [Example](#postgresql-snapshot-recovery) · [Recovery guide](docs/hybrid-recovery.md) |
 | Optional Kafka relay | Publish committed changes to Kafka. Durable checkpoints and lease fencing are available with coordinated relay storage. [Relay setup](docs/events.md#set-it-up) |
-| Optional AI diagnostics service | Keep native playbooks in the SDK and opt in to read-only LangChain investigations for unknown or ambiguous failures. [Example](#optional-ai-diagnostics-service) · [Service guide](docs/sync-sdk-ai-diagnostics-orchestration.md) |
-| Security hardening | Supply a trusted context for partitioned routes. The transport refuses redirects, and new SQLite files use restrictive POSIX permissions. [Security policy](SECURITY.md) · [Verified controls](docs/sync-sdk-security-hardening.md) |
+| Native diagnostics and optional AI investigation | Inspect the outbox, explain known failures with local playbooks, and opt in to read-only LangChain investigations. [Native setup](#native-diagnostics) · [AI setup](#optional-ai-diagnostics-service) |
+| Security hardening | Configure host authentication and authorization. The SDK provides tenant scope checks, request limits, and restrictive permissions for new SQLite files. [Security responsibilities](#security-and-host-responsibilities) · [Verified controls](docs/sync-sdk-security-hardening.md) |
 
 See the [benchmark results](#performance-evidence) for SQLite enqueue, worker
 dispatch, PostgreSQL recovery, and diagnostics admission.
@@ -501,7 +502,28 @@ exercises admission and fallback with a fixture model. See the
 [technical submission](docs/sync-sdk-release-qualification.md#verification)
 for the tested commits and environments.
 
+## Security and host responsibilities
+
+| Area | SDK safeguards | What the host must configure |
+| --- | --- | --- |
+| Identity and access | Partitioned routes require a trusted `SyncContext` and check the requested partition and layout. | Authenticate and authorize the full router. Derive `SyncContext` from verified identity. Grant a scope only if the caller may read its complete feed and snapshot projection. Apply domain-specific permissions in the host. |
+| Transport and ingress | SDK HTTP clients refuse redirects. The gateway bounds request bodies and mutation counts and omits raw input from validation errors. | Use certificate-verifying HTTPS, keep secrets out of logs, and set ingress deadlines and rate limits. |
+| Data and infrastructure | New SQLite database and ownership files have restrictive POSIX permissions. The database stores plaintext. | Use a private directory, review existing file permissions, and protect sidecars and backups. Configure encryption where required, least-privilege database roles, and Kafka ACLs. |
+| Diagnostics | The SDK sanitizes incidents and validates citations. The AI service uses scoped bearer tokens and bounded, read-only tools. | Separate service and model credentials, restrict egress to approved destinations, and supply sanitized evidence and report destinations scoped to each caller. |
+
+Apply these controls before exposing the reference gateway remotely. See the
+[security policy](SECURITY.md#application-responsibilities) and
+[verified controls](docs/sync-sdk-security-hardening.md).
+
 ## Observability
+
+Send live performance metrics to Grafana with the
+[dashboard and setup guide](docs/observability.md#connect-to-grafana), or
+send telemetry to SigNoz.
+
+![Grafana dashboard showing sync latency, queue depth, mutation outcomes, retries, and admission rejections](docs/assets/grafana-performance-preview.png)
+
+*Local test run with simulated connection interruptions and gateway admission limits.*
 
 Install the `observability` extra and configure OpenTelemetry once at startup:
 
@@ -519,6 +541,34 @@ stop synchronization, and payloads or record identifiers are not used as metric
 labels. See the
 [observability guide](docs/observability.md)
 for metrics, traces, SigNoz setup, and alert suggestions.
+
+## Native diagnostics
+
+Use `store.summary()`, `store.blocked()`, and `store.diagnostics()` to inspect
+queue counts, blocked prerequisites, attempts, and quarantine reasons. To
+produce failure reports, wrap your sync operation with the background dispatcher:
+
+```python
+from sync_sdk.diagnostics import DiagnosticDispatcher, Investigator, capture_incidents
+
+def show_report(report):
+    print(report.summary)
+    for step in report.suggested_next_steps:
+        print(step)
+
+async with DiagnosticDispatcher(Investigator(), show_report) as dispatcher:
+    try:
+        with capture_incidents(dispatcher, stage="client.sync", store=local):
+            await sync.sync_once()
+    finally:
+        await dispatcher.drain()  # Finish queued reports before this example exits.
+```
+
+Known failures get a local playbook. Other failures get a fact-only report
+by default. `capture_incidents()` records and re-raises exceptions that escape
+the block. Scheduled retries are reported through `SyncReport.retry_at` and
+[telemetry](#observability). Reports contain suggested steps for the
+developer to evaluate. See [playbooks, limits, and privacy](docs/diagnostics.md).
 
 ## Optional AI diagnostics service
 
@@ -540,18 +590,30 @@ flowchart LR
     Validate -.->|Invalid report| Fallback
 ```
 
-Set `SYNC_DIAGNOSTICS_TOKEN`, `SYNC_DIAGNOSTICS_MODEL`, and
-`SYNC_DIAGNOSTICS_MODEL_URL` in the service environment, then run:
+1. Set a high-entropy `SYNC_DIAGNOSTICS_TOKEN`, a tool-capable
+   `SYNC_DIAGNOSTICS_MODEL`, and its Chat Completions base URL in
+   `SYNC_DIAGNOSTICS_MODEL_URL`. If the provider requires a key, set
+   `SYNC_DIAGNOSTICS_MODEL_KEY_ENV` to the name of the variable holding it.
+2. Start the separate service from the repository root:
 
-```sh
-uv sync --project services/ai-diagnostics --locked
-uv run --project services/ai-diagnostics --locked \
-  uvicorn sync_diagnostics_service.app:from_env --factory --host 127.0.0.1 --port 8001
-```
+   ```sh
+   uv sync --project services/ai-diagnostics --locked
+   uv run --project services/ai-diagnostics --locked \
+     uvicorn sync_diagnostics_service.app:from_env --factory --host 127.0.0.1 --port 8001
+   ```
 
-Configure an SDK `RemoteDiagnosticClient` with the service URL and bearer
-credential. The [service guide](docs/sync-sdk-ai-diagnostics-orchestration.md#enable-the-sdk-integration)
-shows dispatcher setup, model credentials, host evidence bindings, and fallback.
+3. Install the SDK's `http` extra. In the host, create a dedicated
+   `httpx.AsyncClient` with the diagnostics service URL and bearer credential.
+   Use `Investigator(remote=RemoteDiagnosticClient(http))` in the dispatcher
+   above and keep the HTTP client open for the lifetime of the dispatcher.
+   Use HTTPS in production. For the local HTTP command above, explicitly pass
+   `allow_http_loopback=True` to `RemoteDiagnosticClient`. Set
+   `investigate_ambiguous=True` on the dispatcher to include incidents with
+   multiple matching playbooks. [SDK integration example](docs/sync-sdk-ai-diagnostics-orchestration.md#enable-the-sdk-integration)
+4. Bind an authorized evidence reader per service credential when you need
+   operational evidence beyond the incident. The agent can inspect queue,
+   dependency, retry, partition, recovery, relay, and trace summaries, and
+   retrieve version-matched SDK guidance. [Tool contracts and scoped reader example](docs/sync-sdk-ai-diagnostics-orchestration.md#read-only-tools)
 
 ## Test and develop
 

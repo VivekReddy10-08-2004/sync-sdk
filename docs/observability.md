@@ -1,7 +1,8 @@
-# Monitor the pipeline with OpenTelemetry and SigNoz
+# Monitor Sync-SDK with OpenTelemetry
 
-This feature shows how the sync pipeline is working. OpenTelemetry collects the
-data. SigNoz shows it in charts and traces.
+OpenTelemetry collects metrics and traces from the sync pipeline. Use a
+Prometheus-compatible data source in Grafana for metrics, or send telemetry to
+an OTLP backend such as SigNoz.
 
 Monitoring is optional. Sync still works when it is not installed or when the
 monitoring service is down.
@@ -19,6 +20,60 @@ Add your database and web options to the same command when needed:
 ```sh
 pip install '.[http,fastapi,postgres,observability]'
 ```
+
+## Connect to Grafana
+
+The [Sync-SDK Performance dashboard](../examples/observability/grafana-dashboard.json)
+shows client sync and gateway batch latency percentiles, pending mutations,
+mutation throughput by outcome, transport failures, retries, and admission
+rejections. Use the same SDK initialization shown in [server setup](#set-up-the-server)
+and [client setup](#set-up-the-client). Despite its name, `setup_signoz()`
+exports standard OTLP over HTTP and works with either backend below. Start
+with `export_interval_millis=15_000` for a local dashboard.
+
+### Grafana with self-managed Prometheus
+
+1. On a trusted network or on loopback, enable the Prometheus OTLP metrics
+   receiver with `--web.enable-otlp-receiver`. Keep the default
+   `UnderscoreEscapingWithSuffixes` translation strategy for this dashboard.
+   The receiver accepts writes, so restrict access to trusted senders.
+   [Prometheus OTLP configuration](https://prometheus.io/docs/guides/opentelemetry/)
+2. Set these variables before starting each instrumented client or gateway:
+
+   ```sh
+   export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT="http://127.0.0.1:9090/api/v1/otlp/v1/metrics"
+   export OTEL_TRACES_SAMPLER="always_off"
+   ```
+
+   This is a metrics-only configuration. For traces, configure a separate
+   OTLP trace backend and leave tracing enabled. A container needs the
+   Prometheus service address in place of loopback. Leave the
+   `endpoint=` argument to `setup_signoz()` unset so the SDK honors
+   the signal-specific environment variable.
+3. Add a Prometheus data source to Grafana using the Prometheus server's
+   base URL from Grafana's network. Set the data source's scrape interval
+   to the metric export interval so Grafana chooses a suitable rate window.
+   In **Dashboards → New → Import dashboard**, upload the JSON and select
+   that data source. [Grafana import instructions](https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/import-dashboards/)
+4. Run mutations through both the client and gateway and wait for at least
+   two exports. In Grafana Explore, query `sync_client_queue_depth` to
+   check ingestion. Failure and admission series appear after those events
+   occur.
+
+### Grafana Cloud
+
+Use the `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS`
+values provided by your Grafana Cloud stack. Enable the same SDK telemetry
+and import the dashboard against that stack's Prometheus data source. Check
+in Explore that the stack uses the dashboard's metric names, such as
+`sync_client_sync_duration_milliseconds_bucket`. Keep ingestion credentials
+in host configuration. [Grafana Cloud OTLP setup](https://grafana.com/docs/grafana-cloud/send-data/otlp/send-data-otlp/)
+
+The dashboard groups results by Prometheus `job`, which is derived from the
+OpenTelemetry service name. Use distinct service names for different
+deployments sharing a data source. Latency percentiles are histogram
+estimates. Historical enqueue and dispatch benchmarks stay in their
+[qualification artifacts](qualification-evidence.md).
 
 ## Connect to SigNoz
 
@@ -108,7 +163,7 @@ server write.
 If the client and gateway run in the same process, make one monitoring object and
 pass the same `monitoring.telemetry` to both.
 
-## Data sent to SigNoz
+## Pipeline metrics and traces
 
 Metrics:
 
