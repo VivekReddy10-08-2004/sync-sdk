@@ -68,6 +68,27 @@ jobs:
           uv run python benchmarks/worker_dispatch.py --label event-driven \
             > artifacts/qualification/core/worker-dispatch.jsonl
 
+      - name: Qualify backend claims, compaction, and released-client compatibility
+        if: matrix.python-version == '3.12'
+        run: |
+          evidence=artifacts/qualification/core
+          uv run python benchmarks/dispatch_claim.py --label candidate --backlogs 1000 4000 20000 100000 \
+            --widths 4096 --trials 1 --repeats 3 > "$evidence/dispatch-claims-shared-runner.jsonl"
+          uv run python benchmarks/worker_dispatch.py --label candidate --compact-sustained \
+            > "$evidence/dispatch-with-compaction-shared-runner.jsonl"
+          uv run python benchmarks/outbox_compaction.py --output "$evidence/outbox-compaction.json"
+          uvx --from pip pip download --no-deps --only-binary=:all: --dest "$RUNNER_TEMP" offline-sync-sdk==0.3.0
+          released="$RUNNER_TEMP/offline_sync_sdk-0.3.0-py3-none-any.whl"
+          sha256sum "$released" > "$evidence/released-package-sha256.txt"
+          uv venv "$RUNNER_TEMP/sync-sdk-released"
+          uv pip install --python "$RUNNER_TEMP/sync-sdk-released/bin/python" "$released[http]"
+          uv venv "$RUNNER_TEMP/sync-sdk-legacy"
+          uv pip install --python "$RUNNER_TEMP/sync-sdk-legacy/bin/python" 'offline-sync-sdk[http]==0.2.0'
+          SYNC_RELEASED_PYTHON="$RUNNER_TEMP/sync-sdk-released/bin/python" \
+            SYNC_LEGACY_PYTHON="$RUNNER_TEMP/sync-sdk-legacy/bin/python" \
+            uv run pytest -q tests/integration/test_release_compatibility.py \
+            --junitxml="$evidence/released-client.xml"
+
       - name: Save test and benchmark evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -184,9 +205,8 @@ jobs:
               --format json --output "artifacts/qualification/dependency-audit/$group.json"; then
               if test -s "artifacts/qualification/dependency-audit/$group.json"; then
                 echo "::warning::Dependency advisories require review for $group"
-              else
-                status=1
               fi
+                status=1
             fi
           done
           exit "$status"
