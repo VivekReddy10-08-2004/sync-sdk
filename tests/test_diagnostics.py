@@ -79,7 +79,7 @@ def model_reply(**overrides):
         ("Authorization: Bearer abc.def", "abc.def"),
         ("password='s3cr3t' and api_key=XYZ", "s3cr3t"),
         ("[parameters: ('ada@example.com', 4)]", "ada@example.com"),
-        ("key AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
+        ("key " + "AKIA" + "ABCDEFGHIJKLMNOP", "AKIA" + "ABCDEFGHIJKLMNOP"),
         ("contact ada@example.com", "ada@example.com"),
     ],
 )

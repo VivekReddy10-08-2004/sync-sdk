@@ -91,7 +91,9 @@ representative workloads; peak CI throughput is not a capacity promise.
 
 Monitor transaction duration, lock wait, retry count, admission rejection,
 relay ownership transitions, relay lag, scheduling latency, and storage growth.
-Avoid tenant IDs as unbounded metric labels.
+Avoid tenant IDs as unbounded metric labels. The local Grafana test shows
+how queue depth, transport failures, and admission rejections appear during
+an interruption. [Dashboard capture and setup](observability.md#local-grafana-test-results)
 
 Synchronization history is currently unbounded. Poll
 `SQLiteStore.storage_growth()` and the gateway store's async `storage_growth()`
@@ -100,6 +102,17 @@ expand capacity before backup/restore and provisioning lead times are consumed.
 See [the retention runbook](retention.md). Never manually delete SDK metadata to
 reduce usage; the counters are diagnostic and do not establish a safe replay
 floor.
+
+Configure `max_pending` for the maximum unresolved count the device can
+drain in its expected reconnect window. Combine the count with your maximum
+serialized mutation size and provision headroom for replica data, retained
+outcomes, SQLite WAL and recovery staging. Exercise that bound on the actual
+device class. A per-device count cap does not constrain total historical
+storage or gateway concurrency. [Queue admission](scheduling.md#admission-limit)
+
+For capacity estimates, start with the measured backlog and compaction runs
+for device storage, and the hosted partition comparison for gateway throughput.
+[Device measurements](qualification-evidence.md#performance) · [Gateway partition trials](releases/distributed-scalability.md#scalability-benchmark)
 
 ## Current limits
 

@@ -74,8 +74,8 @@ finding. The medium item flags the YAML loader call. Its loader subclasses
 `SafeLoader` and its preflight disallows explicit tags and aliases. The low
 items cover internal assertions, retry jitter, and a checkpoint format
 prefix. The local archive records the scanner output, test results, and
-loopback TLS check. Container and Git-history secret scans remain separate
-qualification work.
+loopback TLS check. The hosted Git-history and container scans are recorded
+below for the scanned revision.
 
 Follow-up work belongs in a dedicated change when an advertised deployment
 requires it. Examples include encrypted storage, policy-aware subscriptions,
@@ -83,3 +83,47 @@ aggregate admission, image and repository-history scans, TLS deployment
 fixtures, and additional adapter or performance qualification. Changes to
 authentication infrastructure, broker policy, backups and device encryption
 belong with the host. Keep this review scoped to tested deployment behavior.
+
+## Follow-up verification
+
+The local rerun passed 431 core tests with 28 environment or adapter skips,
+nine diagnostics-service tests, and two focused live PostgreSQL isolation
+tests. Raw local test and scan evidence is under
+`artifacts/qualification/security-verification/`.
+
+- **Tenant boundaries.** The HTTP regression checks history, same-tenant
+  replay, cross-tenant UUID collisions and forged partition reads. It uses
+  the same client ID in both tenants to verify that tenant identity is checked
+  independently. The live PostgreSQL snapshot regression checks both read
+  and close attempts from another tenant and confirms the owner's session
+  remains usable. [Partition tests](../tests/integration/test_partitioned_sync.py)
+  · [Snapshot tests](../tests/integration/test_postgresql_snapshots.py)
+- **Older SDKs.** The published `0.2.0` client receives HTTP 426 for unscoped
+  partitioned reads and writes. The gateway leaves the mutation in the local
+  queue. Published `0.3.0` passes the scoped compatibility, retry and HTTP 413
+  checks. This qualifies those versions against the tested partitioned gateway.
+  [Compatibility tests](../tests/integration/test_release_compatibility.py)
+- **Diagnostics trust boundary.** The BYOM regression supplies unexpected
+  instructions and destination fields in an evidence reader response. A
+  scripted model then attempts to supply a target URL and scope to a tool.
+  The service refuses the call before it reaches the evidence reader and the
+  provider transport stays on the configured origin. The redirect test also
+  verifies that a redirect to a placeholder host is refused with an HTTP client
+  configured to follow redirects. Host-managed DNS and egress rules still apply.
+  [Diagnostics tests](../services/ai-diagnostics/tests/test_agent_service.py)
+- **Queue resource use.** A local probe with 512 failed prerequisites and
+  513 pending dependents reduced peak traced Python allocation in queue
+  summaries from 10.27 MiB to 1.32 MiB. The summary needs one failure witness
+  per mutation. Detailed diagnostics retain all causes and used 10.61 MiB in
+  the same probe. Dispatch still scans outstanding metadata and edges. The
+  optional queue cap and host workload limits remain important for large
+  backlogs. [Scheduling](scheduling.md) · [Backend qualification](qualification-evidence.md#backend-qualification-for-the-schema-6-checkout)
+- **Hosted scans.** The scan-only qualification branch built the gateway and
+  diagnostics images from base `043146a` plus the scan workflow. Gitleaks
+  reported two matches in reachable history and the same two in the checkout,
+  both in the existing sanitizer fixture. Trivy reported zero critical and 54
+  high-severity OS package findings per image, representing 14 distinct high
+  advisories per image. Seven high package findings per image had a fixed
+  version listed. Treat image remediation as an open release item. Scan
+  results apply to the built image IDs recorded in the artifacts.
+  [Hosted scan and reports](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48210689810)

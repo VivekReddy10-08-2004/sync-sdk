@@ -1,6 +1,9 @@
+import hashlib
 import json
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import httpx
 import pytest
@@ -8,7 +11,10 @@ from fastapi import FastAPI
 
 from sync_sdk import (
     EntityRegistry,
+    ForeignKey,
+    Mutation,
     MutationResult,
+    OutboxDependencyError,
     ProtocolError,
     RecoveryRequired,
     SnapshotDescriptor,
@@ -22,6 +28,7 @@ from sync_sdk import (
 )
 from sync_sdk.adapters.http import HTTPTransport
 from sync_sdk.integrations.fastapi import create_sync_router
+from sync_sdk.store import OutboxIntegrityError
 
 
 class SnapshotTransport:
@@ -367,3 +374,383 @@ async def test_snapshot_cleanup_error_never_masks_recovery_result(tmp_path):
             )
     finally:
         store.close()
+
+
+async def test_snapshot_promotion_parity_between_full_and_compacted_applied_rows(
+    tmp_path,
+):
+    snapshot_records = sorted(
+        [
+            # create present at >= version -> safe
+            SnapshotRecord(
+                entity="items", entity_id="created-ok", payload={"v": 1}, version=1
+            ),
+            # update present at >= version -> safe
+            SnapshotRecord(
+                entity="items", entity_id="updated-ok", payload={"v": 2}, version=3
+            ),
+            # update present at < saved version -> potential loss
+            SnapshotRecord(
+                entity="items", entity_id="updated-stale", payload={"v": 1}, version=1
+            ),
+            # delete still present in snapshot -> potential loss
+            SnapshotRecord(
+                entity="items",
+                entity_id="deleted-still-here",
+                payload={"v": 1},
+                version=1,
+            ),
+            # superseded create then update where update is stale -> latest update flagged
+            SnapshotRecord(
+                entity="items",
+                entity_id="superseded-update",
+                payload={"v": 1},
+                version=1,
+            ),
+            # Deleted record with an empty ID is absent -> safe.
+            # created-missing is NOT in snapshot -> potential loss
+        ],
+        key=lambda record: (record.entity, record.entity_id),
+    )
+    descriptor = SnapshotDescriptor(
+        snapshot_id="snapshot-parity",
+        epoch="new-epoch",
+        high_water=20,
+        projection="projection-v1",
+        record_count=len(snapshot_records),
+        checksum=snapshot_checksum(snapshot_records),
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    pages = [
+        SnapshotPage(
+            snapshot_id=descriptor.snapshot_id,
+            page_token=None,
+            next_page_token=None,
+            records=snapshot_records,
+            checksum=snapshot_checksum(snapshot_records),
+        )
+    ]
+
+    fixed_time = datetime(2026, 1, 1, tzinfo=UTC)
+    spec = [
+        ("created-ok", "create", 0, 1, UUID("00000000-0000-0000-0000-000000000001")),
+        (
+            "created-missing",
+            "create",
+            0,
+            1,
+            UUID("00000000-0000-0000-0000-000000000002"),
+        ),
+        ("updated-ok", "update", 1, 2, UUID("00000000-0000-0000-0000-000000000003")),
+        ("updated-stale", "update", 1, 2, UUID("00000000-0000-0000-0000-000000000004")),
+        (
+            "deleted-still-here",
+            "delete",
+            1,
+            2,
+            UUID("00000000-0000-0000-0000-000000000005"),
+        ),
+        ("", "create", 0, 1, UUID("00000000-0000-0000-0000-000000000006")),
+        ("", "delete", 1, 2, UUID("00000000-0000-0000-0000-000000000007")),
+        (
+            "superseded-update",
+            "create",
+            0,
+            1,
+            UUID("00000000-0000-0000-0000-000000000008"),
+        ),
+        (
+            "superseded-update",
+            "update",
+            1,
+            2,
+            UUID("00000000-0000-0000-0000-000000000009"),
+        ),
+    ]
+    dep_on_lost_id = UUID("00000000-0000-0000-0000-000000000010")
+    dep_on_ok_id = UUID("00000000-0000-0000-0000-000000000011")
+    uncertain_id = UUID("00000000-0000-0000-0000-000000000012")
+    unsent_conflict_id = UUID("00000000-0000-0000-0000-000000000013")
+
+    async def run_scenario(db_name: str, *, compact_applied: bool):
+        store = SQLiteStore(tmp_path / db_name, client_id="device", clock=lambda: 100.0)
+        transport = SnapshotTransport(descriptor, pages)
+        client = SyncClient(store, transport=transport)
+        with store.db:
+            store._set("epoch", "old-epoch")
+            store._set("cursor", "10")
+
+        for entity_id, op, base_v, server_v, mid in spec:
+            m = Mutation(
+                mutation_id=mid,
+                client_id="device",
+                entity="items",
+                entity_id=entity_id,
+                operation=op,
+                base_version=base_v,
+                payload={"v": server_v},
+                created_at=fixed_time,
+            )
+            store.enqueue(m)
+            store.acknowledge(
+                [
+                    MutationResult(
+                        mutation_id=mid, status="applied", server_version=server_v
+                    )
+                ]
+            )
+
+        # Dependent on lost applied write (created-missing) and on safe applied write (created-ok).
+        store.enqueue(
+            Mutation(
+                mutation_id=dep_on_lost_id,
+                client_id="device",
+                entity="items",
+                entity_id="dep-lost",
+                operation="create",
+                payload={"v": 1},
+                created_at=fixed_time,
+            ),
+            depends_on=[UUID("00000000-0000-0000-0000-000000000002")],
+        )
+        store.enqueue(
+            Mutation(
+                mutation_id=dep_on_ok_id,
+                client_id="device",
+                entity="items",
+                entity_id="dep-ok",
+                operation="create",
+                payload={"v": 1},
+                created_at=fixed_time,
+            ),
+            depends_on=[UUID("00000000-0000-0000-0000-000000000001")],
+        )
+        # Dispatched uncertain write and unsent conflicting create.
+        uncertain = Mutation(
+            mutation_id=uncertain_id,
+            client_id="device",
+            entity="items",
+            entity_id="uncertain-item",
+            operation="create",
+            payload={"v": 1},
+            created_at=fixed_time,
+        )
+        store.enqueue(uncertain)
+        store.mark_dispatched([uncertain.mutation_id])
+        store.enqueue(
+            Mutation(
+                mutation_id=unsent_conflict_id,
+                client_id="device",
+                entity="items",
+                entity_id="created-ok",
+                operation="create",
+                payload={"v": 99},
+                created_at=fixed_time,
+            )
+        )
+
+        if compact_applied:
+            assert store.compact_acknowledged().rows_compacted == len(spec)
+
+        store.require_recovery(
+            RecoveryRequired(
+                "epoch_changed",
+                client_epoch="old-epoch",
+                server_epoch="new-epoch",
+                cursor=10,
+                high_water=20,
+            )
+        )
+        try:
+            await client.recover(projection="projection-v1", page_size=10)
+            return {
+                "loss": store.recovery_potential_data_loss,
+                "pending": [m.mutation_id for m in store.pending(10)],
+                "blocked": [
+                    (b.mutation_id, b.prerequisites, b.state) for b in store.blocked()
+                ],
+                "uncertain": [m.mutation_id for m in store.uncertain_mutations(10)],
+                "statuses": dict(
+                    store.db.execute(
+                        "SELECT mutation_id, status FROM outbox ORDER BY position"
+                    ).fetchall()
+                ),
+            }
+        finally:
+            store.close()
+
+    full_outcome = await run_scenario("full.db", compact_applied=False)
+    compacted_outcome = await run_scenario("compacted.db", compact_applied=True)
+
+    assert compacted_outcome == full_outcome
+    assert full_outcome["loss"] == (
+        "00000000-0000-0000-0000-000000000002",  # created-missing
+        "00000000-0000-0000-0000-000000000004",  # updated-stale
+        "00000000-0000-0000-0000-000000000005",  # deleted-still-here
+        "00000000-0000-0000-0000-000000000009",  # superseded-update (latest update)
+    )
+    assert full_outcome["pending"] == [dep_on_ok_id]
+    assert full_outcome["blocked"] == [
+        (
+            dep_on_lost_id,
+            {UUID("00000000-0000-0000-0000-000000000002"): "recovery_unverified"},
+            "blocked",
+        )
+    ]
+    assert full_outcome["uncertain"] == [uncertain_id]
+    assert full_outcome["statuses"][str(unsent_conflict_id)] == "quarantined"
+
+
+async def test_promote_snapshot_rejects_inconsistent_compacted_applied_row(tmp_path):
+    store, transport = recovery_fixture(tmp_path)
+    client = SyncClient(store, transport=transport)
+    applied = client.enqueue(
+        entity="items", entity_id="a", operation="create", payload={"v": "a"}
+    )
+    store.acknowledge(
+        [
+            MutationResult(
+                mutation_id=applied.mutation_id, status="applied", server_version=1
+            )
+        ]
+    )
+    digest = hashlib.sha256(applied.model_dump_json().encode("utf-8")).digest()
+    with store.db:
+        # Partial summary: sha set without compacted_operation.
+        store.db.execute(
+            "UPDATE outbox SET body='', compacted_body_sha256=? WHERE mutation_id=?",
+            (digest, str(applied.mutation_id)),
+        )
+
+    descriptor = transport.descriptor
+    store.begin_snapshot(descriptor, descriptor.projection)
+    for page in transport.pages.values():
+        store.apply_snapshot_page(page)
+
+    with pytest.raises(OutboxIntegrityError):
+        store.promote_snapshot(descriptor)
+    assert store.epoch == "old-epoch"
+    assert store.cursor == 9
+    assert store.get_record("items", "old") is not None
+    store.close()
+
+
+async def test_snapshot_recovery_preserves_self_referencing_record(tmp_path):
+    store, transport = recovery_fixture(tmp_path)
+    with store:
+        client = SyncClient(store, transport=transport)
+        store.register_entity(
+            name="nodes", foreign_keys=(ForeignKey(("parent",), "nodes"),)
+        )
+        root = client.enqueue(
+            entity="nodes",
+            entity_id="root",
+            operation="create",
+            payload={"parent": "root"},
+        )
+        assert store.pending(10) == [root]
+        await client.recover(projection=transport.descriptor.projection)
+        assert store.pending(10) == [root]
+        assert store.summary().ready == 1
+        assert not store.db.execute("SELECT 1 FROM outbox_dependencies").fetchone()
+
+
+async def test_snapshot_recovery_holds_later_prerequisite_without_breaking_edges(
+    tmp_path,
+):
+    store, transport = recovery_fixture(tmp_path)
+    with store:
+        client = SyncClient(store, transport=transport)
+        store.register_entity(
+            name="children", foreign_keys=(ForeignKey(("parent",), "parents"),)
+        )
+        # The old replica satisfies this relationship. After restore, only
+        # the later parent create could satisfy it, but it needs the child.
+        with store.db:
+            store.db.execute("INSERT INTO records VALUES ('parents', 'p', '{}', 1)")
+        first = client.enqueue(
+            entity="children",
+            entity_id="child",
+            operation="create",
+            payload={"parent": "p"},
+        )
+        second = client.enqueue(
+            entity="parents",
+            entity_id="p",
+            operation="create",
+            depends_on=[first.mutation_id],
+        )
+        independent = client.enqueue(
+            entity="other", entity_id="free", operation="create"
+        )
+        await client.recover(projection=transport.descriptor.projection)
+        assert store.pending(10) == [independent]
+        held, dependent, _ = store.diagnostics()
+        assert held.status == "quarantined"
+        assert held.last_error.startswith("recovery_dependency_order:")
+        assert dependent.explicit_dependencies == {first.mutation_id}
+        assert store.blocked()[0].mutation_id == second.mutation_id
+        with pytest.raises(ValueError, match="recovery-held"):
+            store.release(first.mutation_id)
+
+
+@pytest.mark.parametrize("fault", ["graph", "commit", "corrupt"])
+async def test_recovery_graph_failure_retains_replica_and_edges(tmp_path, fault):
+    store, transport = recovery_fixture(tmp_path)
+    with store:
+        client = SyncClient(store, transport=transport)
+        store.register_entity(
+            name="children", foreign_keys=(ForeignKey(("parent",), "parents"),)
+        )
+        parent = client.enqueue(entity="parents", entity_id="p", operation="create")
+        child = client.enqueue(
+            entity="children",
+            entity_id="c",
+            operation="create",
+            payload={"parent": "p"},
+        )
+        with store.db:
+            if fault == "corrupt":
+                store.db.execute(
+                    "INSERT INTO outbox_dependencies VALUES (?, ?, 'explicit')",
+                    (str(parent.mutation_id), str(child.mutation_id)),
+                )
+            elif fault == "graph":
+                store.db.execute(
+                    "CREATE TRIGGER fail_promotion BEFORE INSERT ON outbox_dependencies BEGIN SELECT RAISE(ABORT, 'graph fault'); END"
+                )
+            else:
+                store.db.execute(
+                    "CREATE TRIGGER fail_promotion BEFORE INSERT ON metadata WHEN NEW.key='cursor' BEGIN SELECT RAISE(ABORT, 'commit fault'); END"
+                )
+        edges = store.db.execute(
+            "SELECT * FROM outbox_dependencies ORDER BY mutation_id"
+        ).fetchall()
+        if fault == "corrupt":
+            for operation in (
+                store.summary,
+                store.diagnostics,
+                lambda: store._prepare_dispatch(10),
+            ):
+                with pytest.raises(OutboxDependencyError) as raised:
+                    operation()
+                assert raised.value.code == "outbox_dependency_integrity"
+            error = OutboxDependencyError
+        else:
+            error = sqlite3.IntegrityError
+        with pytest.raises(error):
+            await client.recover(projection=transport.descriptor.projection)
+    with SQLiteStore(tmp_path / "local.db", client_id="device") as reopened:
+        assert (
+            reopened.db.execute(
+                "SELECT * FROM outbox_dependencies ORDER BY mutation_id"
+            ).fetchall()
+            == edges
+        )
+        assert reopened.get_record("items", "old") == {
+            "payload": {"v": "old"},
+            "version": 1,
+        }
+        assert reopened.get_record("items", "a") is None
+        assert reopened.cursor == 9 and reopened.epoch == "old-epoch"
+        assert reopened.recovery_state is not None

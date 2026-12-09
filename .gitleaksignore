@@ -1,0 +1,2 @@
+# AWS documentation example in the sanitizer regression fixture.
+59bf5db08d0d22f6848ace6b987d75bbd3719adb:tests/test_diagnostics.py:aws-access-token:82

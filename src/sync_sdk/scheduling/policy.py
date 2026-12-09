@@ -7,9 +7,10 @@ another store implementation reuse them unchanged.
 """
 
 import heapq
+import json
 import math
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Literal
 from uuid import UUID
 
@@ -212,9 +213,7 @@ def effective_priorities(
     predecessors: dict[UUID, set[UUID]] = {}
     for item in ordered:
         predecessors[item.mutation_id] = {
-            prerequisite
-            for prerequisite in item.depends_on
-            if prerequisite in by_id
+            prerequisite for prerequisite in item.depends_on if prerequisite in by_id
         }
         if item.domain in previous:
             predecessors[item.mutation_id].add(previous[item.domain])
@@ -290,3 +289,42 @@ class MutationDiagnostic:
     waited_seconds: float
     last_error: str | None
     schema_version: int | None
+    needs_resolution: bool = False
+
+
+class DiagnosticPage[T: (MutationDiagnostic, BlockedMutation)](list[T]):
+    """List-compatible diagnostics with explicit coverage and a resume position."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.truncation_reasons: tuple[str, ...] = ()
+        self.next_position: int | None = None
+
+    @property
+    def complete(self) -> bool:
+        return not self.truncation_reasons
+
+    @staticmethod
+    def _record_json(record: T) -> dict:
+        result = asdict(record)
+        for key, value in result.items():
+            if isinstance(value, dict):
+                result[key] = {str(item): reason for item, reason in value.items()}
+            elif isinstance(value, frozenset):
+                result[key] = sorted(map(str, value))
+            elif isinstance(value, UUID):
+                result[key] = str(value)
+        return result
+
+    @staticmethod
+    def _record_bytes(record: T) -> int:
+        return len(json.dumps(DiagnosticPage._record_json(record), ensure_ascii=True))
+
+    def to_dict(self) -> dict:
+        """Serialize the records together with their coverage metadata."""
+        return {
+            "complete": self.complete,
+            "truncation_reasons": self.truncation_reasons,
+            "next_position": self.next_position,
+            "records": [self._record_json(record) for record in self],
+        }

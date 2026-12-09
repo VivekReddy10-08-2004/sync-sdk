@@ -3,7 +3,7 @@ __pycache__/
 *.py[oc]
 build/
 dist/
-/artifacts/qualification/
+/artifacts/
 wheels/
 *.egg-info
 
@@ -27,8 +27,16 @@ htmlcov/
 *.db
 *.db-*
 *.sqlite
+*.sqlite-*
 *.sqlite3
+*.sqlite3-*
 
-# Local planning and design notes (not part of the published SDK)
+# Local editor files and planning notes
+/.vscode/
+/.github/modernize/
 Next_Steps.md
 Updates/
+/docs/final-qualification.md
+/docs/implementation/*
+!/docs/implementation/README.md
+!/docs/implementation/reliability-resources.md

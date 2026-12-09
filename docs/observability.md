@@ -75,6 +75,65 @@ deployments sharing a data source. Latency percentiles are histogram
 estimates. Historical enqueue and dispatch benchmarks stay in their
 [qualification artifacts](qualification-evidence.md).
 
+### Grafana dispatch benchmark
+
+This Grafana capture renders the recorded samples from a December 8, 2026
+local rerun on development candidate `f41e079`. The run used an Intel Core
+i9-14900, Python 3.12.4, SQLite 3.45.3, and a scripted transport with a
+one-second worker poll interval. The poll interval is the periodic fallback.
+The benchmark measured from durable enqueue commit to entry into a successful
+transport push.
+
+![Grafana benchmark capture with separate online and interruption latency scales and queue outcomes](assets/grafana-dispatch-benchmarks.png)
+
+| Workload | p50 | p95 | p99 | Acknowledged | Pending at end |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Idle | 3.88 ms | 5.58 ms | 8.46 ms | 24 | 0 |
+| Concurrent producers | 22.98 ms | 34.99 ms | 39.56 ms | 160 | 0 |
+| Sustained with compaction | 6.32 ms | 16.93 ms | 21.34 ms | 2,000 | 0 |
+| Scripted interruption | 247.39 ms | 261.97 ms | 265.78 ms | 48 | 0 |
+
+The sustained scenario used eight producers and compacted 1,997 acknowledged
+payloads during the timed run. The interruption scenario simulated six outages
+and includes time spent waiting for the retry deadline. The two bar charts use
+separate scales. This benchmark measures local dispatch scheduling and does
+not include the network round trip or a central database commit.
+
+```sh
+uv run --locked python benchmarks/worker_dispatch.py --label grafana-dispatch --compact-sustained
+```
+
+The original capture used Grafana 12.3.1+security-01 and imported summary
+values from the benchmark JSON. The raw samples, environment manifest, and
+Grafana configuration are under `artifacts/qualification/grafana-dispatch/`
+on the benchmark machine. Use the live dashboard above to observe sync-cycle
+and gateway-batch latency during deployment.
+[Earlier candidate results](qualification-evidence.md#candidate-worker-dispatch) · [Other benchmark workloads](benchmarks.md#choose-a-benchmark)
+
+### Earlier live telemetry test
+
+<a id="local-grafana-test-results"></a>
+
+The [dashboard capture](assets/grafana-performance-preview.png) shows a
+December 8, 2026 local run with simulated connection interruptions and
+gateway admission limiting. The recorded test window lasted 40.3 seconds.
+
+![Local Grafana capture with sync and gateway latency, queue depth, mutation outcomes, transport failures, and admission rejections](assets/grafana-performance-preview.png)
+
+| Measurement | Recorded result |
+| --- | --- |
+| Gateway mutation outcomes | 160 applied, 12 conflicts, seven rejected |
+| Peak pending mutations after a sync cycle | 29 |
+| Pending mutations at the end | 0 |
+
+The chart shows retries and admission rejections alongside the queue and
+outcome rates. Its latency panels estimate percentiles over rolling windows
+for whole client sync cycles and gateway batches. Use the separate
+[worker benchmark](qualification-evidence.md#candidate-worker-dispatch) for
+enqueue commit-to-dispatch latency. The local run summary and original
+screenshot were saved under `artifacts/qualification/grafana-preview/`.
+[Import the dashboard](#connect-to-grafana) · [Other benchmark workloads](benchmarks.md#choose-a-benchmark)
+
 ## Connect to SigNoz
 
 For SigNoz Cloud, set these values before starting your app:

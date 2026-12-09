@@ -1,6 +1,6 @@
 [project]
 name = "offline-sync-sdk"
-version = "0.3.0"
+version = "0.4.0"
 description = "Embeddable synchronization pipelines with pluggable storage and transports"
 readme = "README.md"
 license = "MIT"
@@ -107,7 +107,18 @@ source-include = [
     "tests/**",
     "benchmarks/**",
     "examples/**",
-    ".github/workflows/**",
+]
+source-exclude = [
+    "/docs/implementation",
+    "/docs/final-qualification.md",
+    ".env",
+    ".env.*",
+    "*.db",
+    "*.db-*",
+    "*.sqlite",
+    "*.sqlite-*",
+    "*.sqlite3",
+    "*.sqlite3-*",
 ]
 
 [tool.pytest.ini_options]

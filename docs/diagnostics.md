@@ -12,6 +12,20 @@ behavior.
 See the [optional LangChain service](sync-sdk-ai-diagnostics-orchestration.md)
 for multi-step investigation and its evidence boundaries.
 
+## Installation
+
+| Mode | SDK installation | What you configure |
+| --- | --- | --- |
+| Native playbooks | `pip install offline-sync-sdk` | Add incident capture and `Investigator()`. Runs locally with deterministic playbooks. |
+| Embedded model | `pip install 'offline-sync-sdk[http]'` | Configure an [approved model endpoint](#bring-your-own-model). The model receives bounded structured evidence in one investigation. |
+| Remote LangChain investigator | `pip install 'offline-sync-sdk[http]'` | [Install and run the separate service](sync-sdk-ai-diagnostics-orchestration.md#start-the-separate-service), then wire a `RemoteDiagnosticClient`. The service can query scoped, read-only tools. |
+
+To see a report before wiring the SDK into your application, run the
+[standalone native example](../README.md#native-diagnostics). Applications
+opt in by adding a dispatcher and submitting incidents. The
+background queue, model credentials, and service are unnecessary for ordinary
+sync. Keep any other SDK extras your application already uses.
+
 ## Quick start
 
 ```python
@@ -25,8 +39,11 @@ def show(report):
         print(" -", step)
 
 async with DiagnosticDispatcher(Investigator(), show) as diagnostics:
-    with capture_incidents(diagnostics, stage="client.sync", store=store):
-        await client.sync_once()
+    try:
+        with capture_incidents(diagnostics, stage="client.sync", store=store):
+            await client.sync_once()
+    finally:
+        await diagnostics.drain()
 ```
 
 `capture_incidents` records any `Exception` raised in the block and re-raises

@@ -2,6 +2,7 @@
 
 from .policy import (
     BlockedMutation,
+    DiagnosticPage,
     ItemState,
     MutationDiagnostic,
     QueueItem,
@@ -15,6 +16,7 @@ from .policy import (
 
 __all__ = [
     "BlockedMutation",
+    "DiagnosticPage",
     "ItemState",
     "MutationDiagnostic",
     "QueueItem",

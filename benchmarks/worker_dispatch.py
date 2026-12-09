@@ -16,8 +16,8 @@ from sync_sdk.ports import RetryableError
 
 
 class MeasuredStore(SQLiteStore):
-    def __init__(self, path: Path):
-        super().__init__(path, client_id="benchmark")
+    def __init__(self, path: Path, *, client_id: str = "benchmark"):
+        super().__init__(path, client_id=client_id)
         self.committed: dict[UUID, int] = {}
 
     def _run_worker(self, operation, args, kwargs):
@@ -49,7 +49,9 @@ class Link:
             self.samples[key] = {"commit_ns": self.committed[key], "dispatch_ns": at}
         await asyncio.sleep(self.delay)
         return [
-            MutationResult(mutation_id=mutation.mutation_id, status="applied")
+            MutationResult(
+                mutation_id=mutation.mutation_id, status="applied", server_version=1
+            )
             for mutation in batch
         ]
 
@@ -82,7 +84,7 @@ async def completed(link, count):
         count -= (await link.acknowledged.get()).pushed
 
 
-async def run(scenario, poll_interval):
+async def run(scenario, poll_interval, *, compact=False):
     with (
         tempfile.TemporaryDirectory(prefix="sync-sdk-dispatch-") as directory,
         MeasuredStore(Path(directory) / "device.db") as store,
@@ -93,13 +95,31 @@ async def run(scenario, poll_interval):
         numbers = iter(range(100_000))
         expected = set()
         outage_details = []
+        enqueue_ms = []
+        sweep_durations_ms = []
+        compacted = 0
+        started = time.perf_counter()
 
         async def enqueue():
+            t0 = time.perf_counter()
             item = await client.enqueue_async(
                 entity="item", entity_id=str(next(numbers)), operation="create"
             )
+            enqueue_ms.append((time.perf_counter() - t0) * 1000)
             expected.add(item.mutation_id)
 
+        async def maintain():
+            nonlocal compacted
+            after = 0
+            while True:
+                await asyncio.sleep(0.05)
+                t0 = time.perf_counter()
+                sweep = await store.compact_acknowledged_async(32, after)
+                sweep_durations_ms.append((time.perf_counter() - t0) * 1000)
+                compacted += sweep.rows_compacted
+                after = sweep.last_examined_position if sweep.rows_examined == 32 else 0
+
+        maintenance = asyncio.create_task(maintain()) if compact else None
         try:
             await link.acknowledged.get()
             if scenario == "idle":
@@ -149,10 +169,19 @@ async def run(scenario, poll_interval):
             assert expected == link.samples.keys()
             assert {result.mutation_id for result in store.results()} == expected
             assert store.pending_count() == 0
+            if maintenance is not None:
+                assert compacted > 0
         finally:
+            if maintenance is not None:
+                maintenance.cancel()
+                with suppress(asyncio.CancelledError):
+                    await maintenance
             worker.cancel()
             with suppress(asyncio.CancelledError):
                 await worker
+        elapsed = time.perf_counter() - started
+        storage = store.storage_growth()
+        storage["wal_bytes"] = (Path(directory) / "device.db-wal").stat().st_size
 
     samples = [
         {
@@ -168,6 +197,11 @@ async def run(scenario, poll_interval):
     return {
         "scenario": scenario,
         "poll_interval_seconds": poll_interval,
+        "elapsed_seconds": elapsed,
+        "enqueue_ms": enqueue_ms,
+        "compaction_sweeps_ms": sweep_durations_ms,
+        "compacted": compacted,
+        "storage": storage,
         "correctness": {"passed": True, "acknowledged": len(values), "pending": 0},
         "commit_to_dispatch_ms": {
             "p50": statistics.median(values),
@@ -184,6 +218,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--poll-interval", type=float, default=1.0)
     parser.add_argument("--label", required=True)
+    parser.add_argument("--compact-sustained", action="store_true")
     args = parser.parse_args()
     if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
         parser.error("poll interval must be positive and finite")
@@ -191,7 +226,11 @@ if __name__ == "__main__":
     async def main():
         for scenario in ("idle", "concurrent", "sustained", "interruption"):
             async with asyncio.timeout(90):
-                result = await run(scenario, args.poll_interval)
+                result = await run(
+                    scenario,
+                    args.poll_interval,
+                    compact=args.compact_sustained and scenario == "sustained",
+                )
             print(json.dumps({"implementation": args.label, **result}), flush=True)
 
     asyncio.run(main())

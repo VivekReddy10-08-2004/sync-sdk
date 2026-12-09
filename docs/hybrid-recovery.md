@@ -24,6 +24,16 @@ duplicate a write, discard data, or choose between conflicting versions.
 
 ## Outbox behavior during recovery
 
+Recovery rebuilds inferred prerequisites for unsent writes within the same
+transaction as replica promotion. Prerequisites must precede their dependents
+in the outbox. A self-reference in the record does not make its own mutation
+a prerequisite. If rebuilding would require a later mutation, the earlier
+write keeps its body and existing edges in a recovery hold. Its `last_error`
+starts with `recovery_dependency_order:`. Dependent work still waits and
+independent eligible work can proceed. A malformed active graph already in
+the database aborts promotion and leaves the previous replica and recovery
+state available.
+
 | Local state | Behavior |
 | --- | --- |
 | No pending mutations | Verify and atomically install the snapshot, its epoch, and its cursor. |
@@ -86,6 +96,13 @@ Recovery pages are checked for session identity, sequence, bounds, and
 integrity. A failed download cannot partially replace the active replica.
 Promotion adopts the epoch and cursor, preserves results and pending IDs,
 and records holds in the same SQLite transaction.
+
+## Sustained recovery evidence
+
+A 30-minute PostgreSQL soak on a shared GitHub Actions runner committed
+180,800 writes, completed three recoveries including initialization, and
+passed five state audits on development candidate `f41e079`.
+[Candidate qualification](qualification-evidence.md#integrated-candidate-f41e079) · [Hosted workflow and artifacts](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48215051238) · [Isolated PostgreSQL reliability lab](postgresql-reliability-lab.md)
 
 ## Support limits
 

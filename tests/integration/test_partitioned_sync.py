@@ -49,6 +49,7 @@ from sync_sdk.adapters.sqlalchemy import (
 from sync_sdk.adapters.sqlalchemy_config import SQLAlchemyConfig
 from sync_sdk.events import EntityEvents, EventRelay, EventRules, event_id
 from sync_sdk.integrations.fastapi import create_sync_router
+from sync_sdk.models import MUTATION_FINGERPRINT_VERSION, mutation_fingerprint
 from sync_sdk.ports import MutationIdentityConflict, PartitioningRequired
 
 
@@ -705,6 +706,128 @@ async def test_clients_sync_their_own_partition_over_http(tmp_path):
                 "/v1/sync/changes", params={"layout": 0, "partition": "p1"}
             )
             assert response.status_code == 422
+
+
+async def test_cross_tenant_history_replay_and_feed_over_http(tmp_path):
+    async with Deployment(f"sqlite+aiosqlite:///{tmp_path / 'isolation.db'}") as d:
+        owner, other = await d.tenant("acme"), await d.tenant("globex")
+        # Client IDs need not be globally unique across tenants.
+        owner = SyncContext(tenant_id=owner.tenant_id, client_id="shared-device")
+        original = mutation(owner, "1", title="tenant-private")
+        app = http_app(d.gateway)
+        async with (
+            http_client(app, owner.tenant_id, owner.client_id) as own_http,
+            http_client(app, other.tenant_id, owner.client_id) as other_http,
+        ):
+            query = {"layout": 0}
+            body = original.model_dump(mode="json")
+            first = await own_http.post("/v1/sync/mutations", params=query, json=[body])
+            replay = await own_http.post(
+                "/v1/sync/mutations", params=query, json=[body]
+            )
+            assert replay.raise_for_status().json() == first.raise_for_status().json()
+            identity = {
+                "mutation_id": str(original.mutation_id),
+                "client_id": owner.client_id,
+                "fingerprint_version": MUTATION_FINGERPRINT_VERSION,
+                "fingerprint": mutation_fingerprint(
+                    original, tenant_id=owner.tenant_id
+                ),
+            }
+            history = await own_http.post(
+                "/v1/sync/mutation-history", params=query, json=identity
+            )
+            assert history.raise_for_status().json()["state"] == "verified_result"
+            denied = await other_http.post(
+                "/v1/sync/mutation-history", params=query, json=identity
+            )
+            absent = await other_http.post(
+                "/v1/sync/mutation-history",
+                params=query,
+                json={**identity, "mutation_id": str(uuid4())},
+            )
+            assert denied.raise_for_status().json() == absent.raise_for_status().json()
+            assert denied.json()["state"] == "not_found_ambiguous"
+            assert denied.json()["result"] is None
+            collision = await other_http.post(
+                "/v1/sync/mutations", params=query, json=[body]
+            )
+            assert collision.status_code == 409
+            assert "tenant-private" not in collision.text
+            feed = (
+                (await own_http.get("/v1/sync/changes", params=query))
+                .raise_for_status()
+                .json()
+            )
+            assert len(feed["changes"]) == 1
+            forged = await other_http.get(
+                "/v1/sync/changes",
+                params={"layout": 1, "partition": feed["partition_id"]},
+            )
+            assert forged.status_code == 409
+            assert "tenant-private" not in forged.text
+            assert (
+                await other_http.get("/v1/sync/changes", params=query)
+            ).raise_for_status().json()["changes"] == []
+
+
+async def test_unknown_gateway_failure_keeps_batch_atomic_until_operator_isolates_it(
+    tmp_path,
+):
+    url = f"sqlite+aiosqlite:///{tmp_path / 'poison.db'}"
+    async with Deployment(url) as deployment:
+        await deployment.tenant("acme")
+        async with deployment.engine.begin() as connection:
+            await connection.exec_driver_sql(
+                "CREATE TRIGGER reject_custom_rule BEFORE INSERT ON sync_pt_tasks "
+                "WHEN NEW.title='poison' BEGIN SELECT RAISE(ABORT, 'custom rule'); END"
+            )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(
+                app=http_app(deployment.gateway), raise_app_exceptions=False
+            ),
+            base_url="http://gateway",
+            headers={"X-Tenant": "acme", "X-Device": "phone"},
+        ) as http:
+            now = [100.0]
+            with SQLiteStore(tmp_path / "poison-device.db", client_id="phone") as store:
+                sync = SyncClient(store, http, tenant_id="acme", clock=lambda: now[0])
+                valid = sync.enqueue(
+                    entity="tasks",
+                    entity_id="1",
+                    operation="create",
+                    payload={"title": "valid"},
+                )
+                poison = sync.enqueue(
+                    entity="tasks",
+                    entity_id="2",
+                    operation="create",
+                    payload={"title": "poison"},
+                )
+                for _ in range(2):
+                    retry = await sync.sync_once()
+                    assert retry.retry_at is not None and retry.pushed == 0
+                    assert store.results() == [] and store.pending_count() == 2
+                    page = await http.get("/v1/sync/changes", params={"layout": 0})
+                    assert page.raise_for_status().json()["changes"] == []
+                    async with deployment.sessions() as session:
+                        assert (
+                            await session.scalar(
+                                select(func.count()).select_from(deployment.tasks)
+                            )
+                            == 0
+                        )
+                    now[0] = retry.retry_at + 1
+                store.quarantine(
+                    poison.mutation_id,
+                    reason="operator confirmed the custom constraint",
+                )
+                assert (await sync.sync_once()).pushed == 1
+                assert [result.mutation_id for result in store.results()] == [
+                    valid.mutation_id
+                ]
+                assert store.summary().quarantined == 1
+                assert store.uncertain_mutations(10) == [poison]
 
 
 async def test_unbound_local_database_cannot_push_to_a_partition(tmp_path):

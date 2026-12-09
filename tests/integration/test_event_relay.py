@@ -169,12 +169,20 @@ async def test_concurrent_relay_acquisition_has_one_owner(gateway):
     assert sum(lease is not None for lease in leases) == 1
 
 
-async def test_relay_lease_takeover_fences_the_previous_owner(gateway):
+async def test_relay_lease_takeover_fences_the_previous_owner(gateway, monkeypatch):
     _, sessions = gateway
     first = SQLAlchemyRelayCheckpoints(sessions)
     second = SQLAlchemyRelayCheckpoints(sessions)
+    now = 100.0
+
+    async def database_timestamp(_session):
+        return now
+
+    monkeypatch.setattr(
+        "sync_sdk.adapters.sqlalchemy._database_timestamp", database_timestamp
+    )
     lease = await first.acquire(
-        "relay", "owner-a", partition_id="default", lease_seconds=0.05
+        "relay", "owner-a", partition_id="default", lease_seconds=1
     )
     assert lease is not None
     assert (
@@ -185,7 +193,7 @@ async def test_relay_lease_takeover_fences_the_previous_owner(gateway):
     )
     await first.save_fenced(lease, 3)
 
-    await asyncio.sleep(0.08)
+    now += 1
     replacement = await second.acquire(
         "relay", "owner-b", partition_id="default", lease_seconds=1
     )

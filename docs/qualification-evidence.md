@@ -9,7 +9,7 @@ storage, and scheduling conditions.
 
 | Job | Work and exported evidence |
 | --- | --- |
-| **CI / test** | Core tests for Python 3.12–3.14, JUnit, and the Python 3.12 SQLite, queue, reconnect, and diagnostic replay results. |
+| **CI / test** | Core tests for Python 3.12–3.14 and JUnit. Python 3.12 also exports SQLite, queue, reconnect, diagnostic replay, dispatch claims, compaction, and published-client compatibility evidence. |
 | **CI / diagnostics-service** | Independent add-on tests and one- and two-process bursts against a scripted BYOM endpoint. |
 | **CI / container-images** | Builds the gateway and AI add-on images. Runs a migration, proves cross-gateway replay idempotency, restarts the persistent reference client, and exercises the add-on image against a loopback model fixture. Both runtime images have non-root gates. |
 | **Database adapters / live-sql** | Real PostgreSQL and MySQL adapter and multiprocess tests, PostgreSQL backup and restore with that server's native tools, and throughput runs. |
@@ -212,3 +212,153 @@ These figures describe that local qualification run. The separate hosted
 Local raw samples, environment records and JUnit reports are in
 `artifacts/qualification/dispatch-correctness-evidence.tar.gz` where the local
 qualification artifacts were retained.
+
+## Backend qualification for the schema 6 checkout
+
+This report covers the development checkout on base commit `043146a`, with
+the schema 6 outbox compaction changes and the final backend fixes applied.
+The [release gates](#release-gates) are summarized below.
+Local runs used user-space processes and separate
+test databases. Raw results are generated under
+`artifacts/qualification/backend-final-fixes/`. The benchmark environment
+and source hashes are recorded alongside the results.
+
+### Correctness and compatibility
+
+| Check | Local result |
+| --- | --- |
+| Core suite with published-client test enabled | 429 passed, 28 skipped. The separate live runs cover the services omitted from this invocation. |
+| Focused compatibility across Python versions | 68 recovery, scheduling, compaction, and dispatch tests passed on each of Python 3.13 and 3.14. |
+| PostgreSQL 16 | 45 passed, 4 skips for SQLite-only behavior and the absent MongoDB service. Includes the PostgreSQL physical restore rehearsal. |
+| MySQL 8 | 32 passed, 4 skips for SQLite-only behavior and the absent MongoDB service. |
+| MongoDB replica set | 9 passed, including partitioned and multiprocess writes. In a separate forced primary stepdown, the same mutation ID returned its saved result and the feed retained one entry. |
+| Kafka 4.1.2 | 20 passed, including broker delivery and relay checkpoints. |
+| Optional diagnostics service | 7 passed. |
+| PostgreSQL recovery soak | 60-second workload, 3,500 committed writes, three periodic recoveries. Versions, replica, feed, mutation ledger, and snapshot pins matched. |
+| Published `offline-sync-sdk==0.3.0` | Isolated wheel passed the [loopback HTTP and outbox upgrade test](../tests/integration/test_release_compatibility.py). The [compatibility matrix](release-engineering.md#schema-6-outbox-upgrade) lists the qualified direction and adapter. |
+| Static and package checks | Ruff, mypy, wheel and source build, Twine metadata, and an installed-wheel SQLite smoke test passed. |
+| Dependency and secret scans | Locked core and add-on dependencies had no reported advisories. The redacted working-tree Gitleaks scan flagged two matches on an existing sanitizer test fixture containing sample AWS-shaped strings. |
+
+The local published wheel SHA-256 was
+`a456335cc72a7ef5d75bb2ba47e743d1ebb4c3c3d3622bf9212a64779e24f8cc`.
+
+The poison-batch regression forces an unclassified SQL constraint error after
+a valid write in the same batch. The server rolls back both writes, the
+client retains both original IDs, and post-quarantine replay drains the
+independent write. A generic HTTP 500 cannot establish the outcome of a
+particular mutation, so automatic quarantine or splitting still requires a
+separate protocol decision. Hosts can classify known pre-write failures with
+`MutationRejected` and resolve unknown failures through the existing queue
+controls. [Failure contracts](contracts.md#failure-taxonomy)
+
+### Performance
+
+The [claim benchmark](../benchmarks/dispatch_claim.py) seeds fresh file-backed
+SQLite stores with WAL and FULL synchronous mode. It separates claim latency
+from the instrumented probe. The probe records the time from the `BEGIN` trace
+to the first read, from that read through commit, SQL statement counts,
+projected metadata and body rows, and Python allocation. Those timings
+include instrumentation overhead. The trace poses no network activity and
+its writer waits are uncontended. The [worker benchmark](../benchmarks/worker_dispatch.py)
+measures event-driven dispatch and enqueue under a scripted link. Its
+sustained case schedules bounded compaction on the SQLite worker concurrently
+with eight producers and records DB and WAL size. These measurements are local
+and use a scripted network, distinct from shared CI runner observations.
+
+| Initial backlog and claim | Baseline median | Candidate median | Traced Python peak, baseline → candidate |
+| --- | ---: | ---: | ---: |
+| 1,000 independent rows, one claim, 4 KiB content | 88 ms | 50 ms | 5.24 → 1.03 MiB |
+| 4,000 independent rows, one claim, 4 KiB content | 361 ms | 216 ms | 21.30 → 4.50 MiB |
+| 20,000 rows, half blocked, one claim, 1 KiB content | 1,957 ms | 1,651 ms | 48.99 → 23.61 MiB |
+| 20,000 independent rows, one claim, 4 KiB content | 2,380 ms | 1,149 ms | 104.99 → 21.44 MiB |
+| 100,000 independent rows, one claim, 4 KiB content | 11,724 ms | 7,258 ms | 537.22 → 117.56 MiB |
+
+The baseline is the checkout with outbox compaction, before metadata-first
+selection. These are medians of trial medians. Both batch sizes were sampled.
+The 20,000 blocked case paired two trials with seven baseline and three
+candidate samples per batch size. The 100,000 case is one paired trial with
+three timed claims per batch size. The largest baseline claims took seconds
+each, so the full payload-width and workload cross-product was run only at
+1,000 and 4,000 in the initial sweep. The one-item probe
+fetched 100,003 baseline payload rows, including three interleaved enqueues,
+and one candidate payload row. Query plans show the active status index and
+a temporary sort for the metadata query, and rowid lookups for selected
+payloads. A full backlog still has a noticeable metadata and dependency cost.
+
+Across three paired local worker trials, median sustained dispatch p99 was
+24.68 ms before and 25.53 ms after, with enqueue p99 at 20.76 ms and
+21.69 ms. Completed throughput was 160.0 and 160.6 mutations per second.
+Idle dispatch p99 was 14.42 ms before and 8.58 ms after on the
+same repeat. Every run drained its queue. A separate storage comparison
+removed 716,784 and 2,648,584 live acknowledged payload bytes in the
+standard and large-payload workloads. The raw reports keep the DB and WAL
+sizes separate from logical payload bytes.
+
+Recovery and compaction preserve terminal acknowledgment evidence. Active
+metadata passes still scale with outstanding work and dependency count.
+Acknowledgment rows, edges, local replica data, and server history need
+capacity planning. [Retention](retention.md)
+
+### Release gates
+
+The existing hosted workflows cover Docker images, live adapter jobs, and a
+longer PostgreSQL soak. Core CI adds the candidate dispatch benchmark, worker
+compaction run, storage comparison, and isolated published-client test. Hosted
+execution on a consolidated SHA, Docker validation, adapter primary failover,
+and other mixed-version combinations remain separate release gates. Local
+primary failover was exercised only on MongoDB. No live
+database or production credentials are part of the local benchmark inputs.
+
+## Integrated candidate f41e079
+
+These results qualify development commit
+[`f41e079`](https://github.com/VivekReddy10-08-2004/sync-sdk/commit/f41e079999d663a89b50f699781de11917f84d19).
+The published 0.3.0 SDK refuses to open a schema 6 device database, even before
+compaction. [Schema 6 upgrade and rollback](release-engineering.md#schema-6-outbox-upgrade)
+
+- **Local, matched dispatch claims.** With 4,000 independent queued mutations,
+  the median fell from 369.82 ms to 218.27 ms and peak traced Python allocation
+  went from 21.28 MiB to 4.53 MiB. This measures one claim and compares the
+  previous path with metadata-first selection.
+- **Local, file-backed compaction.** In a 100,000-edit workload across 16
+  existing records with 1 KiB target payloads, eligible acknowledged payload
+  bytes fell from 119,877,790 to zero. The database and WAL occupied about
+  217 MB in both modes before any offline rebuild. Both modes drained the
+  queue, preserved results and cursors, and matched the server replica.
+- **Hosted, shared GitHub runner.** The 30-minute PostgreSQL soak committed
+  180,800 writes, completed three recoveries including initialization, and
+  passed five state audits. [Workflow evidence](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48215051238)
+- **Hosted delivery gate.** Both candidate images built and passed their smoke
+  tests. The vulnerability gate blocked delivery due to high-severity Debian
+  findings without a listed fix. [Security workflow](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48215052125)
+
+### Candidate worker dispatch
+
+The [later Grafana rerun](observability.md#grafana-dispatch-benchmark) uses
+the same candidate and shows its own measured percentiles and queue results.
+
+The local test measured enqueue commit to successful entry into a scripted
+transport. The interruption scenario includes outage time and retry waits.
+The sustained scenario compacted 1,997 acknowledged payloads during the
+timed run.
+
+| Scenario | p50 | p95 | p99 | Acknowledged |
+| --- | ---: | ---: | ---: | ---: |
+| Idle | 3.87 ms | 5.23 ms | 6.80 ms | 24 |
+| Concurrent producers | 20.12 ms | 31.55 ms | 33.57 ms | 160 |
+| Sustained producers with compaction | 6.18 ms | 16.34 ms | 20.64 ms | 2,000 |
+| Scripted interruption | 248.32 ms | 261.24 ms | 265.65 ms | 48 |
+
+Every scenario left zero pending mutations. The local raw samples are in
+`artifacts/qualification/final-touch-up/worker-dispatch.jsonl`.
+[Earlier polling comparison](#event-driven-sync-worker)
+
+### Candidate diagnostics admission
+
+The hosted diagnostics job sent a burst of six requests to one and then two
+user-space service processes with a scripted model. One process completed the
+burst in 268 ms with one investigation and five overload fallbacks. Two
+completed it in 230 ms with two investigations and four fallbacks. The local
+SDK enqueue check passed during both runs. The burst exercises admission and
+fallback behavior with fixture inference.
+[Hosted CI and diagnostics artifacts](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48215051975)
