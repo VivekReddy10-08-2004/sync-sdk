@@ -1,7 +1,5 @@
 # Sync SDK
 
-**Simplicity for developers. Reliability for applications. Predictability for operators.**
-
 Sync SDK is a Python library for applications that write through intermittent
 connections. Save changes in a durable SQLite outbox, synchronize them with
 your central database when connectivity returns, and keep a local copy of
