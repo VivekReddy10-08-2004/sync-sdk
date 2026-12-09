@@ -69,6 +69,35 @@ write the same metadata as `0.3.0`. Mixed `0.2.0`/`0.3.0` operation is
 The marker supports compatibility checks between marker-aware versions.
 Verify rolling, mixed-version upgrades for each deployment.
 
+### Schema 6 outbox upgrade
+
+Opening a schema 5 SQLite outbox with the schema 6 client upgrades it in a
+transaction. This is the device upgrade boundary, including when the host
+leaves compaction disabled. `0.3.0` supports schema 5 and refuses schema 6.
+Each device file has one owner and is opened by one SDK version at a time.
+
+1. Quiesce the worker and all enqueue producers. Take a consistent backup
+   using SQLite's backup API or a verified offline database backup procedure.
+   Backing up only the live main file can omit transactions still in the WAL.
+2. Open the device database with the candidate. Verify queue and recovery
+   state before resuming the worker and producers.
+3. To roll back, first account for mutations accepted after the backup and for
+   any server effects that already committed. Restore the verified pre-upgrade
+   backup only if those writes can be preserved or reconciled. Otherwise use
+   the newer client and follow the [restore runbook](restores.md). Changing
+   the stored schema marker cannot restore compatibility or removed payloads.
+
+| Version pair | Qualified behavior |
+| --- | --- |
+| Published `0.3.0` client → candidate gateway, separate stores | Loopback HTTP against the partitioned SQLite adapter covers push/pull, replay after a lost response, tenant isolation, conflict, retry hint, HTTP 413, and epoch fencing. Snapshot recovery reports unsupported on this adapter. |
+| Candidate opens a store created by published `0.3.0` | Schema 5 → 6 preserves the outbox, dependencies, retry state, cursor, epoch and recovery hold. |
+| Published `0.3.0` opens the upgraded device file | Explicitly refused, including before the first compaction. |
+| Candidate client → published `0.3.0` gateway, and other rolling upgrade combinations | Outside the qualified matrix. Use gateway-first deployment and qualify the exact adapter and pair before relying on mixed versions. |
+
+The [qualification test](../tests/integration/test_release_compatibility.py)
+runs the published wheel in an isolated Python environment. See the CI
+artifact for its hash and the result for the reviewed checkout.
+
 ## Release candidate procedure
 
 1. Confirm the release branch and clean commit.

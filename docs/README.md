@@ -14,8 +14,9 @@ to choose between the published package and source checkout.
 | Mount a gateway for several tenants | [Provision and authenticate tenant scopes](partitioning.md#provision-a-tenant-and-mount-the-gateway) |
 | Secure a remote deployment | [SDK safeguards and host responsibilities](../README.md#security-and-host-responsibilities) |
 | Recover after a PostgreSQL restore | [Rotate the server epoch](restores.md#restore-procedure), then [recover the device](hybrid-recovery.md#recover-a-device) |
-| Diagnose a sync failure | Read the [failure taxonomy](contracts.md#failure-taxonomy) or use the [diagnostics quick start](diagnostics.md#quick-start) |
-| Enable AI-assisted investigation | [Configure and start the service](../README.md#optional-ai-diagnostics-service), then [bind scoped evidence readers](sync-sdk-ai-diagnostics-orchestration.md#read-only-tools) |
+| Generate a report locally | [Run the native diagnostics example](../README.md#native-diagnostics), then [capture application failures](diagnostics.md#quick-start) |
+| Try AI diagnostics without a model account | [Run the scripted-model service test](../README.md#try-the-service-with-a-scripted-model) |
+| Enable AI-assisted investigation | [Start the service with your model](../README.md#start-the-service-with-your-model), then [connect the SDK](../README.md#connect-the-sdk-and-request-a-report) and [bind scoped evidence readers](sync-sdk-ai-diagnostics-orchestration.md#read-only-tools) |
 | Check which features and performance results were verified | [Release status, support matrix, and evidence](sync-sdk-release-qualification.md) |
 
 ## Integrate a client and gateway
@@ -45,6 +46,7 @@ to choose between the published package and source checkout.
 ## Verify and submit
 
 - [Technical submission and release status](sync-sdk-release-qualification.md)
+- [Backend qualification evidence](qualification-evidence.md#backend-qualification-for-the-schema-6-checkout)
 - [Test commands](../TESTING.md), [benchmark overview](../README.md#performance-evidence), [benchmark methods](benchmarks.md), and [qualification evidence](qualification-evidence.md)
 - [Release engineering](release-engineering.md) and [contribution workflow](../CONTRIBUTING.md)
 - [GitHub issues](https://github.com/VivekReddy10-08-2004/sync-sdk/issues) for future work

@@ -101,6 +101,13 @@ See [the retention runbook](retention.md). Never manually delete SDK metadata to
 reduce usage; the counters are diagnostic and do not establish a safe replay
 floor.
 
+Configure `max_pending` for the maximum unresolved count the device can
+drain in its expected reconnect window. Combine the count with your maximum
+serialized mutation size and provision headroom for replica data, retained
+outcomes, SQLite WAL and recovery staging. Exercise that bound on the actual
+device class. A per-device count cap does not constrain total historical
+storage or gateway concurrency. [Queue admission](scheduling.md#admission-limit)
+
 ## Current limits
 
 - Automatic feed/result retention is disabled pending replay-floor, relay and

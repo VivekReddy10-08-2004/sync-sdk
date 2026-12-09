@@ -5,6 +5,14 @@ intentional: deleting history before snapshot recovery and replay-floor
 coordination are verified for a scope could make an offline client silently
 skip changes or make an old mutation ID execute twice.
 
+On schema 6 devices, explicit `compact_acknowledged()` maintenance can clear
+eligible terminal outbox bodies. It keeps the results, mutation identity,
+operation, scheduling options and dependency edges required by retries and
+recovery. Pending writes, uncertain outcomes and applied writes flagged for
+possible loss keep their full bodies. SQLite can reuse freed pages inside the
+database. File size and secure erasure require separate storage decisions.
+[Device maintenance and upgrade details](implementation/local-outbox-compaction.md)
+
 > **Operational warning:** synchronization metadata grows without a fixed
 > bound. Plan database capacity and alerts before production use. Do not
 > manually delete or truncate SDK metadata to reclaim space: doing so can create

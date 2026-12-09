@@ -17,6 +17,54 @@ conflict checks, and database adapters.
 
 [Quick start](#try-it-locally) · [Installation](#install) · [Feature guides](docs/README.md) · [Security](#security-and-host-responsibilities) · [Diagnostics](#native-diagnostics) · [AI setup](#optional-ai-diagnostics-service) · [Deployment](docs/deployment.md) · [Benchmarks](#performance-evidence) · [Technical submission](docs/sync-sdk-release-qualification.md)
 
+## Install
+
+Python 3.12 or newer is required. Install the SDK into your application's
+Python environment:
+
+```sh
+pip install offline-sync-sdk
+```
+
+Choose only the extras your integration needs:
+
+| Use case | Install command |
+| --- | --- |
+| Device connecting over HTTP | `pip install 'offline-sync-sdk[http]'` |
+| FastAPI gateway with PostgreSQL | `pip install 'offline-sync-sdk[http,fastapi,postgres]'` |
+| FastAPI gateway with MySQL or MongoDB | `pip install 'offline-sync-sdk[http,fastapi,mysql]'` or `pip install 'offline-sync-sdk[http,fastapi,mongodb]'` |
+| SQLite gateway for local development | `pip install 'offline-sync-sdk[http,fastapi,sqlite]'` |
+| YAML configuration or OpenTelemetry | Add `config` or `observability` to the extras you already use. [YAML](#declarative-yaml) · [Observability](#observability) |
+
+[Native diagnostics](#native-diagnostics) use the base package. The SDK side
+of AI diagnostics uses the `http` extra. The [LangChain service](#optional-ai-diagnostics-service)
+runs from a source checkout or a container.
+
+## Try it locally
+
+With Python 3.12+ and `uv` installed, clone the release and run the SQLite
+example:
+
+```sh
+git clone --branch v0.3.0 --depth 1 https://github.com/VivekReddy10-08-2004/sync-sdk.git
+cd sync-sdk
+uv run --locked --extra sqlite python examples/pluggable_tasks.py
+```
+
+The first line of output shows the synced record on the device:
+
+```text
+{'payload': {'title': "My application's task"}, 'version': 1}
+```
+
+The second line shows the server row, including a field that stays on the
+server. The example cleans up both SQLite databases.
+[Example source](examples/pluggable_tasks.py)
+
+For your own application, [register your records and mount a gateway](#add-sync-sdk-to-an-application),
+then [run the device worker](#event-driven-sync-worker). For contributor setup,
+use [Test and develop](#test-and-develop).
+
 ## What’s new in 0.3.0
 
 | Feature | How to use it |
@@ -32,55 +80,6 @@ conflict checks, and database adapters.
 
 See the [benchmark results](#performance-evidence) for SQLite enqueue, worker
 dispatch, PostgreSQL recovery, and diagnostics admission.
-
-## Try it locally
-
-Run the complete pipeline against temporary SQLite databases:
-
-```sh
-uv sync --locked --extra sqlite
-uv run --locked --extra sqlite python examples/pluggable_tasks.py
-```
-
-The example registers a task table, queues one offline change, synchronizes it
-through an in-process gateway, and prints the device and server records. It removes
-its temporary files when finished. See the
-[example source](examples/pluggable_tasks.py).
-
-## Install
-
-### PyPI packages
-
-Choose the extras for your application:
-
-```sh
-# Recommended production gateway
-pip install 'offline-sync-sdk[http,fastapi,postgres]'
-
-# Other supported gateway databases
-pip install 'offline-sync-sdk[http,fastapi,mysql]'
-pip install 'offline-sync-sdk[http,fastapi,mongodb]'
-
-# Local development or a small single-instance gateway
-pip install 'offline-sync-sdk[http,fastapi,sqlite]'
-
-# Optional OpenTelemetry support
-pip install 'offline-sync-sdk[http,fastapi,postgres,observability]'
-```
-
-Python 3.12 or newer is required. The device outbox uses Python's built-in SQLite
-support. You provide the gateway database connection and credentials.
-
-### Development checkout
-
-Run these commands from the root of the source checkout containing the feature
-you want to try. The optional diagnostics service has a
-[separate environment](#optional-ai-diagnostics-service).
-
-```sh
-uv sync --locked --group dev --all-extras
-uv run --locked python examples/pluggable_tasks.py
-```
 
 ## Integration overview
 
@@ -552,39 +551,118 @@ for metrics, traces, SigNoz setup, and alert suggestions.
 
 ## Native diagnostics
 
-Use `store.summary()`, `store.blocked()`, and `store.diagnostics()` to inspect
-queue counts, blocked prerequisites, attempts, and quarantine reasons. To
-produce failure reports, wrap your sync operation with the background dispatcher:
+Local playbooks are included in the base SDK. Applications choose when to
+capture incidents. Run this example to see the report for a simulated
+database epoch change:
 
-```python
-from sync_sdk.diagnostics import DiagnosticDispatcher, Investigator, capture_incidents
+```sh
+pip install offline-sync-sdk
 
-def show_report(report):
-    print(report.summary)
-    for step in report.suggested_next_steps:
-        print(step)
+python - <<'PYTHON'
+import asyncio
+from sync_sdk import RecoveryRequired
+from sync_sdk.diagnostics import Investigator, capture_incident
 
-async with DiagnosticDispatcher(Investigator(), show_report) as dispatcher:
-    try:
-        with capture_incidents(dispatcher, stage="client.sync", store=local):
-            await sync.sync_once()
-    finally:
-        await dispatcher.drain()  # Finish queued reports before this example exits.
+incident = capture_incident(RecoveryRequired("epoch_changed"), stage="client.sync")
+report = asyncio.run(Investigator().investigate(incident))
+print(report.source, report.playbook_id)
+PYTHON
 ```
 
-Known failures get a local playbook. Other failures get a fact-only report
-by default. `capture_incidents()` records and re-raises exceptions that escape
-the block. Scheduled retries are reported through `SyncReport.retry_at` and
-[telemetry](#observability). Reports contain suggested steps for the
-developer to evaluate. See [playbooks, limits, and privacy](docs/diagnostics.md).
+Expected output: `playbook history-diverged`. In an application, use
+`DiagnosticDispatcher` and `capture_incidents()` to produce reports in the
+background while preserving the original exception. Inspect queue counts,
+blocked prerequisites, and quarantine reasons with `store.summary()`,
+`store.blocked()`, and `store.diagnostics()`.
+[Application wiring and privacy](docs/diagnostics.md#quick-start)
 
 ## Optional AI diagnostics service
 
-Native [diagnostic playbooks](docs/diagnostics.md) explain known failures locally.
-The optional service runs bounded LangChain investigations for unknown failures.
-The host can also enable investigation when several playbooks match. The model
-can request authorized read-only evidence. The SDK validates the report and uses
-the native fallback if the service cannot return a usable investigation.
+The service investigates incidents outside the sync write path. Local
+playbooks handle known failures. An opted-in LangChain agent can gather
+scoped, read-only evidence for unknown or ambiguous incidents. The SDK
+validates the report and falls back to native diagnostics if needed.
+
+### Try the service with a scripted model
+
+From the source checkout in [Try it locally](#try-it-locally), run the test
+that starts one and two local service processes:
+
+```sh
+uv run --project services/ai-diagnostics --locked --no-dev \
+  python services/ai-diagnostics/benchmarks/replica_smoke.py
+```
+
+Expect two JSON records with `"passed": true`, showing agent reports and
+fallbacks during request bursts. This test uses a local model fixture and
+works without provider credentials.
+
+### Start the service with your model
+
+Use a Chat Completions endpoint and a model that supports tool calls. Load
+a high-entropy `SYNC_DIAGNOSTICS_TOKEN` into the service and client
+environments from your secrets store. Use the same bearer token on both
+sides. Run from the source checkout and replace the model and URL below:
+
+```sh
+export SYNC_DIAGNOSTICS_MODEL='your-tool-capable-model'
+export SYNC_DIAGNOSTICS_MODEL_URL='https://your-model-provider.example/v1'
+# If your provider requires a key, load MODEL_API_KEY through your secrets store.
+# export SYNC_DIAGNOSTICS_MODEL_KEY_ENV=MODEL_API_KEY
+
+uv sync --project services/ai-diagnostics --locked --no-dev
+uv run --project services/ai-diagnostics --locked --no-dev \
+  uvicorn sync_diagnostics_service.app:from_env --factory --host 127.0.0.1 --port 8001
+```
+
+From another terminal, run `curl -fsS http://127.0.0.1:8001/healthz`. Expect
+`{"status":"ok"}`. This checks the service process. For Docker, approved
+model destinations, or custom evidence readers, see the
+[service deployment guide](docs/sync-sdk-ai-diagnostics-orchestration.md#start-the-separate-service).
+
+### Connect the SDK and request a report
+
+In your application's Python environment, install the HTTP extra. With the
+service running on loopback and `SYNC_DIAGNOSTICS_TOKEN` available here too,
+submit one sample incident:
+
+```sh
+pip install 'offline-sync-sdk[http]'
+
+python - <<'PYTHON'
+import asyncio
+import os
+
+import httpx
+from sync_sdk.diagnostics import Investigator, RemoteDiagnosticClient, capture_incident
+
+async def main():
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8001",
+        headers={"Authorization": f"Bearer {os.environ['SYNC_DIAGNOSTICS_TOKEN']}"},
+    ) as http:
+        remote = RemoteDiagnosticClient(http, allow_http_loopback=True)
+        incident = capture_incident(
+            RuntimeError("Unexpected drop in sync throughput"),
+            stage="gateway.apply",
+            facts={"lock_wait_ms": 81},
+        )
+        report = await Investigator(remote=remote).investigate(incident)
+        print(report.source, report.summary)
+        if report.unavailable_reason:
+            print(report.unavailable_reason)
+
+asyncio.run(main())
+PYTHON
+```
+
+A valid investigation reports `source="model"`. A fallback includes a reason
+for why the model report was unavailable. For your application, keep the
+dispatcher and HTTP client open across sync calls. Use HTTPS for remote
+deployments and scope each evidence reader to its bearer credential.
+[Production SDK wiring](docs/sync-sdk-ai-diagnostics-orchestration.md#enable-the-sdk-integration)
+· [Embedded model option](docs/diagnostics.md#bring-your-own-model)
+· [Read-only evidence tools](docs/sync-sdk-ai-diagnostics-orchestration.md#read-only-tools)
 
 ```mermaid
 flowchart TB
@@ -603,34 +681,6 @@ flowchart TB
     validate -.->|"Validation fails"| fallback
     fallback --> report
 ```
-
-Health probes and telemetry describe the system. The investigation path runs
-outside the write path and returns guidance to the developer.
-
-1. Set a high-entropy `SYNC_DIAGNOSTICS_TOKEN`, a tool-capable
-   `SYNC_DIAGNOSTICS_MODEL`, and its Chat Completions base URL in
-   `SYNC_DIAGNOSTICS_MODEL_URL`. If the provider requires a key, set
-   `SYNC_DIAGNOSTICS_MODEL_KEY_ENV` to the name of the variable holding it.
-2. Start the separate service from the repository root:
-
-   ```sh
-   uv sync --project services/ai-diagnostics --locked
-   uv run --project services/ai-diagnostics --locked \
-     uvicorn sync_diagnostics_service.app:from_env --factory --host 127.0.0.1 --port 8001
-   ```
-
-3. Install the SDK's `http` extra. In the host, create a dedicated
-   `httpx.AsyncClient` with the diagnostics service URL and bearer credential.
-   Use `Investigator(remote=RemoteDiagnosticClient(http))` in the dispatcher
-   above and keep the HTTP client open for the lifetime of the dispatcher.
-   Use HTTPS in production. For the local HTTP command above, explicitly pass
-   `allow_http_loopback=True` to `RemoteDiagnosticClient`. Set
-   `investigate_ambiguous=True` on the dispatcher to include incidents with
-   multiple matching playbooks. [SDK integration example](docs/sync-sdk-ai-diagnostics-orchestration.md#enable-the-sdk-integration)
-4. Bind an authorized evidence reader per service credential when you need
-   operational evidence beyond the incident. The agent can inspect queue,
-   dependency, retry, partition, recovery, relay, and trace summaries, and
-   retrieve version-matched SDK guidance. [Tool contracts and scoped reader example](docs/sync-sdk-ai-diagnostics-orchestration.md#read-only-tools)
 
 ## Test and develop
 
@@ -661,10 +711,13 @@ uv run --locked --extra gateway uvicorn app.main:app --host 127.0.0.1
 - Among the built-in adapters, only PostgreSQL provides opt-in snapshot
   recovery. MySQL, MongoDB, and SQLite support ordinary sync. See the
   [recovery support matrix](docs/hybrid-recovery.md#release-support-policy).
-- Synchronization metadata is not automatically pruned and can grow without
-  bound. Monitor local and server `storage_growth()` plus database free space;
-  do not manually delete SDK metadata. See the
-  [retention contract](docs/retention.md).
+- Device reads return the last pulled server state. Pending writes are
+  durable in the outbox, and they appear in the replica after synchronization.
+  [Device contracts](docs/contracts.md#device-side-contracts)
+- Schema 6 supports opt-in cleanup of eligible acknowledged SQLite payloads
+  with `compact_acknowledged()`. Replica records, acknowledgment evidence,
+  and server history continue to grow with the workload. Monitor local and
+  server `storage_growth()` alongside free space. [Retention](docs/retention.md)
 - The host application owns authentication, authorization, tenant isolation,
   database credentials, schema migrations, backups, and retention.
 - Existing server rows are not emitted automatically. The first SQL capture scan

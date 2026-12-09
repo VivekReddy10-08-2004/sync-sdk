@@ -180,6 +180,14 @@ A late result can still settle a quarantined mutation.
 
 ## HTTP batch limits
 
+SQLite loads scheduling metadata before choosing a batch. It then loads and
+validates only the selected bodies inside the atomic dispatch claim. Body
+corruption in an unselected row is detected when that body is read for
+dispatch, dependency inference, or recovery. An active dependency pointing
+to a missing, identical, or later row raises `OutboxDependencyError` before
+any claim is marked. Queue diagnostics also raise that bounded, payload-free
+error, with code `outbox_dependency_integrity`.
+
 HTTP batches honor both `SyncClient(batch_size=...)` and the serialized JSON
 body size. The client and FastAPI router both default to 8 MiB. Set a smaller
 limit with `HTTPTransport(http, max_request_bytes=...)` when a gateway or
@@ -197,6 +205,30 @@ Inspect held items with `store.diagnostics()`. For an unsent item, cancel it
 and enqueue a replacement, or raise the limit and release the original item.
 For an item with a dispatch history, use `await client.reconcile_uncertain()`
 to check for an authoritative outcome.
+
+## Inspect queue details
+
+`store.diagnostics()` and `store.blocked()` return list-compatible diagnostic
+pages. The detailed read is limited to 2,048 outbox rows and 4,096 explicit or
+inferred edges, with at most 16 failure causes per record and a 1 MiB JSON
+budget. It uses a WAL read transaction. Small complete graphs retain exact
+scheduling details. Large or paged graphs show direct prerequisites with
+`scheduling_state="unavailable"` where eligibility could not be derived.
+Only complete pages establish an exhaustive result, including for an empty
+blocked list. These previews have no effect on dispatch decisions.
+
+```python
+page = store.diagnostics(limit=100)
+print(page.complete, page.truncation_reasons)
+if page.next_position is not None:
+    next_page = store.diagnostics(limit=100, after_position=page.next_position)
+wire = page.to_dict()
+```
+
+Use `to_dict()` when exporting the result so coverage travels with its records.
+Each page sees its own SQLite snapshot. A continuation can observe changes
+from intervening writes. Diagnostic messages are clipped and credential
+patterns redacted. Keep raw payloads and secrets out of application errors.
 
 ## Admission limit
 

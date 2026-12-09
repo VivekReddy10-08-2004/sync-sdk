@@ -24,6 +24,16 @@ duplicate a write, discard data, or choose between conflicting versions.
 
 ## Outbox behavior during recovery
 
+Recovery rebuilds inferred prerequisites for unsent writes within the same
+transaction as replica promotion. Prerequisites must precede their dependents
+in the outbox. A self-reference in the record does not make its own mutation
+a prerequisite. If rebuilding would require a later mutation, the earlier
+write keeps its body and existing edges in a recovery hold. Its `last_error`
+starts with `recovery_dependency_order:`. Dependent work still waits and
+independent eligible work can proceed. A malformed active graph already in
+the database aborts promotion and leaves the previous replica and recovery
+state available.
+
 | Local state | Behavior |
 | --- | --- |
 | No pending mutations | Verify and atomically install the snapshot, its epoch, and its cursor. |

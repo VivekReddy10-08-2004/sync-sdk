@@ -78,8 +78,19 @@ stay bound to a specific device incident, such as pre-correlated spans.
 
 ## Start the separate service
 
-The service has its own [dependencies and lockfile](../services/ai-diagnostics)
-and can run without starting the SDK gateway. Configure a high-entropy
+For a first run without provider credentials, try the
+[scripted-model quickstart](../README.md#try-the-service-with-a-scripted-model).
+
+The service has its own [dependencies and lockfile](../services/ai-diagnostics).
+Install it from the repository checkout or build its image. PyPI provides the
+SDK and its client extras. To get the service source for release 0.3.0, run:
+
+```sh
+git clone --branch v0.3.0 --depth 1 https://github.com/VivekReddy10-08-2004/sync-sdk.git
+cd sync-sdk
+```
+
+The service can run independently of the SDK gateway. Configure a high-entropy
 32–128 character URL-safe `SYNC_DIAGNOSTICS_TOKEN` and a
 `SYNC_DIAGNOSTICS_MODEL` with tool calling support. Set
 `SYNC_DIAGNOSTICS_MODEL_URL` to the model's Chat Completions base URL, including
@@ -89,10 +100,16 @@ holding it. The service reads this key at model call time. Keep the SDK's
 service bearer credential separate.
 
 ```sh
-uv sync --project services/ai-diagnostics --locked
-uv run --project services/ai-diagnostics --locked \
+uv sync --project services/ai-diagnostics --locked --no-dev
+uv run --project services/ai-diagnostics --locked --no-dev \
   uvicorn sync_diagnostics_service.app:from_env --factory --host 127.0.0.1 --port 8001
 ```
+
+Run `curl -fsS http://127.0.0.1:8001/healthz` to check that the service is
+listening. This health route returns its own status without contacting the model.
+The standalone command starts with one bearer token and uses evidence from
+the incident. To add operational data from your own telemetry, supply a
+[scoped evidence reader](#read-only-tools) through `create_app()`.
 
 For an installed local model served through [Ollama's compatible endpoint](https://docs.ollama.com/api/openai-compatibility),
 use `SYNC_DIAGNOSTICS_MODEL_URL=http://127.0.0.1:11434/v1`, set
@@ -110,9 +127,17 @@ independently of the sync gateway.
 
 ## Enable the SDK integration
 
-The SDK requires only its existing `http` extra for this mode. Use a
-dedicated authenticated HTTPX client and close it after stopping
-diagnostics.
+On the SDK side, install its HTTP extra:
+
+```sh
+pip install 'offline-sync-sdk[http]'
+```
+
+Use a dedicated authenticated HTTPX client and close it after stopping
+diagnostics. Set `diagnostics_url` to the service address and
+`service_token` to its bearer credential.
+The [sample incident command](../README.md#connect-the-sdk-and-request-a-report)
+checks this connection before adding the dispatcher to your application.
 
 ```python
 import httpx
@@ -131,11 +156,17 @@ async with httpx.AsyncClient(
     async with DiagnosticDispatcher(
         investigator, show_report, investigate_ambiguous=True
     ) as dispatcher:
-        with capture_incidents(dispatcher, stage="client.sync", store=store):
-            await client.sync_once()
+        try:
+            with capture_incidents(dispatcher, stage="client.sync", store=store):
+                await client.sync_once()
+        finally:
+            await dispatcher.drain()
 ```
 
-For local testing on a loopback HTTP URL, explicitly pass
+The drains in these one-shot examples allow the report to finish before
+shutdown. For a long-running host, keep the dispatcher open across sync calls
+and drain it at shutdown when delivery is required. For local testing on a
+loopback HTTP URL, explicitly pass
 `allow_http_loopback=True`. Existing deterministic and embedded modes
 remain available through the same dispatcher.
 
