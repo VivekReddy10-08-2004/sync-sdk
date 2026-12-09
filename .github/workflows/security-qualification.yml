@@ -1,0 +1,70 @@
+name: Security qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["qualification/security-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  history-secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan reachable Git history and current files
+        run: |
+          evidence=artifacts/qualification/security
+          mkdir -p "$evidence"
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/zricethezav/gitleaks/v8@v8.24.3
+          scanner="$RUNNER_TEMP/bin/gitleaks"
+          "$scanner" version > "$evidence/gitleaks-version.txt"
+          "$scanner" git --log-opts="--all --full-history" --redact=100 --exit-code 0 \
+            --report-format json --report-path "$evidence/history-secrets.json" .
+          "$scanner" dir --redact=100 --exit-code 0 \
+            --report-format json --report-path "$RUNNER_TEMP/checkout-secrets.json" .
+          mv "$RUNNER_TEMP/checkout-secrets.json" "$evidence/checkout-secrets.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: redacted-secret-scan-reports
+          path: artifacts/qualification/security/
+
+  container-vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install verified Trivy release
+        run: |
+          archive="$RUNNER_TEMP/trivy_0.77.0_Linux-64bit.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
+      - name: Build and scan gateway and diagnostics images
+        run: |
+          evidence=artifacts/qualification/security
+          mkdir -p "$evidence"
+          git rev-parse HEAD > "$evidence/source-commit.txt"
+          docker build --tag sync-sdk-gateway:qualification .
+          docker build --file services/ai-diagnostics/Dockerfile --tag sync-sdk-diagnostics:qualification .
+          for component in gateway diagnostics; do
+            name="sync-sdk-${component}:qualification"
+            docker image inspect --format '{{.Id}}' "$name" > "$evidence/$component-image-id.txt"
+            "$RUNNER_TEMP/trivy" image --image-src docker --scanners vuln --exit-code 0 \
+              --format json --output "$evidence/$component-vulnerabilities.json" "$name"
+          done
+          "$RUNNER_TEMP/trivy" version --format json > "$evidence/trivy-version.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: container-vulnerability-reports
+          path: artifacts/qualification/security/
