@@ -41,7 +41,7 @@ from .ports import (
     supports_partitions,
     supports_snapshots,
 )
-from .store import SQLiteStore
+from .store import OutboxIntegrityError, SQLiteStore
 from .telemetry import PipelineTelemetry, safe_telemetry
 
 if TYPE_CHECKING:
@@ -261,6 +261,8 @@ class SyncClient:
                     )
                 try:
                     await self._store_call("promote_snapshot", descriptor)
+                except OutboxIntegrityError:
+                    raise
                 except ValueError as error:
                     raise ProtocolError("Invalid snapshot manifest") from error
                 return descriptor

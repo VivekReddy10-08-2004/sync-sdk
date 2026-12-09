@@ -60,14 +60,7 @@ def _provenance() -> dict:
         return {}
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, help="Write to a file instead of stdout")
-    parser.add_argument(
-        "--service", action="append", default=[], metavar="NAME=VERSION"
-    )
-    args = parser.parse_args()
-    services = dict(entry.split("=", 1) for entry in args.service)
+def collect_environment(services: dict[str, str] | None = None) -> dict:
     ci = os.getenv("GITHUB_ACTIONS") == "true"
     report = {
         "schema_version": 1,
@@ -93,7 +86,7 @@ def main() -> None:
             "packages": {
                 dist.metadata["Name"]: dist.version for dist in distributions()
             },
-            "services": services,
+            "services": services or {},
         },
     }
     if ci:
@@ -110,7 +103,18 @@ def main() -> None:
                 "ImageVersion",
             )
         }
-    encoded = json.dumps(report, indent=2, sort_keys=True)
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, help="Write to a file instead of stdout")
+    parser.add_argument(
+        "--service", action="append", default=[], metavar="NAME=VERSION"
+    )
+    args = parser.parse_args()
+    services = dict(entry.split("=", 1) for entry in args.service)
+    encoded = json.dumps(collect_environment(services), indent=2, sort_keys=True)
     if args.output is None:
         print(encoded)
     else:

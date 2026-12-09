@@ -58,11 +58,19 @@ from .ports import (
 from .registry import Entity, EntityRegistry
 from .scheduling import (
     BlockedMutation,
+    DiagnosticPage,
     MutationDiagnostic,
     QueueSummary,
     SchedulingPolicy,
 )
-from .store import ForeignKey, SQLiteStore, StorageOwnershipError
+from .store import (
+    CompactionResult,
+    ForeignKey,
+    OutboxDependencyError,
+    OutboxIntegrityError,
+    SQLiteStore,
+    StorageOwnershipError,
+)
 from .telemetry import NoOpTelemetry, PipelineTelemetry
 
 __all__ = [
@@ -70,6 +78,8 @@ __all__ = [
     "BlockedMutation",
     "Change",
     "ChangeBatch",
+    "CompactionResult",
+    "DiagnosticPage",
     "DispatchTracking",
     "DrainTimeoutError",
     "Entity",
@@ -93,6 +103,8 @@ __all__ = [
     "MutationRejected",
     "MutationResult",
     "NoOpTelemetry",
+    "OutboxDependencyError",
+    "OutboxIntegrityError",
     "PartitionRef",
     "PartitionTracking",
     "PartitionedStore",

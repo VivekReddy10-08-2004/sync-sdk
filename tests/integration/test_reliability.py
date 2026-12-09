@@ -1,6 +1,8 @@
 import asyncio
 import os
 import random
+import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -68,6 +70,64 @@ async def test_sync_transport_does_not_forward_requests_to_redirects():
             await HTTPTransport(http).create_snapshot("tasks")
     assert failure.value.response.status_code == 307
     assert destinations == ["gateway.invalid"]
+
+
+async def test_http_transport_requires_a_trusted_certificate(tmp_path):
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("OpenSSL is required for a disposable loopback certificate")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-out",
+            str(cert),
+            "-keyout",
+            str(key),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.load_cert_chain(cert, key)
+
+    async def respond(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        body = (
+            ChangeBatch(changes=[], cursor=0, has_more=False).model_dump_json().encode()
+        )
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(
+        respond, "127.0.0.1", 0, ssl=server_tls
+    ) as server:
+        port = server.sockets[0].getsockname()[1]
+        url = f"https://127.0.0.1:{port}"
+        async with httpx.AsyncClient(base_url=url, trust_env=False) as http:
+            with pytest.raises(RetryableError):
+                await HTTPTransport(http).pull(0, 1)
+        trust = ssl.create_default_context(cafile=str(cert))
+        async with httpx.AsyncClient(base_url=url, verify=trust, trust_env=False) as http:
+            assert (await HTTPTransport(http).pull(0, 1)).cursor == 0
 
 
 async def test_persistent_sqlite_store_has_one_process_owner(tmp_path):

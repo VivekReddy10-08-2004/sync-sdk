@@ -8,12 +8,12 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import BoundedSemaphore
-from typing import Literal
+from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from .models import (
@@ -35,6 +35,7 @@ from .ports import (
 )
 from .scheduling import (
     BlockedMutation,
+    DiagnosticPage,
     MutationDiagnostic,
     QueueItem,
     QueueSummary,
@@ -45,14 +46,21 @@ from .scheduling import (
     stalled,
 )
 
-OUTBOX_SCHEMA_VERSION = 5
+OUTBOX_SCHEMA_VERSION = 6
 _RECOVERY_RECONCILIATION = "Recovery requires authoritative outcome reconciliation"
+_RECOVERY_ORDERING = "recovery_dependency_order: prerequisite follows the mutation"
 _OVERSIZED_UNSENT = "request_too_large: exceeds configured HTTP byte limit"
 _MAX_SNAPSHOT_RECORDS = 100_000
 _MAX_STAGED_SNAPSHOT_BYTES = 64 * 1024 * 1024
+_MAX_DIAGNOSTIC_ROWS = 2048
+_MAX_DIAGNOSTIC_EDGES = 4096
+_MAX_DIAGNOSTIC_CAUSES = 16
+_MAX_DIAGNOSTIC_BYTES = 1024 * 1024
 
 # Outbox statuses from which a mutation can never become applied.
 _UNSATISFIABLE = frozenset({"conflict", "rejected", "cancelled"})
+_COMPACTABLE_STATUSES = frozenset({"applied", "conflict", "rejected"})
+_VALID_COMPACTED_OPERATIONS = frozenset({"create", "update", "delete"})
 
 # Columns added to the 0.2.0 outbox by schema version 2, with their definitions.
 _V2_COLUMNS = {
@@ -71,6 +79,119 @@ _V2_COLUMNS = {
 
 class StorageOwnershipError(RuntimeError):
     """Another SDK process owns this persistent client database."""
+
+
+class OutboxIntegrityError(ValueError):
+    """Outbox row state or compaction summary violates storage invariants."""
+
+
+class OutboxDependencyError(OutboxIntegrityError):
+    """An outbox dependency is missing or violates causal queue order."""
+
+    code = "outbox_dependency_integrity"
+
+
+class CompactionResult(NamedTuple):
+    """Result of one bounded ``SQLiteStore.compact_acknowledged`` sweep."""
+
+    rows_examined: int
+    rows_compacted: int
+    last_examined_position: int
+
+
+def _verify_compaction_candidate(
+    row: sqlite3.Row, potential_loss: set[str]
+) -> tuple[bytes, str] | None:
+    raw_body, raw_result = row["body"], row["result"]
+    if not isinstance(raw_body, str) or not isinstance(raw_result, str):
+        return None
+    try:
+        parsed_result = MutationResult.model_validate_json(raw_result)
+    except ValueError:
+        return None
+    if (
+        str(parsed_result.mutation_id) != row["mutation_id"]
+        or parsed_result.status != row["status"]
+    ):
+        return None
+    if row["status"] == "applied" and (
+        parsed_result.server_version is None or row["mutation_id"] in potential_loss
+    ):
+        return None
+    try:
+        mutation = Mutation.model_validate_json(raw_body)
+    except ValueError:
+        return None
+    if str(mutation.mutation_id) != row["mutation_id"] or (
+        mutation.entity,
+        mutation.entity_id,
+    ) != (row["entity"], row["entity_id"]):
+        return None
+    return hashlib.sha256(raw_body.encode("utf-8")).digest(), mutation.operation
+
+
+def _is_compacted_row(row: sqlite3.Row) -> bool:
+    """Validate an outbox row's body and compaction summary columns."""
+    mutation_id = row["mutation_id"]
+    body = row["body"]
+    compacted_body_sha256 = row["compacted_body_sha256"]
+    compacted_operation = row["compacted_operation"]
+    has_sha = compacted_body_sha256 is not None
+    has_op = compacted_operation is not None
+    if has_sha != has_op:
+        raise OutboxIntegrityError(
+            f"Outbox row {mutation_id} has a partial compaction summary"
+        )
+    if has_sha:
+        if (
+            not isinstance(compacted_body_sha256, (bytes, bytearray))
+            or len(compacted_body_sha256) != 32
+        ):
+            raise OutboxIntegrityError(
+                f"Outbox row {mutation_id} has invalid compacted_body_sha256"
+            )
+        if compacted_operation not in _VALID_COMPACTED_OPERATIONS:
+            raise OutboxIntegrityError(
+                f"Outbox row {mutation_id} has invalid compacted_operation: "
+                f"{compacted_operation!r}"
+            )
+        if body != "":
+            raise OutboxIntegrityError(
+                f"Outbox row {mutation_id} has both a non-empty body and a "
+                "compaction summary"
+            )
+        return True
+    if not isinstance(body, str) or not body:
+        raise OutboxIntegrityError(
+            f"Outbox row {mutation_id} has an empty body without a compaction summary"
+        )
+    return False
+
+
+def _require_unresolved_body(row: sqlite3.Row) -> str:
+    """Return the full JSON body for an unresolved row or raise an integrity error."""
+    if _is_compacted_row(row):
+        raise OutboxIntegrityError(
+            f"Unresolved outbox row {row['mutation_id']} cannot be compacted"
+        )
+    return row["body"]
+
+
+def _matches_outbox_content(row: sqlite3.Row, mutation: Mutation, body: str) -> bool:
+    if not _is_compacted_row(row):
+        return row["body"] == body
+    if row["status"] not in _COMPACTABLE_STATUSES:
+        raise OutboxIntegrityError(
+            f"Outbox row {row['mutation_id']} cannot be compacted in state {row['status']}"
+        )
+    if row["compacted_body_sha256"] != hashlib.sha256(body.encode("utf-8")).digest():
+        return False
+    if row["compacted_operation"] != mutation.operation:
+        raise OutboxIntegrityError(
+            f"Outbox row {row['mutation_id']} has compacted_operation "
+            "inconsistent with compacted_body_sha256"
+        )
+    return True
 
 
 class _StoreOwnership:
@@ -345,6 +466,14 @@ class SQLiteStore:
                     "SELECT 1 FROM metadata WHERE key IN "
                     "('recovery_potential_data_loss', 'recovery_data_loss'))))"
                 )
+            if "compacted_body_sha256" not in existing:
+                self.db.execute(
+                    "ALTER TABLE outbox ADD COLUMN compacted_body_sha256 BLOB"
+                )
+            if "compacted_operation" not in existing:
+                self.db.execute(
+                    "ALTER TABLE outbox ADD COLUMN compacted_operation TEXT"
+                )
             self.db.execute("""
                 CREATE TABLE IF NOT EXISTS outbox_dependencies (
                     mutation_id TEXT NOT NULL,
@@ -388,10 +517,11 @@ class SQLiteStore:
             )
             now = self.clock()
             rows = self.db.execute(
-                "SELECT position, body FROM outbox WHERE entity IS NULL"
+                "SELECT position, mutation_id, body, compacted_body_sha256, "
+                "compacted_operation FROM outbox WHERE entity IS NULL"
             ).fetchall()
-            for position, body in rows:
-                mutation = Mutation.model_validate_json(body)
+            for row in rows:
+                mutation = Mutation.model_validate_json(_require_unresolved_body(row))
                 # 0.2.0 rows have no enqueue time; use now, not the epoch,
                 # so aging does not jump them ahead of everything else.
                 self.db.execute(
@@ -402,7 +532,7 @@ class SQLiteStore:
                         mutation.entity_id,
                         mutation.entity,
                         now,
-                        position,
+                        row["position"],
                     ),
                 )
             self._set("outbox_schema", str(OUTBOX_SCHEMA_VERSION))
@@ -614,12 +744,22 @@ class SQLiteStore:
                 return entity_id, decoded
         return None
 
-    def _pending_for_record(self, entity: str, entity_id: str):
-        return self.db.execute(
-            "SELECT mutation_id, body FROM outbox WHERE entity=? AND entity_id=? "
+    def _pending_mutations(
+        self, entity: str, entity_id: str | None = None
+    ) -> Iterator[tuple[str, Mutation]]:
+        record_filter = " AND entity_id=?" if entity_id is not None else ""
+        params = (entity, entity_id) if entity_id is not None else (entity,)
+        rows = self.db.execute(
+            "SELECT mutation_id, body, compacted_body_sha256, compacted_operation "
+            f"FROM outbox WHERE entity=?{record_filter} "
             "AND status IN ('pending', 'quarantined') ORDER BY position",
-            (entity, entity_id),
+            params,
         )
+        for row in rows:
+            yield (
+                row["mutation_id"],
+                Mutation.model_validate_json(_require_unresolved_body(row)),
+            )
 
     def _forward_dependencies(self, mutation: Mutation) -> set[str]:
         inferred: set[str] = set()
@@ -631,16 +771,11 @@ class SQLiteStore:
                 relation.entity, relation.target_fields, values
             )
             by_id = relation.target_fields in (("id",), ("entity_id",))
-            if by_id:
-                candidates = self._pending_for_record(relation.entity, values[0])
-            else:
-                candidates = self.db.execute(
-                    "SELECT mutation_id, body FROM outbox WHERE entity=? "
-                    "AND status IN ('pending', 'quarantined') ORDER BY position",
-                    (relation.entity,),
-                )
-            for mutation_id, body in candidates:
-                target = Mutation.model_validate_json(body)
+            for mutation_id, target in self._pending_mutations(
+                relation.entity, values[0] if by_id else None
+            ):
+                if target.mutation_id == mutation.mutation_id:
+                    continue
                 target_values = self._target_values(target, relation.target_fields)
                 same_record = local is not None and target.entity_id == local[0]
                 if target.operation == "update" and not by_id:
@@ -708,10 +843,11 @@ class SQLiteStore:
                     record = self.get_record(child_entity, child_id)
                     payload = (record or {}).get("payload")
                     cleanup: str | None = None
-                    for mutation_id, body in self._pending_for_record(
+                    for mutation_id, child in self._pending_mutations(
                         child_entity, child_id
                     ):
-                        child = Mutation.model_validate_json(body)
+                        if child.mutation_id == mutation.mutation_id:
+                            continue
                         before = (
                             payload is not None
                             and self._reference_values(payload, relation)
@@ -780,12 +916,12 @@ class SQLiteStore:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
-                "SELECT body, scope, priority, not_before FROM outbox "
-                "WHERE mutation_id=?",
+                "SELECT mutation_id, status, body, compacted_body_sha256, compacted_operation, "
+                "scope, priority, not_before FROM outbox WHERE mutation_id=?",
                 (mutation_id,),
             ).fetchone()
             if row is not None:
-                if row["body"] != body:
+                if not _matches_outbox_content(row, mutation, body):
                     raise ValueError(
                         "Cannot reuse a mutation_id with different content"
                     )
@@ -857,60 +993,113 @@ class SQLiteStore:
                 ],
             )
 
-    def _load_pending(self) -> tuple[list[QueueItem], dict[UUID, str], set[UUID]]:
-        """Return unresolved items, their bodies, and the applied prerequisites.
+    def _load_pending(self) -> tuple[list[QueueItem], set[UUID]]:
+        """Return scheduling metadata and the applied prerequisites.
 
         Quarantined items are included because they still hold their record.
         """
         rows = self.db.execute(
-            "SELECT position, mutation_id, body, entity, entity_id, scope, "
-            "priority, not_before, enqueued_at, status FROM outbox "
+            "SELECT position, mutation_id, entity, entity_id, scope, "
+            "priority, not_before, enqueued_at, status, typeof(body) AS body_type, "
+            "compacted_body_sha256 IS NOT NULL OR compacted_operation IS NOT NULL "
+            "AS has_summary FROM outbox "
             "WHERE status IN ('pending', 'quarantined') ORDER BY position"
         ).fetchall()
         dependencies: dict[UUID, set[UUID]] = {}
         applied: set[UUID] = set()
         potential_loss = set(self.recovery_potential_data_loss)
-        for row in self.db.execute(
-            "SELECT d.mutation_id, d.depends_on, p.status FROM outbox_dependencies d "
+        # Short-circuit SQLite's outbox-first join when there are no edges.
+        for mutation, prerequisite, status, earlier, kind in self.db.execute(
+            "SELECT d.mutation_id, d.depends_on, p.status, p.position < m.position, d.kind "
+            "FROM outbox_dependencies d "
             "JOIN outbox m ON m.mutation_id = d.mutation_id "
-            "JOIN outbox p ON p.mutation_id = d.depends_on "
-            "WHERE m.status IN ('pending', 'quarantined')"
+            "LEFT JOIN outbox p ON p.mutation_id = d.depends_on "
+            "WHERE m.status IN ('pending', 'quarantined') "
+            "AND EXISTS (SELECT 1 FROM outbox_dependencies)"
         ):
-            prerequisite = UUID(row[1])
-            dependencies.setdefault(UUID(row[0]), set()).add(prerequisite)
-            if row[2] == "applied" and row[1] not in potential_loss:
-                applied.add(prerequisite)
-        items: list[QueueItem] = []
-        bodies: dict[UUID, str] = {}
-        for row in rows:
-            mutation_id = UUID(row["mutation_id"])
-            bodies[mutation_id] = row["body"]
-            items.append(
-                QueueItem(
-                    position=row["position"],
-                    mutation_id=mutation_id,
-                    domain=(row["entity"], row["entity_id"]),
-                    scope=row["scope"],
-                    priority=row["priority"],
-                    not_before=row["not_before"],
-                    enqueued_at=row["enqueued_at"],
-                    depends_on=frozenset(dependencies.get(mutation_id, ())),
-                    quarantined=row["status"] == "quarantined",
+            # Every edge, including implicit same-record order, points backward.
+            # This also rules out cycles without traversing untrusted graph data.
+            if not earlier:
+                raise OutboxDependencyError(
+                    "Outbox dependency must name an earlier row"
                 )
-            )
-        return items, bodies, applied
+            if kind not in ("explicit", "inferred"):
+                raise OutboxDependencyError("Outbox dependency has an invalid kind")
+            prerequisite_id = UUID(prerequisite)
+            dependencies.setdefault(UUID(mutation), set()).add(prerequisite_id)
+            if status == "applied" and prerequisite not in potential_loss:
+                applied.add(prerequisite_id)
+        items: list[QueueItem] = []
+        for row in rows:
+            if row["has_summary"] or row["body_type"] != "text":
+                raise OutboxIntegrityError(
+                    "Unresolved outbox row has invalid body metadata"
+                )
+            items.append(self._queue_item(row, dependencies))
+        return items, applied
+
+    @staticmethod
+    def _queue_item(
+        row: sqlite3.Row, dependencies: Mapping[UUID, set[UUID]]
+    ) -> QueueItem:
+        mutation_id = UUID(row["mutation_id"])
+        return QueueItem(
+            position=row["position"],
+            mutation_id=mutation_id,
+            domain=(row["entity"], row["entity_id"]),
+            scope=row["scope"],
+            priority=row["priority"],
+            not_before=row["not_before"],
+            enqueued_at=row["enqueued_at"],
+            depends_on=frozenset(dependencies.get(mutation_id, ())),
+            quarantined=row["status"] == "quarantined",
+        )
 
     def pending(self, limit: int) -> list[Mutation]:
         """Return up to ``limit`` mutations that are eligible now, in send order."""
-        items, bodies, applied = self._load_pending()
+        if self.db.in_transaction:
+            return self._select_pending(limit)
+        with self.db:
+            self.db.execute("BEGIN")
+            return self._select_pending(limit)
+
+    def _select_pending(self, limit: int) -> list[Mutation]:
+        items, applied = self._load_pending()
         if not items:
             return []
         selected = select_batch(
             items, now=self.clock(), limit=limit, applied=applied, policy=self.policy
         )
-        return [
-            Mutation.model_validate_json(bodies[item.mutation_id]) for item in selected
-        ]
+        batch = []
+        for start in range(0, len(selected), 500):
+            chunk = selected[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.db.execute(
+                "SELECT position, mutation_id, body, compacted_body_sha256, "
+                f"compacted_operation FROM outbox WHERE position IN ({placeholders})",
+                [item.position for item in chunk],
+            )
+            by_position = {row["position"]: row for row in rows}
+            for item in chunk:
+                row = by_position[item.position]
+                try:
+                    mutation = Mutation.model_validate_json(
+                        _require_unresolved_body(row)
+                    )
+                except ValueError:
+                    raise OutboxIntegrityError(
+                        "Selected outbox row has an invalid body"
+                    ) from None
+                if (
+                    mutation.mutation_id != item.mutation_id
+                    or (mutation.entity, mutation.entity_id) != item.domain
+                    or mutation.client_id != self.client_id
+                ):
+                    raise OutboxIntegrityError(
+                        "Selected outbox row has mismatched identity"
+                    )
+                batch.append(mutation)
+        return batch
 
     def pending_count(self) -> int:
         """Count pending mutations, including deferred and blocked ones."""
@@ -950,7 +1139,7 @@ class SQLiteStore:
 
     def summary(self) -> QueueSummary:
         """Count outbox items by scheduling state."""
-        items, _, applied = self._load_pending()
+        items, applied = self._load_pending()
         states = classify(items, now=self.clock(), applied=applied)
         counts = dict.fromkeys(
             ("ready", "deferred", "blocked", "queued_behind", "quarantined"), 0
@@ -958,7 +1147,7 @@ class SQLiteStore:
         for state in states.values():
             counts[state] += 1
         held = stalled(items, applied=applied)
-        failures = self._failure_roots(items)
+        failures = self._failure_roots(items, first_only=True)
         dispatched = self.db.execute(
             "SELECT COUNT(*) FROM outbox WHERE status='pending' AND dispatch_count > 0"
         ).fetchone()[0]
@@ -992,135 +1181,303 @@ class SQLiteStore:
             "dependency_rows": int(dependencies),
         }
 
+    def compact_acknowledged(
+        self, max_rows: int = 100, after_position: int = 0
+    ) -> CompactionResult:
+        """Compact eligible terminal outbox payloads up to ``max_rows``.
+
+        Returns ``CompactionResult(rows_examined, rows_compacted, last_examined_position)``.
+        ``after_position`` and ``last_examined_position`` are a maintenance scan
+        cursor only, independent of the server replay cursor.
+        """
+        if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+            raise ValueError("max_rows must be an integer >= 1")
+        if (
+            isinstance(after_position, bool)
+            or not isinstance(after_position, int)
+            or after_position < 0
+        ):
+            raise ValueError("after_position must be an integer >= 0")
+
+        rows_compacted = 0
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            candidates = self.db.execute(
+                "SELECT mutation_id, position FROM outbox "
+                "WHERE position > ? "
+                "AND status IN ('applied', 'conflict', 'rejected') "
+                "AND result IS NOT NULL "
+                "AND compacted_body_sha256 IS NULL "
+                "AND compacted_operation IS NULL "
+                "ORDER BY position LIMIT ?",
+                (after_position, max_rows),
+            ).fetchall()
+            if not candidates:
+                return CompactionResult(0, 0, after_position)
+            potential_loss = set(self.recovery_potential_data_loss)
+            # Keep only the scan keys in memory and validate one full body at a time.
+            for candidate_id, _ in candidates:
+                row = self.db.execute(
+                    "SELECT mutation_id, status, result, body, entity, entity_id "
+                    "FROM outbox WHERE mutation_id=?",
+                    (candidate_id,),
+                ).fetchone()
+                summary = _verify_compaction_candidate(row, potential_loss)
+                if summary is None:
+                    continue
+                body_sha256, operation = summary
+                cursor = self.db.execute(
+                    "UPDATE outbox SET body='', compacted_body_sha256=?, "
+                    "compacted_operation=? WHERE mutation_id=?",
+                    (body_sha256, operation, candidate_id),
+                )
+                rows_compacted += cursor.rowcount
+        return CompactionResult(len(candidates), rows_compacted, candidates[-1][1])
+
+    async def compact_acknowledged_async(
+        self, max_rows: int = 100, after_position: int = 0
+    ) -> CompactionResult:
+        """Run ``compact_acknowledged`` on the serialized SQLite worker connection."""
+        return await self.run_async(
+            "compact_acknowledged", max_rows=max_rows, after_position=after_position
+        )
+
     def _failure_roots(
-        self, items: Sequence[QueueItem]
+        self,
+        items: Sequence[QueueItem],
+        *,
+        first_only: bool = False,
+        terminal: Mapping[UUID, str | None] | None = None,
     ) -> dict[UUID, dict[UUID, str | None]]:
-        rows = self.db.execute(
-            "SELECT mutation_id, status, result, last_error FROM outbox"
-        ).fetchall()
-        statuses = {UUID(row[0]): row[1] for row in rows}
-        reasons: dict[UUID, str | None] = {}
-        for row in rows:
-            mutation_id = UUID(row[0])
-            if row[2]:
-                reasons[mutation_id] = MutationResult.model_validate_json(
-                    row[2]
-                ).message
-            else:
-                reasons[mutation_id] = row[3]
-        predecessors = {item.mutation_id: set(item.depends_on) for item in items}
+        if not any(item.depends_on for item in items):
+            return {}
+        if terminal is None:
+            terminal = {
+                UUID(row[0]): None
+                for row in self.db.execute(
+                    "SELECT DISTINCT p.mutation_id FROM outbox m "
+                    "JOIN outbox_dependencies d ON d.mutation_id=m.mutation_id "
+                    "JOIN outbox p ON p.mutation_id=d.depends_on "
+                    "WHERE m.status IN ('pending', 'quarantined') "
+                    "AND p.status IN ('conflict', 'rejected', 'cancelled')"
+                )
+            }
+        cap = 1 if first_only else _MAX_DIAGNOSTIC_CAUSES + 1
         previous: dict[tuple[str, str], UUID] = {}
-        for item in sorted(items, key=lambda entry: entry.position):
-            if item.domain in previous:
-                predecessors[item.mutation_id].add(previous[item.domain])
-            previous[item.domain] = item.mutation_id
         memo: dict[UUID, dict[UUID, str | None]] = {}
-
-        def roots(mutation_id: UUID) -> dict[UUID, str | None]:
-            if mutation_id in memo:
-                return memo[mutation_id]
-            found: dict[UUID, str | None] = {}
-            for prerequisite in predecessors.get(mutation_id, ()):
-                if statuses.get(prerequisite) in _UNSATISFIABLE:
-                    found[prerequisite] = reasons.get(prerequisite)
-                else:
-                    found.update(roots(prerequisite))
-            memo[mutation_id] = found
-            return found
-
         for item in items:
-            roots(item.mutation_id)
+            predecessors = set(item.depends_on)
+            if item.domain in previous:
+                predecessors.add(previous[item.domain])
+            previous[item.domain] = item.mutation_id
+            found: dict[UUID, str | None] = {}
+            for prerequisite in predecessors:
+                if prerequisite in terminal:
+                    found[prerequisite] = terminal[prerequisite]
+                else:
+                    for cause, reason in memo.get(prerequisite, {}).items():
+                        found[cause] = reason
+                        if len(found) == cap:
+                            break
+                if len(found) == cap:
+                    break
+            memo[item.mutation_id] = found
         return memo
 
-    def blocked(self) -> list[BlockedMutation]:
-        """List pending mutations whose prerequisites are not applied."""
-        items, _, applied = self._load_pending()
-        held = stalled(items, applied=applied)
-        failures = self._failure_roots(items)
-        blocked: dict[UUID, dict[UUID, str]] = {}
-        potential_loss = set(self.recovery_potential_data_loss)
-        for row in self.db.execute(
-            "SELECT d.mutation_id, d.depends_on, p.status FROM outbox_dependencies d "
-            "JOIN outbox m ON m.mutation_id = d.mutation_id "
-            "JOIN outbox p ON p.mutation_id = d.depends_on "
-            "WHERE m.status = 'pending' "
-            "ORDER BY m.position, d.depends_on"
-        ):
-            if row[1] in potential_loss:
-                blocked.setdefault(UUID(row[0]), {})[UUID(row[1])] = (
-                    "recovery_unverified"
-                )
-            elif row[2] != "applied":
-                blocked.setdefault(UUID(row[0]), {})[UUID(row[1])] = row[2]
-        return [
+    def blocked(
+        self, *, limit: int = _MAX_DIAGNOSTIC_ROWS, after_position: int = 0
+    ) -> DiagnosticPage[BlockedMutation]:
+        """Return bounded direct blockers with the diagnostic page's coverage."""
+        details = self.diagnostics(limit=limit, after_position=after_position)
+        page = DiagnosticPage[BlockedMutation]()
+        page.truncation_reasons = details.truncation_reasons
+        page.next_position = details.next_position
+        page.extend(
             BlockedMutation(
-                mutation_id,
-                prerequisites,
-                mutation_id in held,
-                failures.get(mutation_id, {}),
+                row.mutation_id,
+                row.unresolved_prerequisites,
+                row.needs_resolution,
+                row.dependency_failures,
             )
-            for mutation_id, prerequisites in blocked.items()
-        ]
+            for row in details
+            if row.status == "pending" and row.unresolved_prerequisites
+        )
+        return page
 
-    def diagnostics(self) -> list[MutationDiagnostic]:
-        """Return payload-free scheduling and failure details for the outbox."""
-        now = self.clock()
-        items, _, applied = self._load_pending()
-        states = classify(items, now=now, applied=applied)
-        priorities = effective_priorities(items, now=now, policy=self.policy)
-        failures = self._failure_roots(items)
-        dependencies: dict[UUID, dict[str, set[UUID]]] = {}
-        prerequisite_statuses: dict[UUID, dict[UUID, str]] = {}
-        potential_loss = set(self.recovery_potential_data_loss)
-        for row in self.db.execute(
-            "SELECT d.mutation_id, d.depends_on, d.kind, p.status "
-            "FROM outbox_dependencies d "
-            "JOIN outbox p ON p.mutation_id=d.depends_on"
+    def diagnostics(
+        self, *, limit: int = _MAX_DIAGNOSTIC_ROWS, after_position: int = 0
+    ) -> DiagnosticPage[MutationDiagnostic]:
+        """Return bounded diagnostic detail from one read-only SQLite snapshot."""
+        if type(limit) is not int or not 1 <= limit <= _MAX_DIAGNOSTIC_ROWS:
+            raise ValueError(f"limit must be between 1 and {_MAX_DIAGNOSTIC_ROWS}")
+        if type(after_position) is not int or not 0 <= after_position <= 2**63 - 1:
+            raise ValueError("after_position must be a nonnegative SQLite position")
+        if self.db.in_transaction:
+            return self._diagnostics(limit, after_position)
+        with self.db:
+            self.db.execute("BEGIN")
+            return self._diagnostics(limit, after_position)
+
+    def _diagnostics(
+        self, limit: int, after_position: int
+    ) -> DiagnosticPage[MutationDiagnostic]:
+        from .diagnostics.sanitize import Sanitizer
+
+        rows = self.db.execute(
+            "SELECT position, mutation_id, substr(entity, 1, 257) AS entity, "
+            "substr(entity_id, 1, 257) AS entity_id, substr(scope, 1, 257) AS scope, "
+            "status, priority, attempts, dispatch_count, not_before, enqueued_at, "
+            "substr(last_error, 1, 513) AS last_error, substr(result, 1, 2049) AS result "
+            "FROM outbox WHERE position > ? ORDER BY position LIMIT ?",
+            (after_position, limit + 1),
+        ).fetchall()
+        page = DiagnosticPage[MutationDiagnostic]()
+        reasons: set[str] = set()
+        if after_position:
+            reasons.add("paged")
+        if len(rows) > limit:
+            rows.pop()
+            reasons.add("record_limit")
+            page.next_position = rows[-1]["position"]
+        if not rows:
+            page.truncation_reasons = tuple(sorted(reasons))
+            return page
+
+        loss = self.db.execute(
+            "SELECT substr(value, 1, 65537) FROM metadata "
+            "WHERE key IN ('recovery_potential_data_loss', 'recovery_data_loss') "
+            "AND value!='' ORDER BY key DESC LIMIT 1"
+        ).fetchone()
+        if loss and len(loss[0]) > 65536:
+            reasons.add("recovery_metadata_limit")
+        potential_loss = (
+            set(json.loads(loss[0])) if loss and len(loss[0]) <= 65536 else set()
+        )
+        if any(
+            len(row[key] or "") > 256
+            for row in rows
+            for key in ("entity", "entity_id", "scope")
         ):
-            mutation_id, prerequisite = UUID(row[0]), UUID(row[1])
-            dependencies.setdefault(
-                mutation_id, {"explicit": set(), "inferred": set()}
-            )[row[2]].add(prerequisite)
-            if row[1] in potential_loss:
-                prerequisite_statuses.setdefault(mutation_id, {})[prerequisite] = (
+            reasons.add("label_limit")
+
+        edges = self.db.execute(
+            "SELECT d.mutation_id, d.depends_on, d.kind, p.status, p.position < m.position "
+            "FROM outbox m CROSS JOIN outbox_dependencies d ON d.mutation_id=m.mutation_id "
+            "LEFT JOIN outbox p ON p.mutation_id=d.depends_on "
+            "WHERE m.position > ? AND m.position <= ? LIMIT ?",
+            (after_position, rows[-1]["position"], _MAX_DIAGNOSTIC_EDGES + 1),
+        ).fetchall()
+        if len(edges) > _MAX_DIAGNOSTIC_EDGES:
+            edges.pop()
+            reasons.add("edge_limit")
+        explicit: dict[UUID, set[UUID]] = {}
+        inferred: dict[UUID, set[UUID]] = {}
+        unresolved: dict[UUID, dict[UUID, str]] = {}
+        dependencies: dict[UUID, set[UUID]] = {}
+        applied: set[UUID] = set()
+        for mutation, parent, kind, status, earlier in edges:
+            if not earlier or kind not in ("explicit", "inferred"):
+                raise OutboxDependencyError(
+                    "Outbox dependency must name an earlier row with a valid kind"
+                )
+            mutation_id, prerequisite = UUID(mutation), UUID(parent)
+            kinds = explicit if kind == "explicit" else inferred
+            kinds.setdefault(mutation_id, set()).add(prerequisite)
+            dependencies.setdefault(mutation_id, set()).add(prerequisite)
+            if parent in potential_loss:
+                unresolved.setdefault(mutation_id, {})[prerequisite] = (
                     "recovery_unverified"
                 )
-            elif row[3] != "applied":
-                prerequisite_statuses.setdefault(mutation_id, {})[prerequisite] = row[3]
-        result = []
-        for row in self.db.execute(
-            "SELECT mutation_id, entity, status, priority, attempts, dispatch_count, "
-            "not_before, enqueued_at, last_error FROM outbox ORDER BY position"
-        ):
-            mutation_id = UUID(row[0])
-            kinds = dependencies.get(
-                mutation_id, {"explicit": set(), "inferred": set()}
+            elif status != "applied":
+                unresolved.setdefault(mutation_id, {})[prerequisite] = status
+            else:
+                applied.add(prerequisite)
+
+        sanitizer = Sanitizer(max_length=256)
+
+        def clean(text: str | None) -> str | None:
+            if text is None:
+                return None
+            cleaned = sanitizer.clean(text)
+            if len(text) > sanitizer.max_length:
+                reasons.add("message_limit")
+            return cleaned
+
+        now = self.clock()
+        states: dict[UUID, str] = {}
+        priorities: dict[UUID, int] = {}
+        held: set[UUID] = set()
+        failures: dict[UUID, dict[UUID, str | None]] = {}
+        graph_complete = not reasons
+        if graph_complete:
+            items = [
+                self._queue_item(row, dependencies)
+                for row in rows
+                if row["status"] in ("pending", "quarantined")
+            ]
+            terminal = {}
+            for row in rows:
+                if row["status"] in _UNSATISFIABLE:
+                    raw = row["result"]
+                    if raw and len(raw) > 2048:
+                        reasons.add("message_limit")
+                        message = None
+                    else:
+                        message = (
+                            MutationResult.model_validate_json(raw).message
+                            if raw
+                            else row["last_error"]
+                        )
+                    terminal[UUID(row["mutation_id"])] = clean(message)
+            states.update(classify(items, now=now, applied=applied))
+            priorities = effective_priorities(items, now=now, policy=self.policy)
+            held = stalled(items, applied=applied)
+            failures = self._failure_roots(items, terminal=terminal)
+
+        # Reserve room for page metadata and record delimiters in the JSON view.
+        remaining = _MAX_DIAGNOSTIC_BYTES - 512
+        last_position = after_position
+        for row in rows:
+            mutation_id = UUID(row["mutation_id"])
+            causes = failures.get(mutation_id, {})
+            if len(causes) > _MAX_DIAGNOSTIC_CAUSES:
+                reasons.add("cause_limit")
+                causes = dict(list(causes.items())[:_MAX_DIAGNOSTIC_CAUSES])
+            diagnostic = MutationDiagnostic(
+                mutation_id=mutation_id,
+                status=row["status"],
+                scheduling_state=(
+                    "dependency_failed"
+                    if causes
+                    else states.get(
+                        mutation_id,
+                        "unavailable" if row["status"] == "pending" else row["status"],
+                    )
+                ),
+                original_priority=row["priority"],
+                effective_priority=priorities.get(mutation_id, row["priority"]),
+                explicit_dependencies=frozenset(explicit.get(mutation_id, ())),
+                inferred_dependencies=frozenset(inferred.get(mutation_id, ())),
+                unresolved_prerequisites=unresolved.get(mutation_id, {}),
+                dependency_failures=causes,
+                attempts=row["attempts"],
+                dispatch_count=row["dispatch_count"],
+                not_before=row["not_before"],
+                enqueued_at=row["enqueued_at"],
+                waited_seconds=max(0.0, now - row["enqueued_at"]),
+                last_error=clean(row["last_error"]),
+                schema_version=self._schema_versions.get(row["entity"]),
+                needs_resolution=mutation_id in held,
             )
-            result.append(
-                MutationDiagnostic(
-                    mutation_id=mutation_id,
-                    status=row[2],
-                    scheduling_state=(
-                        "dependency_failed"
-                        if failures.get(mutation_id)
-                        else states.get(mutation_id, row[2])
-                    ),
-                    original_priority=row[3],
-                    effective_priority=priorities.get(mutation_id, row[3]),
-                    explicit_dependencies=frozenset(kinds["explicit"]),
-                    inferred_dependencies=frozenset(kinds["inferred"]),
-                    unresolved_prerequisites=prerequisite_statuses.get(mutation_id, {}),
-                    dependency_failures=failures.get(mutation_id, {}),
-                    attempts=row[4],
-                    dispatch_count=row[5],
-                    not_before=row[6],
-                    enqueued_at=row[7],
-                    waited_seconds=max(0.0, now - row[7]),
-                    last_error=row[8],
-                    schema_version=self._schema_versions.get(row[1]),
-                )
-            )
-        return result
+            remaining -= page._record_bytes(diagnostic) + 2
+            if remaining < 0:
+                reasons.add("byte_limit")
+                page.next_position = last_position
+                break
+            page.append(diagnostic)
+            last_position = row["position"]
+        page.truncation_reasons = tuple(sorted(reasons))
+        return page
 
     def mark_dispatched(self, mutation_ids: Sequence[UUID]) -> None:
         """Record that these mutations are about to be sent (see DispatchTracking)."""
@@ -1291,21 +1648,27 @@ class SQLiteStore:
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         rows = self.db.execute(
-            "SELECT body FROM outbox WHERE status='quarantined' "
+            "SELECT mutation_id, body, compacted_body_sha256, compacted_operation "
+            "FROM outbox WHERE status='quarantined' "
             "AND dispatch_count > 0 AND result IS NULL ORDER BY position LIMIT ?",
             (limit,),
-        )
-        return [Mutation.model_validate_json(row[0]) for row in rows]
+        ).fetchall()
+        return [
+            Mutation.model_validate_json(_require_unresolved_body(row)) for row in rows
+        ]
 
     def reconcile_mutation(self, mutation: Mutation, history: MutationHistory) -> bool:
         """Settle one uncertain write only when its current-epoch effect is proven."""
         row = self.db.execute(
-            "SELECT body, status FROM outbox WHERE mutation_id=?",
+            "SELECT mutation_id, status, body, compacted_body_sha256, compacted_operation "
+            "FROM outbox WHERE mutation_id=?",
             (str(mutation.mutation_id),),
         ).fetchone()
-        if row is None or row[0] != mutation.model_dump_json():
+        if row is None or not _matches_outbox_content(
+            row, mutation, mutation.model_dump_json()
+        ):
             raise ValueError("Mutation is not present with the original content")
-        if row[1] != "quarantined":
+        if row["status"] != "quarantined":
             return False
         if history.state != "verified_result" or history.result is None:
             if history.state == "identity_conflict":
@@ -1529,18 +1892,22 @@ class SQLiteStore:
 
     def promote_snapshot(self, descriptor: SnapshotDescriptor) -> None:
         """Install a verified snapshot and safely classify queued work atomically."""
-        stored = self._get("snapshot_descriptor", "")
-        progress = json.loads(self._get("snapshot_progress", "{}"))
-        if not stored or SnapshotDescriptor.model_validate_json(stored) != descriptor:
-            raise ValueError("Snapshot descriptor does not match staged recovery")
-        if not progress.get("complete"):
-            raise ValueError("Snapshot staging is incomplete")
-        count, checksum = self._snapshot_manifest()
-        if (count, checksum) != (descriptor.record_count, descriptor.checksum):
-            raise ValueError("Snapshot manifest does not match staged records")
-
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            stored = self._get("snapshot_descriptor", "")
+            progress = json.loads(self._get("snapshot_progress", "{}"))
+            if (
+                not stored
+                or SnapshotDescriptor.model_validate_json(stored) != descriptor
+            ):
+                raise ValueError("Snapshot descriptor does not match staged recovery")
+            if not progress.get("complete"):
+                raise ValueError("Snapshot staging is incomplete")
+            count, checksum = self._snapshot_manifest()
+            if (count, checksum) != (descriptor.record_count, descriptor.checksum):
+                raise ValueError("Snapshot manifest does not match staged records")
+            items, _ = self._load_pending()
+            positions = {str(item.mutation_id): item.position for item in items}
             self.db.execute("DELETE FROM records")
             self.db.execute(
                 "INSERT INTO records SELECT entity, entity_id, payload, version "
@@ -1553,19 +1920,16 @@ class SQLiteStore:
                 (_RECOVERY_RECONCILIATION,),
             )
             pending = self.db.execute(
-                "SELECT mutation_id, body FROM outbox WHERE dispatch_count=0 "
+                "SELECT mutation_id, body, compacted_body_sha256, compacted_operation "
+                "FROM outbox WHERE dispatch_count=0 "
                 "AND (status='pending' OR (status='quarantined' AND last_error=?)) "
                 "ORDER BY position",
                 (_OVERSIZED_UNSENT,),
             ).fetchall()
             validated_records: set[tuple[str, str]] = set()
-            for mutation_id, body in pending:
-                self.db.execute(
-                    "DELETE FROM outbox_dependencies WHERE mutation_id=? "
-                    "AND kind='inferred'",
-                    (mutation_id,),
-                )
-                mutation = Mutation.model_validate_json(body)
+            for row in pending:
+                mutation_id = row["mutation_id"]
+                mutation = Mutation.model_validate_json(_require_unresolved_body(row))
                 key = (mutation.entity, mutation.entity_id)
                 # Later edits must see the authoritative outcomes of earlier writes.
                 error = (
@@ -1575,8 +1939,14 @@ class SQLiteStore:
                 )
                 try:
                     inferred = () if error else self._infer_dependencies(mutation)
+                except OutboxIntegrityError:
+                    raise
                 except ValueError as conflict:
                     error, inferred = str(conflict), ()
+                if any(
+                    positions[parent] >= positions[mutation_id] for parent in inferred
+                ):
+                    error = _RECOVERY_ORDERING
                 if error:
                     self.db.execute(
                         "UPDATE outbox SET status='quarantined', recovery_held=1, last_error=? "
@@ -1585,6 +1955,11 @@ class SQLiteStore:
                     )
                     continue
                 validated_records.add(key)
+                self.db.execute(
+                    "DELETE FROM outbox_dependencies WHERE mutation_id=? "
+                    "AND kind='inferred'",
+                    (mutation_id,),
+                )
                 self.db.executemany(
                     "INSERT OR IGNORE INTO outbox_dependencies "
                     "(mutation_id, depends_on, kind) VALUES (?, ?, 'inferred')",
@@ -1592,24 +1967,53 @@ class SQLiteStore:
                 )
 
             latest: dict[tuple[str, str], tuple[str, str, str]] = {}
-            for mutation_id, body, result_json in self.db.execute(
-                "SELECT mutation_id, body, result FROM outbox "
-                "WHERE status='applied' ORDER BY position"
+            for row in self.db.execute(
+                "SELECT mutation_id, entity, entity_id, body, "
+                "compacted_body_sha256, compacted_operation, result "
+                "FROM outbox WHERE status='applied' ORDER BY position"
             ):
-                mutation = Mutation.model_validate_json(body)
-                latest[(mutation.entity, mutation.entity_id)] = (
-                    mutation_id,
-                    body,
-                    result_json,
+                mutation_id, entity, entity_id = (
+                    row["mutation_id"],
+                    row["entity"],
+                    row["entity_id"],
                 )
+                result_json = row["result"]
+                if not result_json:
+                    raise OutboxIntegrityError(
+                        f"Applied outbox row {mutation_id} is missing saved result"
+                    )
+                if _is_compacted_row(row):
+                    if entity is None or entity_id is None:
+                        raise OutboxIntegrityError(
+                            f"Compacted outbox row {mutation_id} is missing "
+                            "record coordinates"
+                        )
+                    record_key = (entity, entity_id)
+                    operation = row["compacted_operation"]
+                else:
+                    mutation = Mutation.model_validate_json(row["body"])
+                    record_key = (mutation.entity, mutation.entity_id)
+                    if (entity is not None or entity_id is not None) and (
+                        entity,
+                        entity_id,
+                    ) != record_key:
+                        raise OutboxIntegrityError(
+                            f"Outbox row {mutation_id} has mismatched record "
+                            "coordinates"
+                        )
+                    operation = mutation.operation
+                latest[record_key] = (mutation_id, operation, result_json)
             potential_loss = set(self.recovery_potential_data_loss)
-            for mutation_id, body, result_json in latest.values():
-                mutation = Mutation.model_validate_json(body)
+            for (entity, entity_id), (
+                mutation_id,
+                operation,
+                result_json,
+            ) in latest.items():
                 result = MutationResult.model_validate_json(result_json)
-                current = self.get_record(mutation.entity, mutation.entity_id)
+                current = self.get_record(entity, entity_id)
                 if (
-                    (mutation.operation == "delete" and current is not None)
-                    or (mutation.operation != "delete" and current is None)
+                    (operation == "delete" and current is not None)
+                    or (operation != "delete" and current is None)
                     or (
                         current is not None
                         and result.server_version is not None

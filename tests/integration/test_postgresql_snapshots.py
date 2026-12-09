@@ -161,6 +161,20 @@ async def test_postgresql_snapshot_sessions_and_tokens_are_scope_bound(
         )
         assert invalid.status_code == 422
         assert page.next_page_token not in invalid.text
+        closed = await http.delete(
+            f"/v1/sync/snapshots/{first.snapshot_id}", params={"layout": 0}
+        )
+        missing = await http.delete(
+            "/v1/sync/snapshots/absent-session", params={"layout": 0}
+        )
+        assert (closed.status_code, closed.content) == (
+            missing.status_code,
+            missing.content,
+        )
+    continued = await gateway.read_snapshot(
+        first.snapshot_id, page.next_page_token, 1, context=a, layout=0
+    )
+    assert continued.records[0].payload == {"title": "a"}
 
 
 @pytest.mark.parametrize("cancel", [False, True])
