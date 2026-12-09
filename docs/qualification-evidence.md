@@ -217,8 +217,8 @@ qualification artifacts were retained.
 
 This report covers the development checkout on base commit `043146a`, with
 the schema 6 outbox compaction changes and the final backend fixes applied.
-The [implementation plan](implementation/sync-sdk-final-backend-fixes.md)
-lists the release gates. Local runs used user-space processes and separate
+The [release gates](#release-gates) are summarized below.
+Local runs used user-space processes and separate
 test databases. Raw results are generated under
 `artifacts/qualification/backend-final-fixes/`. The benchmark environment
 and source hashes are recorded alongside the results.
@@ -308,3 +308,57 @@ execution on a consolidated SHA, Docker validation, adapter primary failover,
 and other mixed-version combinations remain separate release gates. Local
 primary failover was exercised only on MongoDB. No live
 database or production credentials are part of the local benchmark inputs.
+
+## Integrated candidate f41e079
+
+These results qualify development commit
+[`f41e079`](https://github.com/VivekReddy10-08-2004/sync-sdk/commit/f41e079999d663a89b50f699781de11917f84d19).
+The published 0.3.0 SDK refuses to open a schema 6 device database, even before
+compaction. [Schema 6 upgrade and rollback](release-engineering.md#schema-6-outbox-upgrade)
+
+- **Local, matched dispatch claims.** With 4,000 independent queued mutations,
+  the median fell from 369.82 ms to 218.27 ms and peak traced Python allocation
+  went from 21.28 MiB to 4.53 MiB. This measures one claim and compares the
+  previous path with metadata-first selection.
+- **Local, file-backed compaction.** In a 100,000-edit workload across 16
+  existing records with 1 KiB target payloads, eligible acknowledged payload
+  bytes fell from 119,877,790 to zero. The database and WAL occupied about
+  217 MB in both modes before any offline rebuild. Both modes drained the
+  queue, preserved results and cursors, and matched the server replica.
+- **Hosted, shared GitHub runner.** The 30-minute PostgreSQL soak committed
+  180,800 writes, completed three recoveries including initialization, and
+  passed five state audits. [Workflow evidence](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48215051238)
+- **Hosted delivery gate.** Both candidate images built and passed their smoke
+  tests. The vulnerability gate blocked delivery due to high-severity Debian
+  findings without a listed fix. [Security workflow](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48215052125)
+
+### Candidate worker dispatch
+
+The [later Grafana rerun](observability.md#grafana-dispatch-benchmark) uses
+the same candidate and shows its own measured percentiles and queue results.
+
+The local test measured enqueue commit to successful entry into a scripted
+transport. The interruption scenario includes outage time and retry waits.
+The sustained scenario compacted 1,997 acknowledged payloads during the
+timed run.
+
+| Scenario | p50 | p95 | p99 | Acknowledged |
+| --- | ---: | ---: | ---: | ---: |
+| Idle | 3.87 ms | 5.23 ms | 6.80 ms | 24 |
+| Concurrent producers | 20.12 ms | 31.55 ms | 33.57 ms | 160 |
+| Sustained producers with compaction | 6.18 ms | 16.34 ms | 20.64 ms | 2,000 |
+| Scripted interruption | 248.32 ms | 261.24 ms | 265.65 ms | 48 |
+
+Every scenario left zero pending mutations. The local raw samples are in
+`artifacts/qualification/final-touch-up/worker-dispatch.jsonl`.
+[Earlier polling comparison](#event-driven-sync-worker)
+
+### Candidate diagnostics admission
+
+The hosted diagnostics job sent a burst of six requests to one and then two
+user-space service processes with a scripted model. One process completed the
+burst in 268 ms with one investigation and five overload fallbacks. Two
+completed it in 230 ms with two investigations and four fallbacks. The local
+SDK enqueue check passed during both runs. The burst exercises admission and
+fallback behavior with fixture inference.
+[Hosted CI and diagnostics artifacts](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48215051975)

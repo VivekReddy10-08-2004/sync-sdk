@@ -97,6 +97,13 @@ integrity. A failed download cannot partially replace the active replica.
 Promotion adopts the epoch and cursor, preserves results and pending IDs,
 and records holds in the same SQLite transaction.
 
+## Sustained recovery evidence
+
+A 30-minute PostgreSQL soak on a shared GitHub Actions runner committed
+180,800 writes, completed three recoveries including initialization, and
+passed five state audits on development candidate `f41e079`.
+[Candidate qualification](qualification-evidence.md#integrated-candidate-f41e079) · [Hosted workflow and artifacts](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48215051238) · [Isolated PostgreSQL reliability lab](postgresql-reliability-lab.md)
+
 ## Support limits
 
 Recovery covers a single device scope. An operator must rotate the database

@@ -254,8 +254,11 @@ The worker accepts up to 256 submitted operations and waits for capacity under
 load. Synchronous `enqueue()`, direct reads, and store close can block the
 calling thread. Cancel and await the sync task before closing its resources.
 
-The [worker dispatch results](qualification-evidence.md#event-driven-sync-worker)
-compare durable commit-to-dispatch latency with polling.
+With a scripted transport, the development candidate measured 3.87 ms p50
+and 6.80 ms p99 from durable commit to idle dispatch. The interruption
+scenario reached 265.65 ms p99, including time spent offline and waiting for
+retry. Every candidate scenario drained its queue.
+[Candidate results](qualification-evidence.md#candidate-worker-dispatch) · [Earlier polling comparison](qualification-evidence.md#event-driven-sync-worker) · [Grafana queue and retry panels](observability.md#local-grafana-test-results)
 
 ## Upgrading an existing database
 

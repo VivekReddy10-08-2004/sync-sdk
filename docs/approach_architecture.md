@@ -24,12 +24,11 @@ a new database. Start with the [README](../README.md) for the basic setup.
 
 ## Component boundaries
 
-The [main sync diagram](../README.md#how-it-works),
-[recovery diagram](../README.md#postgresql-snapshot-recovery), and
-[observability and diagnostics diagram](../README.md#optional-ai-diagnostics-service)
-show the paths separately. The host chooses the data model, mounts the gateway,
-and manages routes, connections, and service lifetimes. FastAPI and SQLAlchemy
-are optional integrations.
+The host chooses the data model, mounts the gateway, and manages routes,
+connections, and service lifetimes. FastAPI and SQLAlchemy are optional
+integrations.
+
+[Sync path](#sync-path) · [Snapshot recovery](#snapshot-recovery) · [Observability and diagnostics](#observability-and-diagnostics)
 
 | Component | Current behavior | Source and guide |
 | --- | --- | --- |
@@ -44,6 +43,92 @@ are optional integrations.
 
 The [technical submission](sync-sdk-release-qualification.md#release-and-implementation-status)
 distinguishes local development from pushed and published versions.
+
+### Sync path
+
+```mermaid
+flowchart TB
+    subgraph device["Device · SQLite-backed SyncClient"]
+        app["Host application"]
+        outbox[("SQLite outbox<br/>durable intent · stable mutation IDs")]
+        worker["SyncClient worker<br/>commit wakeups · polling · persisted retry deadlines"]
+        claim["Atomic SQLite dispatch claim<br/>dependencies · priority · fairness · not-before<br/>count and serialized HTTP bytes"]
+        hold[("Outbox quarantine<br/>oversized · operator-held · recovery-uncertain")]
+        apply["Validate pull page<br/>one SQLite transaction for changes and cursor"]
+        replica[("SQLite local replica<br/>server-derived records · cursor · epoch")]
+
+        app -->|"enqueue and commit"| outbox
+        outbox -->|"wake after commit"| worker
+        worker --> claim
+        outbox -->|"select and mark in one write transaction"| claim
+        claim -->|"hold oversized item"| hold
+        worker -->|"pull page"| apply
+        apply --> replica
+        replica -->|"read server-derived state"| app
+    end
+
+    http["HTTPTransport<br/>requests · responses · error classification"]
+
+    subgraph host["Gateway · host application"]
+        auth["Host authentication and authorization<br/>derive trusted tenant context"]
+        gateway["SyncGateway<br/>scope enforcement · admission · replay"]
+        auth --> gateway
+    end
+
+    subgraph database["Authoritative storage · PostgreSQL, MySQL, SQLite, MongoDB"]
+        tx["One gateway write transaction"]
+        records[("Business records and versions")]
+        ledger[("Mutation identity and saved results")]
+        feed[("Commit-ordered change feed<br/>per-partition clock when enabled")]
+        tx --> records
+        tx --> ledger
+        tx --> feed
+    end
+
+    claim -->|"commit claim before sending"| worker
+    worker <-->|"push claimed batches · pull after cursor"| http
+    http <-->|"bounded HTTP requests"| auth
+    worker -.->|"in-process DirectTransport"| gateway
+    gateway --> tx
+    feed -->|"committed pages"| gateway
+
+    records -.->|"poll registered SQL fields"| capture["Optional external-write capture"]
+    capture -.->|"publish detected differences"| feed
+    feed -.->|"read committed pages"| relay["Optional relay<br/>checkpoint · lease fencing"]
+    relay -.-> kafka["Kafka broker"]
+```
+
+### Snapshot recovery
+
+```mermaid
+flowchart LR
+    check["Validate epoch and checkpoint"] -->|"Divergence detected"| stop["Persist RecoveryRequired<br/>pause normal sync"]
+    stop --> stage["Stage and verify scoped<br/>PostgreSQL snapshot"]
+    stage --> promote["Atomically promote replica,<br/>epoch and cursor in SQLite"]
+    promote -->|"Check held writes"| history["Check authoritative mutation history<br/>and the recovered local effect"]
+    history -->|"Outcome proven"| settle["Settle the held mutation"]
+    history -->|"Outcome remains uncertain"| hold["Preserve hold for operator review"]
+```
+
+### Observability and diagnostics
+
+```mermaid
+flowchart TB
+    runtime["Sync client, gateway and runtime"]
+    runtime -.-> otel["OpenTelemetry metrics and traces"]
+    runtime -.-> health["Optional health routes<br/>startup · readiness · liveness"]
+    runtime -.-> incident["Sanitized incident"]
+    incident --> playbook["Local deterministic playbooks"]
+    playbook -->|"Known failure"| report["Advisory report for developer"]
+    playbook -.->|"Opt-in unknown or ambiguous incident"| service["Separate LangChain investigation service"]
+    playbook -.->|"Unmatched without AI"| fallback["Native fallback"]
+    service <--> evidence["Scoped read-only evidence"]
+    service --> validate["SDK report and citation validation"]
+    validate --> report
+    service -.->|"Unavailable or invalid result"| fallback
+    validate -.->|"Validation fails"| fallback
+    fallback --> report
+```
 
 ## Choose fields and data checks
 

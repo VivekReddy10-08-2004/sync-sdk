@@ -104,7 +104,8 @@ artifact for its hash and the result for the reviewed checkout.
 2. Run `uv lock --check`, Ruff, mypy, and the full pytest suite.
 3. Run the live PostgreSQL, MySQL, and MongoDB workflows on that same commit.
 4. Exercise upgrades from the preceding supported metadata revision.
-5. Run `uv build --no-sources` and `twine check`.
+5. Run `uv build --no-sources` and `twine check`. Inspect the wheel and
+   source archive for private notes, local databases, and generated artifacts.
 6. Install the wheel in a clean environment and run an SQLite synchronization
    smoke test plus optional-dependency import checks.
 7. Record commit, workflow links, test counts, benchmark environment, and
@@ -114,6 +115,11 @@ artifact for its hash and the result for the reviewed checkout.
 TestPyPI publication and the final PyPI release are separate builds and
 versions. Trusted Publishing is used by both workflows. No agent or gateway
 publishes, tags, or migrates production data automatically.
+
+Keep local evidence under `artifacts/` and personal notes under `Updates/`.
+The source archive includes public guides, examples, tests, and benchmarks.
+Build both container images from the repository root so the shared build
+context supplies the core SDK and the selected service files.
 
 ## Rollback
 

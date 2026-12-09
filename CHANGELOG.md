@@ -5,6 +5,23 @@ versioning while allowing breaking API changes before version 1.0.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+- SQLite schema 6 adds opt-in compaction for acknowledged mutation bodies
+  while retaining identity, outcome, dependency, and recovery evidence.
+  Back up device databases before upgrading. SDK 0.3.0 cannot reopen schema 6.
+- Dispatch selects from unresolved metadata before loading the selected
+  bodies, preserving atomic claims and cancellation ordering.
+- Snapshot promotion checks dependency ordering and holds unresolved
+  mutations when recovery cannot prove their outcome.
+- Detailed queue diagnostics bound rows, edges, causes, and serialized bytes
+  and report when results are truncated.
+- Added a Grafana capture and percentile comparison from a fresh four-workload
+  benchmark. The Python source archive excludes local notes and CI workflows.
+
+[Upgrade and rollback](docs/release-engineering.md#schema-6-outbox-upgrade) ·
+[Benchmark capture](README.md#grafana-dispatch-benchmark)
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

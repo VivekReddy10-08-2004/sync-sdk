@@ -8,9 +8,11 @@ checkpoint atomically. Start with the [developer documentation](README.md).
 
 ## Release and implementation status
 
-The [0.3.0 release](https://pypi.org/project/offline-sync-sdk/0.3.0/) includes the cumulative
-recovery and qualification work. See the [changelog](../CHANGELOG.md) for
-changes, compatibility, and the latest local verification.
+Version 0.4.0 adds the schema 6 device upgrade, opt-in acknowledged-payload
+compaction, and bounded queue diagnostics. The [candidate qualification
+results](qualification-evidence.md#integrated-candidate-f41e079) cover the
+backend changes and image delivery policy. See the [changelog](../CHANGELOG.md)
+and [upgrade procedure](release-engineering.md#schema-6-outbox-upgrade).
 
 | Capability | Implemented scope | Reference |
 | --- | --- | --- |

@@ -1,6 +1,19 @@
-# Throughput benchmarks
+# Performance benchmarks
 
-[Return to the docs index](README.md#verify-and-submit) · [Benchmark overview](../README.md#performance-evidence) · [Qualification evidence](qualification-evidence.md)
+[Return to the docs index](README.md#benchmarks-and-dashboard) · [Benchmark overview](../README.md#performance-evidence) · [Qualification evidence](qualification-evidence.md)
+
+## Choose a benchmark
+
+| Question | Where to start |
+| --- | --- |
+| What happens to queue depth, retries, and sync latency during an outage? | [Local Grafana test and dashboard setup](observability.md#local-grafana-test-results) |
+| How do idle, concurrent, sustained, and interrupted dispatch compare? | [Latest Grafana screenshot and percentile table](observability.md#grafana-dispatch-benchmark) |
+| How do local enqueue, dispatch, and storage behave as work accumulates? | [SQLite enqueue scaling](qualification-evidence.md#enqueue-scaling) · [Polling versus event-driven dispatch](qualification-evidence.md#event-driven-sync-worker) · [Backlog and compaction measurements](qualification-evidence.md#performance) |
+| What throughput did the gateways sustain? | [Adapter benchmark commands](#run-it) · [Hosted single-scope results](#production-adapter-ci-result) · [Hosted partition scaling](releases/distributed-scalability.md#scalability-benchmark) |
+| What happened during sustained recovery? | [Hosted PostgreSQL recovery soak](hybrid-recovery.md#sustained-recovery-evidence) |
+| How did the AI service behave during a burst? | [Scripted hosted admission test](qualification-evidence.md#candidate-diagnostics-admission) · [Local benchmark command](sync-sdk-ai-diagnostics-orchestration.md#capacity-and-evaluation) |
+
+## Gateway throughput
 
 The repository includes a repeatable benchmark for the gateway and SQL or MongoDB
 storage adapter. It measures independent create mutations in process, so it

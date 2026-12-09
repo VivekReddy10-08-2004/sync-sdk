@@ -11,7 +11,8 @@ operation, scheduling options and dependency edges required by retries and
 recovery. Pending writes, uncertain outcomes and applied writes flagged for
 possible loss keep their full bodies. SQLite can reuse freed pages inside the
 database. File size and secure erasure require separate storage decisions.
-[Device maintenance and upgrade details](implementation/local-outbox-compaction.md)
+[Device upgrade and rollback](release-engineering.md#schema-6-outbox-upgrade)
+· [Storage capacity planning](operations.md#capacity-planning)
 
 > **Operational warning:** synchronization metadata grows without a fixed
 > bound. Plan database capacity and alerts before production use. Do not

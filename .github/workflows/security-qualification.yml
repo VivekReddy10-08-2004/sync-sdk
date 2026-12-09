@@ -3,7 +3,7 @@ name: Security qualification
 on:
   workflow_dispatch:
   push:
-    branches: ["qualification/security-*"]
+    branches: ["qualification/security-*", "release/**"]
 
 permissions:
   contents: read

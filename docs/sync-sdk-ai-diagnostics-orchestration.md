@@ -83,10 +83,10 @@ For a first run without provider credentials, try the
 
 The service has its own [dependencies and lockfile](../services/ai-diagnostics).
 Install it from the repository checkout or build its image. PyPI provides the
-SDK and its client extras. To get the service source for release 0.3.0, run:
+SDK and its client extras. To get the service source for release 0.4.0, run:
 
 ```sh
-git clone --branch v0.3.0 --depth 1 https://github.com/VivekReddy10-08-2004/sync-sdk.git
+git clone --branch v0.4.0 --depth 1 https://github.com/VivekReddy10-08-2004/sync-sdk.git
 cd sync-sdk
 ```
 
@@ -202,11 +202,12 @@ uv run --project services/ai-diagnostics --locked \
   python services/ai-diagnostics/benchmarks/replica_smoke.py
 ```
 
-In a six-request burst using a scripted loopback model, one service process
+In the hosted six-request burst using a scripted loopback model, one service process
 completed one investigation and returned five overload fallbacks. Two
 processes completed two and returned four fallbacks. The local SQLite
 outbox accepted a mutation during both bursts. These checks verify
 per-process admission and application progress under this fault model.
+[Hosted burst timings and artifacts](qualification-evidence.md#candidate-diagnostics-admission)
 
 Production qualification still requires a host-approved real model, an
 independently labeled holdout corpus and a representative load test.

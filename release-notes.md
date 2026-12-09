@@ -1,54 +1,41 @@
-# Offline Sync SDK 0.3.0
+# Offline Sync SDK 0.4.0
 
-This release adds faster SQLite enqueue, commit-triggered synchronization,
-safer dispatch, and PostgreSQL snapshot recovery. It requires Python 3.12
-or newer.
+Sync SDK 0.4.0 adds opt-in device outbox compaction, reduces the amount of
+payload data read during dispatch selection, and bounds detailed queue
+diagnostics. It requires Python 3.12 or newer.
 
-## Highlights
+```sh
+pip install --upgrade 'offline-sync-sdk==0.4.0'
+```
 
-- **Device synchronization.** A durable SQLite enqueue wakes the sync worker,
-  with periodic polling for remote changes. Indexed dependency lookups improve
-  enqueue scaling. SQLite claims eligible mutations atomically before
-  dispatch. HTTP batches honor serialized byte and mutation-count limits.
-  Oversized mutations enter durable quarantine while unrelated work can
-  continue.
-- **Gateways and recovery.** Opt-in tenant partitioning uses host-authenticated
-  scopes. Bounded admission and retry hints help manage overload. PostgreSQL
-  supports opt-in authoritative snapshots and recovery after an epoch change.
-  Mutation history helps reconcile uncertain writes. Kafka relay checkpoints
-  support lease fencing.
-- **Configuration and operations.** Strict versioned YAML uses host-owned
-  bindings. Runtime health checks and draining support gateway operation.
-  OpenTelemetry metrics can feed the importable Grafana performance dashboard.
-- **Diagnostics and security.** Native playbooks provide local advice. The
-  separately deployable LangChain service adds bounded, read-only
-  investigations with scoped evidence. The SDK hardens tenant resolution,
-  request limits, redirect handling, and permissions on newly created POSIX
-  SQLite files. Applications own authentication, business authorization, TLS,
-  and credentials.
+## Upgrade existing devices
 
-## Upgrade from 0.2.0
+Opening a schema 5 outbox with 0.4.0 migrates it to schema 6, even when
+compaction is disabled. Stop the worker and producers and make a consistent
+SQLite backup before upgrading. SDK 0.3.0 refuses schema 6. A rollback must
+account for writes accepted since the backup and any effects already committed
+at the gateway. [Upgrade and rollback guide](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/v0.4.0/docs/release-engineering.md#schema-6-outbox-upgrade)
 
-- Stop older gateway, relay, and capture writers before upgrading shared
-  server metadata. Run the documented migration once before starting the
-  upgraded services. Mixed `0.2.0` and `0.3.0` gateway operation is unsupported.
-- Back up device databases before the SQLite outbox upgrade. Single-partition
-  mode remains the default. Opt-in partitioning requires a fresh
-  partition-aware database and a trusted tenant context.
-- Authoritative snapshot recovery is PostgreSQL-only. Sync history continues
-  to accumulate. The [release engineering
-  guide](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/release-engineering.md#upgrading-from-020)
-  covers migration and rollback.
+## Changes
+
+- Explicit acknowledged-payload compaction retains mutation identities,
+  outcomes, and dependencies needed for replay and recovery. SQLite can
+  reuse space internally, and physical size depends on page layout.
+- Metadata-first dispatch loads the selected bodies within the atomic claim.
+  Recovery validates dependency ordering before promoting a snapshot.
+- Queue diagnostics bound traversal and report bytes and indicate truncation.
+- The README adds a runnable first-sync example, a Grafana screenshot, and
+  benchmark tables with local and hosted workloads labeled.
 
 ## Verification
 
-The local dispatch qualification completed 20,000 durable SQLite enqueues
-in 28.54 seconds at seven SQL statements per mutation. Idle commit-to-dispatch
-latency on a scripted transport was 3.39 ms at p50, 7.29 ms at p95, and
-10.76 ms at p99. These measurements describe the test workloads.
+The fresh local dispatch benchmark acknowledged all 2,232 mutations across
+idle, concurrent, sustained with compaction, and interrupted workloads. Idle
+commit-to-dispatch measured 3.88 ms p50, 5.58 ms p95, and 8.46 ms p99 with a
+scripted link. A separate hosted PostgreSQL run committed 180,800 writes and
+passed five audits during a 30-minute recovery test.
+[Benchmark screenshot and table](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/v0.4.0/README.md#grafana-dispatch-benchmark)
+· [Qualification evidence](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/v0.4.0/docs/qualification-evidence.md#integrated-candidate-f41e079)
 
-The implementation and dashboard passed the
-[hosted CI workflow](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48105239393)
-and [live database workflow](https://github.com/VivekReddy10-08-2004/sync-sdk/actions/runs/48105239487).
-See the [changelog](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/v0.3.0/CHANGELOG.md#030---2026-12-08)
-and [developer guides](https://github.com/VivekReddy10-08-2004/sync-sdk/blob/master/docs/README.md).
+This release distributes the Python package. Delivery of the reference
+container images remains gated by the container vulnerability scan.
