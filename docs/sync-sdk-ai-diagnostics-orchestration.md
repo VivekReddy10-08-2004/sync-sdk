@@ -1,6 +1,6 @@
 # Sync-SDK production failure investigator
 
-[Return to the docs index](README.md#deploy-and-operate) · [Native diagnostics](diagnostics.md) · [Service quick start](../README.md#optional-ai-diagnostics-service)
+[Return to the docs index](README.md#deploy-and-operate) · [Native diagnostics](diagnostics.md) · [Service quick start](../services/ai-diagnostics/README.md)
 
 The optional diagnostics service runs a [LangChain agent](https://docs.langchain.com/oss/python/langchain/agents)
 in a separate FastAPI process. It investigates failures and proposes
@@ -79,7 +79,7 @@ stay bound to a specific device incident, such as pre-correlated spans.
 ## Start the separate service
 
 For a first run without provider credentials, try the
-[scripted-model quickstart](../README.md#try-the-service-with-a-scripted-model).
+[scripted-model quickstart](../services/ai-diagnostics/README.md#try-the-service-with-a-scripted-model).
 
 The service has its own [dependencies and lockfile](../services/ai-diagnostics).
 Install it from the repository checkout or build its image. PyPI provides the
@@ -136,7 +136,7 @@ pip install 'offline-sync-sdk[http]'
 Use a dedicated authenticated HTTPX client and close it after stopping
 diagnostics. Set `diagnostics_url` to the service address and
 `service_token` to its bearer credential.
-The [sample incident command](../README.md#connect-the-sdk-and-request-a-report)
+The [sample incident command](../services/ai-diagnostics/README.md#connect-the-sdk-and-request-a-report)
 checks this connection before adding the dispatcher to your application.
 
 ```python

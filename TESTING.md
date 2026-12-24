@@ -8,11 +8,10 @@ benchmark workloads and artifact locations.
 ## Core checks
 
 ```sh
-uv sync --locked --group dev --all-extras
-uv run --locked pytest -q -rs
-uv run --locked ruff check src tests benchmarks app
-MYPYPATH=src:benchmarks uv run --locked mypy src benchmarks/sync_throughput.py app
-uv run --locked python examples/pluggable_tasks.py
+uv run --locked --all-extras pytest -q -rs
+uv run --locked --all-extras ruff check src tests benchmarks app .github/scripts
+MYPYPATH=src:benchmarks uv run --locked --all-extras mypy src benchmarks/sync_throughput.py app
+uv run --locked --extra sqlite python examples/pluggable_tasks.py
 ```
 
 The core suite covers durable queueing, replay, scheduling, tenant scope,
@@ -45,8 +44,8 @@ and deletion.
 
 ```sh
 SYNC_TEST_POSTGRES_URL='postgresql+asyncpg://sync@127.0.0.1:5432/sync_test' \
-  uv run --locked pytest -q -rs tests/integration/test_sql_database_adapters.py
-SYNC_TEST_KAFKA_URL=127.0.0.1:9092 uv run --locked --with aiokafka==0.15.0 \
+  uv run --locked --all-extras pytest -q -rs tests/integration/test_sql_database_adapters.py
+SYNC_TEST_KAFKA_URL=127.0.0.1:9092 uv run --locked --all-extras --with aiokafka==0.15.0 \
   pytest -q -rs tests/integration/test_event_relay.py
 ```
 

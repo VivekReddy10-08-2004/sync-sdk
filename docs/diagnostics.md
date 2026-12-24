@@ -21,7 +21,7 @@ for multi-step investigation and its evidence boundaries.
 | Remote LangChain investigator | `pip install 'offline-sync-sdk[http]'` | [Install and run the separate service](sync-sdk-ai-diagnostics-orchestration.md#start-the-separate-service), then wire a `RemoteDiagnosticClient`. The service can query scoped, read-only tools. |
 
 To see a report before wiring the SDK into your application, run the
-[standalone native example](../README.md#native-diagnostics). Applications
+[diagnostics quick start](#quick-start). Applications
 opt in by adding a dispatcher and submitting incidents. The
 background queue, model credentials, and service are unnecessary for ordinary
 sync. Keep any other SDK extras your application already uses.

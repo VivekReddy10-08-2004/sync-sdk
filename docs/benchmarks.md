@@ -1,6 +1,6 @@
 # Performance benchmarks
 
-[Return to the docs index](README.md#benchmarks-and-dashboard) · [Benchmark overview](../README.md#performance-evidence) · [Qualification evidence](qualification-evidence.md)
+[Return to the docs index](README.md#verify-and-submit) · [Observability](observability.md) · [Qualification evidence](qualification-evidence.md)
 
 ## Choose a benchmark
 

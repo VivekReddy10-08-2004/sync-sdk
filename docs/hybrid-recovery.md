@@ -1,6 +1,6 @@
 # Hybrid recovery after database restoration
 
-[Return to the docs index](README.md#deploy-and-operate) · [Restore runbook](restores.md#restore-procedure) · [Recovery example](../README.md#postgresql-snapshot-recovery)
+[Return to the docs index](README.md#deploy-and-operate) · [Restore runbook](restores.md#restore-procedure) · [Recover a device](#recover-a-device)
 
 > Status: client recovery and bounded PostgreSQL authoritative snapshots are
 > implemented. Other authoritative adapters remain unsupported and fail closed.

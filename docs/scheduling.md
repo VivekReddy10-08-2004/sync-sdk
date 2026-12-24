@@ -1,6 +1,6 @@
 # Outbox scheduling
 
-[Return to the docs index](README.md#integrate-a-client-and-gateway) · [Worker example](../README.md#event-driven-sync-worker) · [Sync contracts](contracts.md)
+[Return to the docs index](README.md#integrate-a-client-and-gateway) · [Worker example](#continuous-worker-and-asynchronous-enqueue) · [Sync contracts](contracts.md)
 
 `SQLiteStore` decides which pending mutations to send, and in what order. With
 default options, eligible mutations go out in enqueue order. Applications can declare

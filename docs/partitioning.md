@@ -1,6 +1,6 @@
 # Tenant-partitioned sync
 
-[Return to the docs index](README.md#integrate-a-client-and-gateway) · [Tenant example](../README.md#tenant-partitioned-sync) · [Operations](operations.md)
+[Return to the docs index](README.md#integrate-a-client-and-gateway) · [Tenant example](../examples/tenant_gateway.py) · [Operations](operations.md)
 
 A partitioned gateway serves one authenticated tenant per request. Each
 provisioned tenant has a stable partition ID, layout version, and independent

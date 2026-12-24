@@ -11,32 +11,13 @@ focused code changes are welcome.
 
 ## Make a change
 
-Sync SDK requires Python 3.12 or newer and uses `uv` for its development
-environment.
+Clone the repository and follow the [agent workflow](AGENTS.md) for setup,
+implementation, and core checks. Use the [implementation map](docs/implementation/README.md)
+to locate the feature contract and targeted tests.
 
-```sh
-git clone https://github.com/VivekReddy10-08-2004/sync-sdk.git
-cd sync-sdk
-uv sync --locked --group dev --all-extras
-uv run pytest -q
-```
-
-Keep changes focused. Add tests when behavior changes, update the relevant
-documentation, and avoid committing credentials, local databases, generated
-environments, or benchmark results from an unrepeatable setup.
-
-Before opening a pull request, run:
-
-```sh
-uv run ruff check src tests benchmarks
-MYPYPATH=src uv run mypy src benchmarks/sync_throughput.py
-uv run pytest -q
-```
-
-Database-specific changes should also pass the relevant live adapter contract.
-The pull request workflows run PostgreSQL, MySQL, MongoDB, and Kafka services.
-Use the [test guide](TESTING.md) to reproduce the relevant checks and the
-[documentation index](docs/README.md) to find the feature guide to update.
+For database-specific changes, also run the relevant [live adapter tests](TESTING.md#live-integrations)
+against a disposable service. Keep generated databases and test artifacts in
+ignored local paths.
 
 ## Commit certification and license
 
